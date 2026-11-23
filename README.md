@@ -119,8 +119,8 @@ See `binone.example.toml`. Main settings:
 - `[keys] allowed_ranges`: source IP ranges (CIDR) that may obtain a key. Empty = nobody.
 - `[http] allowed_origins`: Origins accepted when an Origin header is sent.
 - `[http] allowed_hosts`: `Host` header values accepted on `POST /key` **only** (default: `localhost`,
-  `127.0.0.1`, `::1`; an empty list also means loopback only). It guards the keyless entry against DNS
-  rebinding. It does not apply to `/graphql` and `/mcp`. A client that fetches its key by name or
+  `127.0.0.1`, `::1`, so `Host: [::1]:47610` is accepted; a bare IPv6 entry is read as if bracketed; an
+  empty list also means loopback only). It guards the keyless entry against DNS rebinding. It does not apply to `/graphql` and `/mcp`. A client that fetches its key by name or
   address needs that value here, e.g.
   `allowed_hosts = ["localhost", "127.0.0.1", "::1", "binone.example.test:47610", "192.0.2.10:47610"]`.
 - `[scheduler] interval_secs`: periodic processing interval.

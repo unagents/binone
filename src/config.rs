@@ -269,7 +269,17 @@ impl Config {
     /// empty list means loopback only.
     pub fn host_allowed(&self, host: &str) -> bool {
         fn norm(a: &str) -> Option<(String, Option<u16>)> {
-            let a = axum::http::uri::Authority::try_from(a.trim()).ok()?;
+            let a = a.trim();
+            // A bare IPv6 entry such as `::1` is not a valid authority; wrap it
+            // in brackets so it compares like the `[::1]:<port>` a client sends.
+            let bracketed;
+            let a = if a.parse::<std::net::Ipv6Addr>().is_ok() {
+                bracketed = format!("[{a}]");
+                bracketed.as_str()
+            } else {
+                a
+            };
+            let a = axum::http::uri::Authority::try_from(a).ok()?;
             let h = a.host().trim_matches(['[', ']']).to_ascii_lowercase();
             Some((h, a.port_u16()))
         }
@@ -352,6 +362,19 @@ mod tests {
         assert_eq!(c.http.allowed_hosts, vec!["localhost", "127.0.0.1", "::1"]);
         let c = Config::from_toml("[http]\nallowed_hosts = [\"192.0.2.10:47610\"]\n").unwrap();
         assert_eq!(c.http.allowed_hosts, vec!["192.0.2.10:47610"]);
+    }
+
+    #[test]
+    fn host_allowed_accepts_bare_ipv6_default_entry() {
+        let c = Config::default();
+        assert!(c.host_allowed("[::1]:47610"));
+        assert!(c.host_allowed("[::1]"));
+        assert!(c.host_allowed("localhost:47610"));
+        assert!(c.host_allowed("127.0.0.1:47610"));
+        assert!(!c.host_allowed("evil.example.test"));
+        let c = Config::from_toml("[http]\nallowed_hosts = [\"[::1]:47610\"]\n").unwrap();
+        assert!(c.host_allowed("[::1]:47610"));
+        assert!(!c.host_allowed("[::1]:1"));
     }
 
     #[test]

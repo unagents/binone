@@ -716,8 +716,8 @@ impl Service {
                     .cmp(&a.project)
                     .then(b.updated_ms.cmp(&a.updated_ms))
             }),
-            SortOrder::UpdatedDesc => rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
-            SortOrder::UpdatedAsc => rows.sort_by(|a, b| a.updated_ms.cmp(&b.updated_ms)),
+            SortOrder::UpdatedDesc => rows.sort_by_key(|r| std::cmp::Reverse(r.updated_ms)),
+            SortOrder::UpdatedAsc => rows.sort_by_key(|r| r.updated_ms),
         }
         rows.into_iter()
             .map(|r| {
@@ -778,7 +778,7 @@ impl Service {
             })),
             Err(e) => missing.push(missing_source(ExternalService::OpenSpec, &e)),
         }
-        history.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+        history.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
         let content_store = self.store.content_store(id)?;
         let mut detail = RequestDetail {
             lane: request.lane.clone(),
