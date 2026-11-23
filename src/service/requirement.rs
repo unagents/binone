@@ -293,18 +293,37 @@ impl Service {
         if !next.project.is_empty() {
             self.store.add_project(&next.project, now)?;
         }
+        let mut title = if update.title.is_some() {
+            input.title.clone()
+        } else {
+            String::new()
+        };
+        let mut change_ref = change;
+        // The answer carries what was sent; an item that was not sent is what
+        // is stored. When the body was not sent `as_read` reads it all; when
+        // it was sent the title and change are read here (one `list`). If that
+        // cannot be read the save still succeeded and they stay as `request`
+        // shows an unreadable one: an empty title, no change.
+        if update.body.is_some() && (update.title.is_none() || input.change_unchanged) {
+            if let Ok(index) = self.requirement_index(&[store.to_string()]).await {
+                if let Some(q) = index.get(id.as_str()) {
+                    if update.title.is_none() {
+                        title = q.title.clone().unwrap_or_default();
+                    }
+                    if input.change_unchanged {
+                        change_ref = q.change.clone();
+                    }
+                }
+            }
+        }
         Ok(Request {
-            title: if update.title.is_some() {
-                input.title
-            } else {
-                String::new()
-            },
+            title,
             body: if update.body.is_some() {
                 input.body
             } else {
                 String::new()
             },
-            change_ref: change,
+            change_ref,
             body_missing: update.body.is_none(),
             ..next
         })

@@ -2003,3 +2003,204 @@ async fn an_empty_title_is_refused_through_graphql_and_mcp_and_the_version_stays
         "the version is not raised"
     );
 }
+
+// ------------------------------------- a save answers what `request` reads
+
+const READ_FIELDS: &str = "id version title body bodyMissing change";
+
+/// Save through GraphQL (`input` plus the id and version of `id`) and return
+/// the answer and what `request` reads right after.
+async fn gql_save_and_read(h: &Http, k: &str, id: &str, input: Value) -> (Value, Value) {
+    let mut i = input;
+    i["id"] = json!(id);
+    i["version"] = json!(1);
+    let g = gql(
+        h,
+        k,
+        &format!("mutation($i:SaveDraftInput!){{ saveDraft(input:$i){{ {READ_FIELDS} }} }}"),
+        json!({ "i": i }),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let read = gql(
+        h,
+        k,
+        &format!("query($i:String!){{ request(id:$i){{ {READ_FIELDS} }} }}"),
+        json!({ "i": id }),
+    )
+    .await["data"]["request"]
+        .clone();
+    (g["data"]["saveDraft"].clone(), read)
+}
+
+/// The same through MCP, with the answer's fields named as GraphQL names them.
+async fn mcp_save_and_read(mcp: &mut Mcp, id: &str, input: Value) -> (Value, Value) {
+    let mut a = input;
+    a["id"] = json!(id);
+    a["version"] = json!(1);
+    let (err, saved) = mcp.call("save_draft", a).await;
+    assert!(!err, "{saved}");
+    let (err, d) = mcp.call("get_request", json!({ "id": id })).await;
+    assert!(!err, "{d}");
+    let pick = |v: &Value| {
+        json!({
+            "title": v["title"], "body": v["body"],
+            "bodyMissing": v["body_missing"], "change": v["change_ref"],
+        })
+    };
+    (pick(&saved), pick(&d["request"]))
+}
+
+/// What the answer of a save must say, whatever was sent: the title and change
+/// are those stored, and a body that was sent is the one sent.
+fn assert_answer(saved: &Value, read: &Value, title: &str, body: Option<&str>, what: &str) {
+    assert_eq!(saved["title"], title, "{what}: {saved}");
+    assert_eq!(saved["title"], read["title"], "{what}: {saved} vs {read}");
+    assert_eq!(saved["change"], "add-auth", "{what}: {saved}");
+    assert_eq!(saved["change"], read["change"], "{what}: {saved} vs {read}");
+    assert_eq!(saved["bodyMissing"], read["bodyMissing"], "{what}: {saved}");
+    match body {
+        Some(b) => assert_eq!(saved["body"], b, "{what}: {saved}"),
+        None => assert_eq!(saved["body"], read["body"], "{what}: {saved} vs {read}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_answers_the_stored_title_and_change_for_what_it_did_not_send_in_graphql() {
+    let (m, s) = with_mock(Form::V2);
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let cases: [(&str, Value, &str, Option<&str>); 5] = [
+        (
+            "body only",
+            json!({"body":"new body"}),
+            "orig",
+            Some("new body"),
+        ),
+        ("title only", json!({"title":"renamed"}), "renamed", None),
+        (
+            "title and body",
+            json!({"title":"renamed","body":"new body"}),
+            "renamed",
+            Some("new body"),
+        ),
+        (
+            "managed fields and body",
+            json!({"tags":["x"],"project":"alpha","body":"new body"}),
+            "orig",
+            Some("new body"),
+        ),
+        ("managed fields only", json!({"tags":["x"]}), "orig", None),
+    ];
+    for (what, input, title, body) in cases {
+        let id = made_with_change(&m, &s, "orig", "add-auth").await;
+        let (saved, read) = gql_save_and_read(&h, &k, id.as_str(), input).await;
+        assert_answer(&saved, &read, title, body, what);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_answers_the_stored_title_and_change_for_what_it_did_not_send_in_mcp() {
+    let (m, s) = with_mock(Form::V2);
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    let cases: [(&str, Value, &str, Option<&str>); 5] = [
+        (
+            "body only",
+            json!({"body":"new body"}),
+            "orig",
+            Some("new body"),
+        ),
+        ("title only", json!({"title":"renamed"}), "renamed", None),
+        (
+            "title and body",
+            json!({"title":"renamed","body":"new body"}),
+            "renamed",
+            Some("new body"),
+        ),
+        (
+            "managed fields and body",
+            json!({"tags":["x"],"project":"alpha","body":"new body"}),
+            "orig",
+            Some("new body"),
+        ),
+        ("managed fields only", json!({"tags":["x"]}), "orig", None),
+    ];
+    for (what, input, title, body) in cases {
+        let id = made_with_change(&m, &s, "orig", "add-auth").await;
+        let (saved, read) = mcp_save_and_read(&mut mcp, id.as_str(), input).await;
+        assert_answer(&saved, &read, title, body, what);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_draft_answers_what_request_reads_in_graphql_and_mcp() {
+    let (_m, s) = with_mock(Form::V2);
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    let g = gql(
+        &h,
+        &k,
+        &format!("mutation($i:SaveDraftInput!){{ saveDraft(input:$i){{ {READ_FIELDS} }} }}"),
+        json!({"i":{"title":"T","body":"B","project":"alpha","kind":"task","change":"add-auth"}}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let saved = g["data"]["saveDraft"].clone();
+    let read = gql(
+        &h,
+        &k,
+        &format!("query($i:String!){{ request(id:$i){{ {READ_FIELDS} }} }}"),
+        json!({"i": saved["id"]}),
+    )
+    .await["data"]["request"]
+        .clone();
+    // the mock has no such change, so the body is not readable; the rest is
+    assert_eq!(saved["title"], "T");
+    assert_eq!(saved["title"], read["title"]);
+    assert_eq!(saved["change"], "add-auth");
+    assert_eq!(saved["change"], read["change"]);
+    assert_eq!(saved["body"], "B");
+
+    let (err, saved) = mcp
+        .call(
+            "save_draft",
+            json!({"title":"T2","body":"B2","project":"alpha","kind":"task","change":"add-auth"}),
+        )
+        .await;
+    assert!(!err, "{saved}");
+    let (_, d) = mcp.call("get_request", json!({"id": saved["id"]})).await;
+    assert_eq!(saved["title"], "T2");
+    assert_eq!(saved["title"], d["request"]["title"]);
+    assert_eq!(saved["change_ref"], "add-auth");
+    assert_eq!(saved["change_ref"], d["request"]["change_ref"]);
+    assert_eq!(saved["body"], "B2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_save_that_cannot_list_succeeds_with_the_title_as_unread_in_both_entries() {
+    let (m, s) = with_mock(Form::V2);
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    let a = made_with_change(&m, &s, "orig", "add-auth").await;
+    let b = made_with_change(&m, &s, "orig", "add-auth").await;
+    m.state.lock().unwrap().list_call_fails = true;
+
+    let (saved, read) = gql_save_and_read(&h, &k, a.as_str(), json!({"body":"new body"})).await;
+    // the save itself went through
+    assert_eq!(m.requirement(a.as_str()).body.trim_end(), "new body");
+    assert_eq!(saved["body"], "new body");
+    assert_eq!(saved["version"], 2);
+    // the title is what `request` shows when it cannot be read
+    assert_eq!(saved["title"], read["title"], "{saved} vs {read}");
+    assert_eq!(saved["title"], "");
+
+    let (saved, read) = mcp_save_and_read(&mut mcp, b.as_str(), json!({"body":"new body"})).await;
+    assert_eq!(m.requirement(b.as_str()).body.trim_end(), "new body");
+    assert_eq!(saved["body"], "new body");
+    assert_eq!(saved["title"], read["title"], "{saved} vs {read}");
+    assert_eq!(saved["title"], "");
+}

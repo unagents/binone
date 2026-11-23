@@ -170,7 +170,10 @@ D-13 and D-14 are made):
   openspec-mcp's `status` is `draft` while the request is a draft and `open` from todo on.
 - `saveDraft` creates with `status: draft`. On an edit only the given items are sent: omit `title` / `body` when
   they did not change (binone cannot read a saved body and keeps no copy; a blank title is never sent). An edit of
-  managed fields only does not call openspec-mcp. Changes made to a requirement by other tools are not detected.
+  managed fields only does not call openspec-mcp. The answer of a save carries what was sent for the title and body;
+  an item that was not sent is what `request` reads (a save of `body` alone answers the stored title and change, read
+  with `list`). If `list` cannot be read the save still succeeds and the answer, like `request`, has an empty title
+  and no change. Changes made to a requirement by other tools are not detected.
 - A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
   error carries `attempted`, the content that was to be sent.
 - Making a todo sets `status: open` and the lane `todo`; it creates no change and writes no change name.
