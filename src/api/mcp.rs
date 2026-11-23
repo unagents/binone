@@ -235,7 +235,7 @@ impl BinoneMcp {
             })
             .await
             .map_err(fail)?;
-        ok(&r)
+        ok(&self.svc.as_read(r).await.0)
     }
 
     #[tool(
@@ -250,7 +250,7 @@ impl BinoneMcp {
             .submit_request_routed(&RequestId::new(a.id), Version(a.version))
             .await
             .map_err(fail)?;
-        ok(&r)
+        ok(&self.svc.as_read(r).await.0)
     }
 
     #[tool(

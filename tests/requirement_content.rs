@@ -167,7 +167,10 @@ async fn a_new_draft_is_created_as_a_draft_requirement_and_its_id_is_the_request
     let r = made(&s, "Add login", "alpha").await;
     let q = m.requirement(r.id.as_str());
     assert_eq!(q.title, "Add login");
-    assert_eq!(q.body, "body of Add login");
+    assert_eq!(
+        q.body, "body of Add login\n",
+        "2.0.0 keeps a newline at the end"
+    );
     assert_eq!(q.status, "draft");
     assert_eq!(q.store, "alpha", "the store is the project's name");
     assert_eq!(r.lane.as_str(), Lane::DRAFT);
@@ -671,7 +674,7 @@ async fn the_body_is_read_with_show_when_the_requirement_has_a_change() {
     let id = made_with_change(&m, &s, "mine", "add-auth").await;
     let other = made(&s, "other", "alpha").await; // same store, no change
     let d = s.get_request(&id).await.unwrap();
-    assert_eq!(d.request.body, "body of mine");
+    assert_eq!(d.request.body, "body of mine\n");
     assert!(!d.request.body_missing);
     assert!(body_source(&d).is_none(), "{:?}", d.missing_sources);
     assert_eq!(d.request.title, "mine");
@@ -786,11 +789,11 @@ async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
     let p = remote.show_proposal("add-auth").await.unwrap();
     assert_eq!(
         (p.body.as_str(), p.change.as_deref()),
-        ("## Why", Some("add-auth"))
+        ("## Why\n", Some("add-auth"))
     );
     assert!(p.updated_at.is_some());
     let sp = remote.show_specs("add-auth", "user-auth").await.unwrap();
-    assert_eq!(sp.body, "spec body");
+    assert_eq!(sp.body, "spec body\n");
     assert_eq!(sp.capability.as_deref(), Some("user-auth"));
     // what is not there is the peer's error
     assert!(matches!(
@@ -801,9 +804,11 @@ async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
         remote.show_proposal("no-such-change").await,
         Err(binone::openspec::OpenspecError::ToolFailed(_))
     ));
-    // the requirements of a change come with their bodies
-    let rs = remote.show_requirements_in("alpha", "add-auth").await;
-    assert!(rs.is_ok());
+    // a change with no requirement is the peer's error (2.0.0), not an empty list
+    assert!(matches!(
+        remote.show_requirements_in("alpha", "add-auth").await,
+        Err(binone::openspec::OpenspecError::ToolFailed(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1533,4 +1538,309 @@ fn an_item_the_tool_does_not_name_is_reported_and_an_unknown_schema_is_not_judge
         "a schema that names no item is not judged"
     );
     assert!(set.lacking_inputs("absent", ["x"]).is_empty());
+}
+
+// ------------------------------------------- answers of 2.0.0 and saves
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_id_is_taken_from_the_json_answer_and_the_next_update_works() {
+    // The mock answers {"id":"<UUID>"}; the id must be the UUID, not the text.
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    assert!(uuid::Uuid::parse_str(r.id.as_str()).is_ok(), "{}", r.id);
+    let r2 = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body: "next".into(),
+            project: "alpha".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.version, Version(2));
+    assert_eq!(m.requirement(r.id.as_str()).body, "next");
+    // one request, not two
+    let list = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_answer_of_create_is_not_stored_as_an_id() {
+    use binone::openspec::{NewRequirement, OpenSpecRemote, RemoteConfig};
+    // A peer that answers the id in a shape binone cannot read.
+    for bad in [
+        r#"{"id":""}"#,
+        r#"{"other":"x"}"#,
+        r#"{"id":7}"#,
+        "two words",
+    ] {
+        let url = odd_create_peer(bad).await;
+        let remote = OpenSpecRemote::new(RemoteConfig::new(url));
+        let e = remote
+            .create_requirement(&NewRequirement {
+                title: "t".into(),
+                body: "b".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), "external_outcome_unknown", "{bad}");
+    }
+}
+
+/// A peer of the newer form whose `create` answers the text `answer`.
+async fn odd_create_peer(answer: &str) -> String {
+    use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+    use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+    use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
+
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    struct Odd {
+        answer: String,
+        tool_router: ToolRouter<Self>,
+    }
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct A {
+        store: Option<String>,
+        artifact: Option<String>,
+        title: Option<String>,
+        body: Option<String>,
+    }
+    #[tool_router]
+    impl Odd {
+        #[tool(description = "create")]
+        async fn create(&self, Parameters(_): Parameters<A>) -> CallToolResult {
+            CallToolResult::success(vec![ContentBlock::text(self.answer.clone())])
+        }
+    }
+    #[tool_handler]
+    impl ServerHandler for Odd {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+    }
+    let answer = answer.to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = axum::Router::new().nest_service(
+        "/mcp",
+        StreamableHttpService::<Odd, LocalSessionManager>::new(
+            move || {
+                Ok(Odd {
+                    answer: answer.clone(),
+                    tool_router: Odd::tool_router(),
+                })
+            },
+            Default::default(),
+            StreamableHttpServerConfig::default(),
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mock_refuses_what_2_0_0_refuses() {
+    use binone::openspec::{OpenSpecRemote, RemoteConfig, RequirementUpdate};
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    let remote = OpenSpecRemote::new(RemoteConfig::new(m.url.clone()));
+    let id = r.id.as_str();
+    let upd = |u: RequirementUpdate| {
+        let remote = &remote;
+        async move { remote.update_requirement_in("alpha", id, &u).await }
+    };
+    let none = upd(RequirementUpdate::default()).await.unwrap_err();
+    assert!(
+        format!("{none}").contains("update needs at least one of status, change, title, body"),
+        "{none}"
+    );
+    for u in [
+        RequirementUpdate {
+            status: Some(String::new()),
+            ..Default::default()
+        },
+        RequirementUpdate {
+            title: Some(String::new()),
+            ..Default::default()
+        },
+        RequirementUpdate {
+            change: Some(String::new()),
+            ..Default::default()
+        },
+    ] {
+        let e = upd(u).await.unwrap_err();
+        assert!(
+            format!("{e}").contains("status, title and change must not be empty"),
+            "{e}"
+        );
+    }
+    // a created body comes back with a newline at its end
+    assert_eq!(m.requirement(id).body, "body of t\n");
+    // an empty body is allowed
+    upd(RequirementUpdate {
+        body: Some(String::new()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // show of a change with no requirement is an error, not an empty list
+    let e = remote
+        .show_requirements_in("alpha", "no-such")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e}").contains("No requirement of change no-such in store alpha"),
+        "{e}"
+    );
+    assert_eq!(m.requirement(id).body, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_of_managed_fields_only_never_calls_update() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    // nothing to send at all: every item unchanged
+    let r2 = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body_unchanged: true,
+            project: "alpha".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.version, Version(2));
+    assert!(!m.received.any("update"), "update was not even received");
+    // and with the change item unchanged, too
+    let r3 = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r2.version),
+            title_unchanged: true,
+            body_unchanged: true,
+            change_unchanged: true,
+            tags: vec!["a".into()],
+            project: "alpha".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.version, Version(3));
+    assert!(!m.received.any("update"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_title_for_an_existing_requirement_is_refused_and_changes_nothing() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    for empty in ["", "   "] {
+        let e = s
+            .save_draft_routed(SaveDraft {
+                id: Some(r.id.clone()),
+                base_version: Some(r.version),
+                title: empty.into(),
+                body_unchanged: true,
+                project: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("title"), "{e}");
+    }
+    assert!(!m.received.any("update"));
+    assert_eq!(m.requirement(r.id.as_str()).title, "t");
+    assert_eq!(
+        s.store().get_request(&r.id).unwrap().unwrap().version,
+        Version(1),
+        "the version is not raised"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_list_call_is_external_unavailable() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    m.state.lock().unwrap().list_call_fails = true;
+    let e = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e}");
+    // the same through the dry run of a submit, which lists too
+    let e = s.check_submit_routed(&r.id, r.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
+    let (_m, s) = with_mock(Form::V2);
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let g = gql(
+        &h,
+        &k,
+        "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version } }",
+        json!({"i":{"title":"T1","body":"b","project":"alpha","kind":"task","protocol":"spec-driven"}}),
+    )
+    .await;
+    let a = g["data"]["saveDraft"].clone();
+    let (id, v) = (a["id"].as_str().unwrap(), a["version"].as_i64().unwrap());
+    let fields = "id version title body bodyMissing bodyMissingReason change";
+    // managed fields only: openspec-mcp is not called
+    let g = gql(
+        &h,
+        &k,
+        &format!("mutation($i:SaveDraftInput!){{ saveDraft(input:$i){{ {fields} }} }}"),
+        json!({"i":{"id":id,"version":v,"tags":["x"]}}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let saved = g["data"]["saveDraft"].clone();
+    let read = gql(
+        &h,
+        &k,
+        &format!("query($i:String!){{ request(id:$i){{ {fields} }} }}"),
+        json!({"i": id}),
+    )
+    .await["data"]["request"]
+        .clone();
+    assert_eq!(saved, read, "save answers what `request` reads");
+    assert_eq!(saved["title"], "T1");
+    assert_eq!(saved["bodyMissing"], true);
+    assert_eq!(saved["bodyMissingReason"], "change_not_set");
+    // submit
+    let v = saved["version"].as_i64().unwrap();
+    let g = gql(
+        &h,
+        &k,
+        &format!("mutation($i:String!,$v:Int!){{ submitRequest(id:$i,version:$v){{ {fields} }} }}"),
+        json!({"i": id, "v": v}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let sub = g["data"]["submitRequest"].clone();
+    let read = gql(
+        &h,
+        &k,
+        &format!("query($i:String!){{ request(id:$i){{ {fields} }} }}"),
+        json!({"i": id}),
+    )
+    .await["data"]["request"]
+        .clone();
+    assert_eq!(sub, read, "submit answers what `request` reads");
+    assert_eq!(sub["title"], "T1");
+    assert_eq!(sub["bodyMissingReason"], "change_not_set");
 }

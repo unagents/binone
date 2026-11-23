@@ -230,6 +230,11 @@ impl Service {
                 cur.version.0, base.0
             )));
         }
+        if !input.title_unchanged && input.title.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "the title of a draft kept in openspec-mcp cannot be made empty".into(),
+            ));
+        }
         if !input.kind_unchanged {
             self.check_kind(&input.kind)?;
         }
@@ -241,8 +246,7 @@ impl Service {
         let update = RequirementUpdate {
             status: None,
             change: change.clone(),
-            title: (!input.title_unchanged && !input.title.trim().is_empty())
-                .then(|| input.title.clone()),
+            title: (!input.title_unchanged).then(|| input.title.clone()),
             body: (!input.body_unchanged).then(|| input.body.clone()),
         };
         // Managed fields only: openspec-mcp is not called.
@@ -304,6 +308,29 @@ impl Service {
             body_missing: update.body.is_none(),
             ..next
         })
+    }
+
+    /// What `request` would answer for `r`, for the answer of a save or a
+    /// submit that carries no title or body of its own (`body_missing`): the
+    /// request as read, and why its body cannot be read (the `reason` of
+    /// `requestDetail.missing_sources` for the item `body`). A request whose
+    /// body is present, or one that cannot be read now, is returned as it is.
+    pub async fn as_read(&self, r: Request) -> (Request, Option<String>) {
+        if !r.body_missing {
+            return (r, None);
+        }
+        match self.get_request(&r.id).await {
+            Ok(d) => {
+                let reason = d
+                    .missing_sources
+                    .iter()
+                    .find(|m| m.item.as_deref() == Some(BODY_ITEM))
+                    .and_then(|m| m.reason)
+                    .map(|x| x.as_str().to_string());
+                (d.request, reason)
+            }
+            Err(_) => (r, None),
+        }
     }
 
     // ---- todo ------------------------------------------------------------

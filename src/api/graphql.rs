@@ -127,6 +127,12 @@ impl From<Request> for GqlRequest {
     }
 }
 
+fn gql_read(r: Request, reason: Option<String>) -> GqlRequest {
+    let mut g: GqlRequest = r.into();
+    g.body_missing_reason = reason;
+    g
+}
+
 #[derive(SimpleObject)]
 pub struct GqlSummary {
     pub id: String,
@@ -328,9 +334,7 @@ impl Query {
             .find(|m| m.item.as_deref() == Some(crate::content::BODY_ITEM))
             .and_then(|m| m.reason)
             .map(|r| r.as_str().to_string());
-        let mut r: GqlRequest = d.request.into();
-        r.body_missing_reason = reason;
-        Ok(r)
+        Ok(gql_read(d.request, reason))
     }
 
     /// Full detail as JSON: steps, waits, intakes, allowed operations, merged
@@ -402,7 +406,8 @@ pub struct Mutation;
 #[Object]
 impl Mutation {
     async fn save_draft(&self, ctx: &Context<'_>, input: SaveDraftInput) -> Result<GqlRequest> {
-        svc(ctx)?
+        let s = svc(ctx)?;
+        let r = s
             .save_draft_routed(SaveDraft {
                 id: input.id.map(RequestId::new),
                 base_version: input.version.map(Version),
@@ -422,8 +427,9 @@ impl Mutation {
                 body: input.body.unwrap_or_default(),
             })
             .await
-            .map(Into::into)
-            .map_err(gql_err)
+            .map_err(gql_err)?;
+        let (r, reason) = s.as_read(r).await;
+        Ok(gql_read(r, reason))
     }
 
     /// draft -> todo.
@@ -433,11 +439,13 @@ impl Mutation {
         id: String,
         version: i64,
     ) -> Result<GqlRequest> {
-        svc(ctx)?
+        let s = svc(ctx)?;
+        let r = s
             .submit_request_routed(&RequestId::new(id), Version(version))
             .await
-            .map(Into::into)
-            .map_err(gql_err)
+            .map_err(gql_err)?;
+        let (r, reason) = s.as_read(r).await;
+        Ok(gql_read(r, reason))
     }
 
     /// Turn several drafts into todos all together or not at all (one

@@ -10,8 +10,8 @@ use binone::config::Config;
 use binone::error::{CoreError, ErrorKind, ExternalService, UnavailableReason};
 use binone::model::RequestId;
 use binone::openspec::{
-    parse_change_list, parse_change_status, parse_requirement_list, read_text_answer, Filter,
-    ListForm, NewArtifact, NewChange, NewRequirement, OpenSpecRemote, OpenspecError, RemoteConfig,
+    parse_change_list, parse_change_status, parse_requirement_list, read_answer, Filter, ListForm,
+    NewArtifact, NewChange, NewRequirement, OpenSpecRemote, OpenspecError, RemoteConfig,
     RequirementUpdate, ToolCheck, ToolOutput, UNSUPPORTED_OPERATIONS,
 };
 use binone::service::{SaveDraft, Service};
@@ -903,7 +903,10 @@ async fn k_v2_every_method_works_and_filter_matches() {
     let e = r
         .update_requirement(
             "00000000-0000-4000-8000-000000000000",
-            &RequirementUpdate::default(),
+            &RequirementUpdate {
+                title: Some("x".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -954,7 +957,10 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
     )
     .await;
     assert!(!e);
-    let id: String = serde_json::from_str(&id).expect("the id is a JSON string");
+    let id: String = serde_json::from_str::<Value>(&id).expect("the answer is JSON")["id"]
+        .as_str()
+        .expect("the answer is {\"id\":\"<UUID>\"}")
+        .to_string();
     let (e, _) = call("change", json!({"store":"s","name":"c1"})).await;
     assert!(!e);
     // (tool, input, text that must be in the failure)
@@ -1028,8 +1034,28 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":"nope"}),
+            json!({"store":"s","artifact":"requirement","id":"nope","title":"x"}),
             "no requirement",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id}),
+            "update needs at least one of status, change, title, body",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"status":""}),
+            "status, title and change must not be empty",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"change":"c1","title":""}),
+            "status, title and change must not be empty",
+        ),
+        (
+            "show",
+            json!({"store":"s","artifact":"requirement","change":"c1"}),
+            "No requirement of change c1 in store s",
         ),
     ];
     for (tool, input, needle) in bad {
@@ -1319,13 +1345,43 @@ fn q_answers_of_the_new_tools_are_read() {
             .unwrap_err()
             .contains("`id`")
     );
-    // an id or a change name: a JSON string or bare text
-    assert_eq!(read_text_answer("create", "\"abc\"").unwrap(), "abc");
-    assert_eq!(read_text_answer("create", " abc\n").unwrap(), "abc");
-    for bad in ["", "  ", "\"unterminated"] {
-        let e = read_text_answer("create", bad).unwrap_err();
+    // an id or a change name: a JSON object (2.0.0), a JSON string, or bare text
+    let uuid = "0b8c1f52-3f4e-4a56-9f3a-2f0d6a1c9e11";
+    assert_eq!(
+        read_answer("create", "id", &format!("{{\"id\":\"{uuid}\"}}")).unwrap(),
+        uuid
+    );
+    assert_eq!(
+        read_answer("update", "id", &format!(" {{\"id\": \"{uuid}\"}}\n")).unwrap(),
+        uuid
+    );
+    assert_eq!(
+        read_answer("change", "change", r#"{"change":"add-login"}"#).unwrap(),
+        "add-login"
+    );
+    assert_eq!(read_answer("create", "id", "\"abc\"").unwrap(), "abc");
+    assert_eq!(read_answer("create", "id", " abc\n").unwrap(), "abc");
+    // an answer of the wrong shape is never stored as an id
+    for bad in [
+        "",
+        "  ",
+        "\"unterminated",
+        "{}",
+        r#"{"id":""}"#,
+        r#"{"id":"  "}"#,
+        r#"{"id":5}"#,
+        r#"{"id":null}"#,
+        r#"{"change":"x"}"#,
+        r#"{"id":"a b"}"#,
+        r#"{"id":"#,
+        r#"["abc"]"#,
+        "two words",
+        "\"\"",
+    ] {
+        let e = read_answer("create", "id", bad).unwrap_err();
         assert_eq!(e.kind(), "external_outcome_unknown", "{bad:?}");
     }
+    assert!(read_answer("change", "change", r#"{"id":"x"}"#).is_err());
     // an unreadable answer of a reading tool is not "unknown"
     let e = OpenspecError::BadAnswer {
         tool: "list",

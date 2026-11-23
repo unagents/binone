@@ -620,25 +620,42 @@ fn put(m: &mut Args, key: &str, v: &Option<String>) {
     }
 }
 
-/// The id or name a state-changing tool answers: bare text, or a JSON string.
-pub fn read_text_answer(
+/// The id or name a state-changing tool answers. openspec-mcp 2.0.0 answers a
+/// JSON object (`{"id":"<UUID>"}` for `create` and `update`, `{"change":"<name>"}`
+/// for `change`); an earlier form answers bare text (or a JSON string). `key`
+/// is the item to take from an object. An empty value, a missing or non-string
+/// item, an object of another shape, or text that is not a single token is
+/// [`OpenspecError::BadAnswer`]: nothing is made up from it.
+pub fn read_answer(
     tool: &'static str,
+    key: &str,
     text: &str,
 ) -> std::result::Result<String, OpenspecError> {
+    let bad = |detail: String| OpenspecError::BadAnswer { tool, detail };
     let t = text.trim();
-    let value = if t.starts_with('"') {
-        serde_json::from_str::<String>(t).map_err(|e| OpenspecError::BadAnswer {
-            tool,
-            detail: format!("not a JSON string ({e}): {}", head(t)),
-        })?
+    let value = if t.starts_with('{') {
+        let v: Value = serde_json::from_str(t)
+            .map_err(|e| bad(format!("not a JSON object ({e}): {}", head(t))))?;
+        match v.get(key) {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => return Err(bad(format!("item `{key}` is not a string: {}", head(t)))),
+            None => return Err(bad(format!("no item `{key}` in the answer: {}", head(t)))),
+        }
+    } else if t.starts_with('"') {
+        serde_json::from_str::<String>(t)
+            .map_err(|e| bad(format!("not a JSON string ({e}): {}", head(t))))?
+            .trim()
+            .to_string()
+    } else if t.starts_with('[') {
+        return Err(bad(format!("unexpected JSON array: {}", head(t))));
     } else {
         t.to_string()
     };
     if value.is_empty() {
-        return Err(OpenspecError::BadAnswer {
-            tool,
-            detail: "empty answer".into(),
-        });
+        return Err(bad("empty answer".into()));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad(format!("not a single id or name: {}", head(&value))));
     }
     Ok(value)
 }
@@ -1100,7 +1117,7 @@ impl OpenSpecRemote {
         args.insert("store".into(), store.into());
         require_inputs(&set, tool, &args)?;
         let out = self.call_on(&peer, id, tool, args).await?;
-        read_text_answer(tool, &out.text)
+        read_answer(tool, answer_key(tool), &out.text)
     }
 
     async fn call(
@@ -1222,6 +1239,15 @@ impl OpenSpecRemote {
                 self.cfg.connect_timeout
             ))),
         }
+    }
+}
+
+/// The item of a state-changing tool's JSON answer that holds the value.
+fn answer_key(tool: &str) -> &'static str {
+    if tool == "change" {
+        "change"
+    } else {
+        "id"
     }
 }
 

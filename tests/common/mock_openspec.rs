@@ -9,8 +9,12 @@
 //! [`MockV2`] is the newer form: `list` (input `store`, `artifact`, `filter`),
 //! `create`, `change`, `update`, `status`; no `new`. Its inputs are checked as
 //! the tool specification says and every failure is `isError: true`; results
-//! are one JSON text (`list`), or the document id / change name as a JSON
-//! string (`create`, `update`, `change`).
+//! are one JSON text (`list`), or `{"id":"<UUID>"}` (`create`, `update`) /
+//! `{"change":"<name>"}` (`change`), as openspec-mcp 2.0.0 answers. As in
+//! 2.0.0: an `update` that changes nothing, or sets `status`, `title` or
+//! `change` to an empty text, fails; `show` of a change with no requirement
+//! fails; a created body comes back with a newline at its end; a `list` can
+//! fail as a call (not as `isError`) when [`StateV2::list_call_fails`] is set.
 //!
 //! Shared by `tests/openspec_remote.rs` and `examples/mock_openspec.rs`.
 #![allow(dead_code)] // each user takes a part
@@ -315,6 +319,9 @@ pub struct StateV2 {
     pub show_omit: Vec<String>,
     /// `show` is received and never answered.
     pub show_hang: bool,
+    /// `list` fails as a call (a protocol error, not `isError`), as when openspec-mcp
+    /// hits a database exception.
+    pub list_call_fails: bool,
     /// (name, schema)
     pub changes: Vec<(String, String)>,
     pub requirements: Vec<Requirement>,
@@ -366,7 +373,20 @@ pub struct UpdateCall {
 pub const MOCK_SCHEMA_ARTIFACTS: [&str; 4] = ["proposal", "specs", "design", "tasks"];
 
 fn id_text(id: &str) -> CallToolResult {
-    ok(serde_json::to_string(id).unwrap(), "")
+    ok(serde_json::json!({ "id": id }).to_string(), "")
+}
+
+fn change_text(name: &str) -> CallToolResult {
+    ok(serde_json::json!({ "change": name }).to_string(), "")
+}
+
+/// The body as 2.0.0 keeps it: with a newline at its end.
+fn with_newline(body: String) -> String {
+    if body.ends_with('\n') {
+        body
+    } else {
+        body + "\n"
+    }
 }
 
 fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, CallToolResult> {
@@ -435,11 +455,8 @@ impl MockV2 {
     }
 }
 
-#[tool_router]
 impl MockV2 {
-    #[tool(description = "list changes or requirements")]
-    async fn list(&self, Parameters(a): Parameters<ListArgsV2>) -> CallToolResult {
-        self.received.push("list", a.artifact.as_deref());
+    fn list_inner(&self, a: ListArgsV2) -> CallToolResult {
         if let Err(e) = need(&a.store, "store") {
             return e;
         }
@@ -486,6 +503,24 @@ impl MockV2 {
             "",
         )
     }
+}
+
+#[tool_router]
+impl MockV2 {
+    #[tool(description = "list changes or requirements")]
+    async fn list(
+        &self,
+        Parameters(a): Parameters<ListArgsV2>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        self.received.push("list", a.artifact.as_deref());
+        if self.state.lock().unwrap().list_call_fails {
+            return Err(rmcp::ErrorData::internal_error(
+                "SqliteError: database is locked",
+                None,
+            ));
+        }
+        Ok(self.list_inner(a))
+    }
 
     #[tool(description = "create a requirement or a schema artifact")]
     async fn create(&self, Parameters(a): Parameters<CreateArgs>) -> CallToolResult {
@@ -519,7 +554,7 @@ impl MockV2 {
                 title,
                 status: a.status.clone().unwrap_or_else(|| "draft".into()),
                 change: a.change.clone(),
-                body,
+                body: with_newline(body),
                 updated_at: 1_700_000_000_000 + st.clock,
             };
             let id = r.id.clone();
@@ -550,7 +585,7 @@ impl MockV2 {
             artifact: artifact.clone(),
             change: change.clone(),
             capability: a.capability.clone(),
-            body,
+            body: with_newline(body),
             updated_at: 1_700_000_000_000 + st.clock,
         };
         st.docs.push(doc);
@@ -577,7 +612,7 @@ impl MockV2 {
         }
         let schema = a.schema.clone().unwrap_or_else(|| "spec-driven".into());
         st.changes.push((name.clone(), schema));
-        id_text(&name)
+        change_text(&name)
     }
 
     #[tool(description = "update a requirement")]
@@ -597,6 +632,13 @@ impl MockV2 {
             Ok(i) => i.to_string(),
             Err(e) => return e,
         };
+        if a.status.is_none() && a.change.is_none() && a.title.is_none() && a.body.is_none() {
+            return failed("update needs at least one of status, change, title, body".into());
+        }
+        let empty = |v: &Option<String>| v.as_deref() == Some("");
+        if empty(&a.status) || empty(&a.title) || empty(&a.change) {
+            return failed("status, title and change must not be empty".into());
+        }
         let store = a.store.clone().unwrap_or_default();
         let (hang, fail) = {
             let mut st = self.state.lock().unwrap();
@@ -682,8 +724,10 @@ impl MockV2 {
                     .filter(|r| r.store == store && r.change.as_deref() == Some(&change))
                     .filter(|r| !st.show_omit.contains(&r.id))
                     .collect();
-                if mine.is_empty() && !st.changes.iter().any(|(n, _)| *n == change) {
-                    return failed(format!("change {change:?} has no requirement"));
+                if mine.is_empty() {
+                    return failed(format!(
+                        "No requirement of change {change} in store {store}"
+                    ));
                 }
                 let items: Vec<serde_json::Value> = mine
                     .iter()
