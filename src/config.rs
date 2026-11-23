@@ -54,9 +54,10 @@ pub struct KeysSection {
 pub struct HttpSection {
     /// Allowed `Origin` values for the MCP endpoint.
     pub allowed_origins: Vec<String>,
-    /// Allowed `Host` header values for the MCP endpoint (`name` or `name:port`).
-    /// Default: loopback only. An empty list also means loopback only; the check
-    /// is never switched off.
+    /// Allowed `Host` header values for `POST /key` only (`name` or `name:port`;
+    /// DNS-rebinding guard for the entry that needs no key). `/graphql` and
+    /// `/mcp` are not checked against it. Default: loopback only. An empty list
+    /// also means loopback only.
     pub allowed_hosts: Vec<String>,
 }
 
@@ -260,6 +261,35 @@ impl Config {
             Ok(r) => r.iter().any(|n| n.contains(&peer)),
             Err(_) => false,
         }
+    }
+
+    /// Is this `Host` header value accepted on `POST /key`? Matches
+    /// `[http] allowed_hosts` (host compared case-insensitively; a port in the
+    /// list entry must match, an entry without a port matches any port). An
+    /// empty list means loopback only.
+    pub fn host_allowed(&self, host: &str) -> bool {
+        fn norm(a: &str) -> Option<(String, Option<u16>)> {
+            let a = axum::http::uri::Authority::try_from(a.trim()).ok()?;
+            let h = a.host().trim_matches(['[', ']']).to_ascii_lowercase();
+            Some((h, a.port_u16()))
+        }
+        let Some((h, port)) = norm(host) else {
+            return false;
+        };
+        let fallback;
+        let list = if self.http.allowed_hosts.is_empty() {
+            fallback = default_allowed_hosts();
+            &fallback
+        } else {
+            &self.http.allowed_hosts
+        };
+        list.iter().filter_map(|a| norm(a)).any(|(ah, ap)| {
+            ah == h
+                && match ap {
+                    Some(p) => port == Some(p),
+                    None => true,
+                }
+        })
     }
 
     pub fn origin_allowed(&self, origin: &str) -> bool {

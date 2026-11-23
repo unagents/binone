@@ -9,13 +9,17 @@ port = 47610            # default listening port
 db_path = "binone.db"   # one SQLite file
 
 [keys]
-# CIDR ranges (or single IPs) allowed to obtain a key. Empty = nobody.
+# CIDR ranges (or single IPs) allowed to obtain a key (POST /key only; a request
+# from outside gets 403). A key, once issued, works from any address. Empty = nobody.
 # This file is the source of truth for the ranges.
 allowed_ranges = []
 
 [http]
 allowed_origins = []
-# Host header values accepted on /mcp (default: loopback only).
+# Host header values accepted on POST /key only (default: loopback only; an empty
+# list also means loopback only). This guards the keyless entry against DNS
+# rebinding. /graphql and /mcp are not checked against it: with a valid key they
+# are served for any Host and any source address.
 # allowed_hosts = ["localhost", "127.0.0.1", "::1", "192.0.2.10:47610"]
 
 [scheduler]

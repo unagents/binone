@@ -1,5 +1,5 @@
-//! `/mcp` checks the `Host` header against `[http] allowed_hosts` (default:
-//! loopback only). The key and Origin checks stay in force either way.
+//! `/mcp` is guarded by the key alone: any `Host` is served with a key, 401
+//! without one. (`[http] allowed_hosts` applies to `POST /key` only.)
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
@@ -49,38 +49,18 @@ async fn call(hosts: Option<Vec<&str>>, host: &str, with_key: bool) -> u16 {
 }
 
 #[tokio::test]
-async fn default_config_accepts_loopback_and_refuses_other_hosts() {
+async fn keyed_mcp_is_served_for_any_host() {
+    // `[http] allowed_hosts` does not apply to /mcp.
     assert_eq!(call(None, "127.0.0.1:47610", true).await, 200);
-    assert_eq!(call(None, "localhost:47610", true).await, 200);
-    assert_eq!(call(None, "binone.example.test:47610", true).await, 403);
-    assert_eq!(call(None, "192.0.2.10:47610", true).await, 403);
+    assert_eq!(call(None, "binone.example.test:47610", true).await, 200);
+    assert_eq!(call(None, "192.0.2.10:47610", true).await, 200);
+    let hosts = Some(vec!["127.0.0.1"]);
+    assert_eq!(call(hosts, "other.example.test", true).await, 200);
+    assert_eq!(call(Some(vec![]), "binone.example.test", true).await, 200);
 }
 
 #[tokio::test]
-async fn configured_host_is_accepted_and_others_stay_refused() {
-    let hosts = Some(vec!["127.0.0.1", "binone.example.test:47610"]);
-    assert_eq!(
-        call(hosts.clone(), "binone.example.test:47610", true).await,
-        200
-    );
-    assert_eq!(
-        call(hosts.clone(), "other.example.test:47610", true).await,
-        403
-    );
-    assert_eq!(call(hosts, "127.0.0.1:47610", true).await, 200);
-}
-
-#[tokio::test]
-async fn empty_host_list_does_not_switch_the_check_off() {
-    assert_eq!(
-        call(Some(vec![]), "binone.example.test:47610", true).await,
-        403
-    );
-    assert_eq!(call(Some(vec![]), "127.0.0.1:47610", true).await, 200);
-}
-
-#[tokio::test]
-async fn an_allowed_host_still_needs_a_key() {
-    let hosts = Some(vec!["binone.example.test"]);
-    assert_eq!(call(hosts, "binone.example.test", false).await, 401);
+async fn keyless_mcp_is_401_for_any_host() {
+    assert_eq!(call(None, "127.0.0.1:47610", false).await, 401);
+    assert_eq!(call(None, "binone.example.test", false).await, 401);
 }

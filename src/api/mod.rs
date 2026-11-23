@@ -1,4 +1,11 @@
-//! HTTP entry points: key issuance (`POST /key`) and GraphQL (`POST /graphql`).
+//! HTTP entry points: key issuance (`POST /key`), GraphQL (`POST /graphql`) and
+//! MCP (`/mcp`).
+//!
+//! `POST /key` has no key to protect it, so it is limited to the configured
+//! source IP ranges (`[keys] allowed_ranges`) and to the `[http] allowed_hosts`
+//! `Host` values (DNS-rebinding guard). `/graphql` and `/mcp` are protected by
+//! the key alone: with a valid Bearer key they are served whatever the source
+//! address and `Host` header are; without one they answer 401.
 //!
 //! Requests without an `Origin` header are accepted (the desktop client calls
 //! from its native side). When an `Origin` is present it must be one of the
@@ -12,7 +19,7 @@ use crate::keys::ApiKey;
 use crate::service::Service;
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -48,13 +55,36 @@ pub fn router(service: Arc<Service>) -> Router {
 async fn issue_key(
     State(s): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
+    // DNS-rebinding guard: only here, where no key is needed. A request with
+    // no Host header at all (not a browser) is not refused on that ground.
+    if let Some(host) = headers.get(header::HOST) {
+        if !host
+            .to_str()
+            .map(|h| s.service.config().host_allowed(h))
+            .unwrap_or(false)
+        {
+            return forbidden("この Host では鍵を発行できません（[http] allowed_hosts の範囲外）");
+        }
+    }
     // Socket peer only; never X-Forwarded-For.
     match s.service.issue_key(peer.ip()) {
         Ok(Some(key)) => Json(serde_json::json!({ "key": key.expose() })).into_response(),
-        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Ok(None) => forbidden(
+            "この接続元 IP アドレスには鍵を発行できません（[keys] allowed_ranges の範囲外）",
+        ),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+fn forbidden(reason: &'static str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        reason,
+    )
+        .into_response()
 }
 
 async fn require_key(State(s): State<ApiState>, req: Request, next: Next) -> Response {

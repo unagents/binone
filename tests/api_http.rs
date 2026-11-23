@@ -71,6 +71,94 @@ async fn key_out_of_range_is_403() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
+async fn send_raw(r: &Router, peer: &str, req: Request<Body>) -> (StatusCode, String) {
+    let mut req = req;
+    let addr: SocketAddr = format!("{peer}:50000").parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let res = r.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn key_out_of_range_is_403_with_a_japanese_reason() {
+    let r = router();
+    let (s, body) = send_raw(&r, "198.51.100.9", key_req()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(body.contains("発行できません"), "{body}");
+}
+
+#[tokio::test]
+async fn key_with_a_host_outside_the_list_is_403_even_from_an_allowed_ip() {
+    let r = router();
+    for host in ["evil.example.test", "192.0.2.10:47610"] {
+        let req = Request::post("/key")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        let (s, body) = send_raw(&r, "203.0.113.3", req).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{host}");
+        assert!(body.contains("Host"), "{body}");
+    }
+    let req = Request::post("/key")
+        .header(header::HOST, "localhost:47610")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _) = send_raw(&r, "203.0.113.3", req).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+fn mcp_init(key: Option<&str>, host: &str) -> Request<Body> {
+    let mut b = Request::post("/mcp")
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(k) = key {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {k}"));
+    }
+    b.body(Body::from(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn keyed_graphql_and_mcp_work_from_outside_ip_and_host() {
+    let r = router();
+    let k = get_key(&r).await;
+    // 198.51.100.9 is outside allowed_ranges; the Host is not in allowed_hosts.
+    let mut req = gql_req(Some(&k), "{ serverInfo { version } }", json!({}));
+    req.headers_mut()
+        .insert(header::HOST, "far.example.test:47610".parse().unwrap());
+    let (s, v) = send(&r, "198.51.100.9", req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["data"]["serverInfo"]["version"].is_string(), "{v}");
+    let (s, _) = send(&r, "198.51.100.9", mcp_init(Some(&k), "far.example.test")).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn keyless_or_bad_key_is_401_from_any_source() {
+    let r = router();
+    for peer in ["203.0.113.3", "198.51.100.9"] {
+        let mut req = gql_req(None, "{ serverInfo { version } }", json!({}));
+        req.headers_mut()
+            .insert(header::HOST, "far.example.test".parse().unwrap());
+        assert_eq!(send(&r, peer, req).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(&r, peer, mcp_init(None, "far.example.test")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&r, peer, mcp_init(Some("nope"), "far.example.test"))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
 #[tokio::test]
 async fn graphql_without_key_is_401() {
     let r = router();

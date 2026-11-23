@@ -118,19 +118,24 @@ See `binone.example.toml`. Main settings:
 - `[storage] db_path`: the SQLite file (requests, lanes, waits, intakes, key hashes).
 - `[keys] allowed_ranges`: source IP ranges (CIDR) that may obtain a key. Empty = nobody.
 - `[http] allowed_origins`: Origins accepted when an Origin header is sent.
-- `[http] allowed_hosts`: `Host` header values accepted on `/mcp` (default: `localhost`,
-  `127.0.0.1`, `::1`; an empty list also means loopback only). A remote client that
-  reaches the server by name or address needs that value here, e.g.
+- `[http] allowed_hosts`: `Host` header values accepted on `POST /key` **only** (default: `localhost`,
+  `127.0.0.1`, `::1`; an empty list also means loopback only). It guards the keyless entry against DNS
+  rebinding. It does not apply to `/graphql` and `/mcp`. A client that fetches its key by name or
+  address needs that value here, e.g.
   `allowed_hosts = ["localhost", "127.0.0.1", "::1", "binone.example.test:47610", "192.0.2.10:47610"]`.
-  A key is still required, and the Origin rule still applies.
 - `[scheduler] interval_secs`: periodic processing interval.
 - `[openspec] endpoint, connect_timeout_ms, call_timeout_ms, store`: connection to the stand-alone
   openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected; content stays in SQLite.
 
 HTTP interface (no TLS in this build):
 
-- `POST /key` (no body): 200 `{"key": "..."}` from an allowed source IP, otherwise 403.
-- Everything else needs `Authorization: Bearer <key>` (401 otherwise):
+- `POST /key` (no body): 200 `{"key": "..."}` only from a source IP in `[keys] allowed_ranges` and
+  with a `Host` in `[http] allowed_hosts`; otherwise 403 with a reason in the body. The socket peer
+  address is used (never `X-Forwarded-For`). A request without a `Host` header is not refused on that ground.
+- Everything else needs `Authorization: Bearer <key>` (401 otherwise, whatever the source). With a
+  valid key, `/graphql` and `/mcp` are served from any source address and for any `Host`, so a client
+  on another network (VPN, Tailscale, ...) can use them; the server still listens on the configured
+  `[server] addr, port`:
   - `POST /graphql` and `/mcp` (Streamable HTTP MCP) give the same operations; MCP uses snake_case tool
     names and JSON in the answer, GraphQL camelCase fields. A request without an `Origin` header is
     accepted; one with an `Origin` must be allowed.
