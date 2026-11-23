@@ -43,6 +43,15 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
   `unsupported_by_openspec_mcp`; they are never reported as "no history" or "done".
 - No header is sent by default. `OpenSpecRemote::with_header_hook` is the place to add headers when a connection is made.
 
+### Checking against a real openspec-mcp (manual)
+
+`OpenSpecRemote::check_tools` compares the endpoint's tool names with what binone calls (`list`, `new`, `status`).
+`tests/live_openspec.rs` does that and calls `list` / `status` for real (ignored by default):
+`BINONE_LIVE_OPENSPEC_ENDPOINT=http://<host>:<port>/mcp cargo test --test live_openspec -- --ignored --nocapture`.
+It prints the tool names, the counts and the items it could read, and says which tool / argument / item differs.
+`new` is tested only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1` (it creates `binone-live-test-<time>`; there is no delete tool).
+Without the endpoint variable the test panics instead of passing.
+
 ## Server (Rust)
 
 Build: `cargo build --release` (binary `target/release/binone-server`). Test: `cargo test`.

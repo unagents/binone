@@ -7,7 +7,8 @@ use binone::config::Config;
 use binone::error::{CoreError, ErrorKind, ExternalService, UnavailableReason};
 use binone::model::RequestId;
 use binone::openspec::{
-    OpenSpecRemote, OpenspecError, RemoteConfig, ToolOutput, UNSUPPORTED_OPERATIONS,
+    parse_change_list, parse_change_status, OpenSpecRemote, OpenspecError, RemoteConfig, ToolCheck,
+    ToolOutput, UNSUPPORTED_OPERATIONS,
 };
 use binone::service::{SaveDraft, Service};
 use binone::store::Store;
@@ -30,6 +31,8 @@ struct CallArgs {
 #[allow(dead_code)] // read by #[tool_handler]
 struct Mock {
     changes: Arc<Mutex<Vec<String>>>,
+    /// Count of `new` requests that reached the handler (set before it can answer).
+    new_received: Arc<std::sync::atomic::AtomicUsize>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -53,6 +56,8 @@ impl Mock {
             .into_iter()
             .next()
             .ok_or("change name required")?;
+        self.new_received
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if name == "hang" {
             // request received, never answered
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -91,6 +96,8 @@ struct Server {
     seen: Arc<Mutex<Vec<String>>>,
     /// TCP connections accepted so far.
     accepted: Arc<std::sync::atomic::AtomicUsize>,
+    /// `new` requests the mock has received.
+    new_received: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Server {
@@ -104,6 +111,8 @@ impl Server {
         let s2 = seen.clone();
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let a2 = accepted.clone();
+        let new_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = new_received.clone();
         // a stopped server's listener is released asynchronously: bounded retry on the same port
         let mut tries = 0;
         let listener = loop {
@@ -132,6 +141,7 @@ impl Server {
                     move || {
                         Ok(Mock {
                             changes: changes.clone(),
+                            new_received: n2.clone(),
                             tool_router: Mock::tool_router(),
                         })
                     },
@@ -163,6 +173,7 @@ impl Server {
             rt: Some(rt),
             seen,
             accepted,
+            new_received,
         }
     }
 
@@ -178,6 +189,10 @@ impl Server {
 
     fn accepted(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn new_received(&self) -> usize {
+        self.new_received.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn headers(&self) -> Vec<String> {
@@ -392,7 +407,12 @@ async fn e3_new_cut_after_the_request_is_outcome_unknown() {
     assert!(text(r.list(&[]).await).starts_with("store="));
     let r2 = r.clone();
     let pending = tokio::spawn(async move { r2.new_change(&["hang"]).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // stop only once the mock has the `new` request in hand (bounded wait, no fixed sleep)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while srv.new_received() == 0 {
+        assert!(Instant::now() < deadline, "the mock never received `new`");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     srv.stop();
     let started = Instant::now();
     let err = pending.await.unwrap().unwrap_err();
@@ -405,6 +425,7 @@ async fn e3_new_cut_after_the_request_is_outcome_unknown() {
         ),
         "{err:?}"
     );
+    assert_eq!(err.kind(), "external_outcome_unknown");
     let e: CoreError = err.into();
     assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
     assert!(matches!(
@@ -554,4 +575,76 @@ async fn g_header_added_by_the_hook_is_sent() {
         .with_header_hook(Arc::new(|| vec![("bad name".into(), "v".into())]));
     let e: CoreError = bad.list(&[]).await.unwrap_err().into();
     assert_unavailable(e);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn g_tool_check_against_the_mock_and_against_missing_names() {
+    let srv = Server::start(0);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    let mut offered = r.list_tools().await.unwrap();
+    offered.sort();
+    assert_eq!(offered, ["list", "new", "status"]);
+    let check = r.check_tools().await.unwrap();
+    assert!(check.is_compatible(), "{}", check.describe());
+    assert!(check.missing.is_empty());
+
+    let c = ToolCheck::from_offered(vec!["list".into(), "propose".into()]);
+    assert!(!c.is_compatible());
+    assert_eq!(c.missing, ["new", "status"]);
+    let d = c.describe();
+    assert!(
+        d.contains("new, status") && d.contains("list, propose"),
+        "{d}"
+    );
+
+    // an endpoint nobody answers: the question itself fails (not "incompatible")
+    let r = OpenSpecRemote::new(cfg(&format!("http://127.0.0.1:{}/mcp", dead_port())));
+    assert!(matches!(
+        r.check_tools().await,
+        Err(OpenspecError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn h_answers_are_read_into_binone_types_and_mismatches_are_told() {
+    let l = parse_change_list(r#"{"changes":[{"name":"a","x":1},{"name":"b"}]}"#).unwrap();
+    assert_eq!(
+        l.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(parse_change_list(r#"[{"name":"a"}]"#).unwrap().len(), 1);
+    assert!(parse_change_list("store=default changes=")
+        .unwrap_err()
+        .contains("not JSON"));
+    assert!(parse_change_list(r#"{"items":[]}"#)
+        .unwrap_err()
+        .contains("`changes`"));
+    assert!(parse_change_list(r#"[{"title":"a"}]"#)
+        .unwrap_err()
+        .contains("`name`"));
+
+    let s = parse_change_status(
+        r#"{"changeName":"a","isComplete":false,"artifacts":[{"id":"proposal","status":"done"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(s.change_name, "a");
+    assert_eq!(s.is_complete, Some(false));
+    assert_eq!(s.artifacts[0].id, "proposal");
+    assert!(parse_change_status(r#"{"name":"a"}"#)
+        .unwrap_err()
+        .contains("`changeName`"));
+}
+
+#[test]
+fn i_error_kind_agrees_with_the_converted_kind() {
+    let lost = OpenspecError::ConnectionLost {
+        tool: "new",
+        detail: "x".into(),
+    };
+    assert_eq!(lost.kind(), "external_outcome_unknown");
+    let read = OpenspecError::ConnectionLost {
+        tool: "list",
+        detail: "x".into(),
+    };
+    assert_eq!(read.kind(), "external_unavailable");
 }

@@ -35,6 +35,7 @@ use rmcp::service::{Peer, RoleClient, RunningService, ServiceError, ServiceExt};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,9 +121,13 @@ pub enum OpenspecError {
 }
 
 impl OpenspecError {
-    /// Stable kind string.
+    /// Stable kind string. It agrees with the [`CoreError`] this converts to:
+    /// a lost or unanswered `new` is `external_outcome_unknown`.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Timeout { tool: "new", .. } | Self::ConnectionLost { tool: "new", .. } => {
+                "external_outcome_unknown"
+            }
             Self::Unavailable(_) | Self::ConnectionLost { .. } | Self::Timeout { .. } => {
                 "external_unavailable"
             }
@@ -162,6 +167,54 @@ impl From<OpenspecError> for CoreError {
     }
 }
 
+/// Tools binone calls on openspec-mcp (the three it uses today).
+pub const EXPECTED_TOOLS: [&str; 3] = ["list", "new", "status"];
+
+/// Result of comparing the offered tool names with [`EXPECTED_TOOLS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCheck {
+    /// Every tool name the endpoint offers, in the order it gave them.
+    pub offered: Vec<String>,
+    /// Expected names the endpoint does not offer.
+    pub missing: Vec<&'static str>,
+}
+
+impl ToolCheck {
+    pub fn from_offered(offered: Vec<String>) -> Self {
+        let missing = EXPECTED_TOOLS
+            .iter()
+            .copied()
+            .filter(|n| !offered.iter().any(|o| o == n))
+            .collect();
+        Self { offered, missing }
+    }
+
+    /// Every expected tool is offered.
+    pub fn is_compatible(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// One readable sentence for a log line or a settings screen.
+    pub fn describe(&self) -> String {
+        if self.is_compatible() {
+            format!(
+                "openspec-mcp offers all expected tools ({})",
+                EXPECTED_TOOLS.join(", ")
+            )
+        } else {
+            format!(
+                "openspec-mcp lacks the tool(s) binone calls: {} (it offers: {})",
+                self.missing.join(", "),
+                if self.offered.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.offered.join(", ")
+                }
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteConfig {
     /// Streamable HTTP endpoint of openspec-mcp.
@@ -188,6 +241,74 @@ impl RemoteConfig {
             call_timeout: Duration::from_millis(s.call_timeout_ms),
             store: s.store.clone(),
         })
+    }
+}
+
+/// One change as `list` reports it (fields binone does not use are ignored).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChangeSummary {
+    pub name: String,
+}
+
+/// One artifact of a change as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArtifactStatus {
+    pub id: String,
+    pub status: String,
+}
+
+/// A change as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeStatus {
+    pub change_name: String,
+    #[serde(default)]
+    pub is_complete: Option<bool>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactStatus>,
+}
+
+/// Read the text of a `list` call: `{"changes":[{"name":..}]}` or `[{"name":..}]`.
+/// The error says which part did not fit.
+pub fn parse_change_list(text: &str) -> std::result::Result<Vec<ChangeSummary>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| {
+        format!(
+            "`list` answered text that is not JSON ({e}): {}",
+            head(text)
+        )
+    })?;
+    let items = match &v {
+        Value::Array(_) => v.clone(),
+        Value::Object(o) => o.get("changes").cloned().ok_or_else(|| {
+            format!(
+                "`list` answered a JSON object without the item `changes` (items: {})",
+                o.keys().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })?,
+        _ => {
+            return Err(format!(
+                "`list` answered JSON that is neither an array nor an object: {}",
+                head(text)
+            ))
+        }
+    };
+    serde_json::from_value(items)
+        .map_err(|e| format!("`list` items do not fit binone's change (needs `name`): {e}"))
+}
+
+/// Read the text of a `status` call.
+pub fn parse_change_status(text: &str) -> std::result::Result<ChangeStatus, String> {
+    serde_json::from_str(text).map_err(|e| {
+        format!("`status` answer does not fit binone's change status (needs `changeName`; optional `isComplete`, `artifacts[{{id,status}}]`): {e}; answer: {}", head(text))
+    })
+}
+
+fn head(text: &str) -> String {
+    let t: String = text.chars().take(120).collect();
+    if t.len() < text.len() {
+        format!("{t}...")
+    } else {
+        t
     }
 }
 
@@ -253,6 +374,38 @@ impl OpenSpecRemote {
     /// `status`.
     pub async fn status_of(&self, args: &[&str]) -> std::result::Result<ToolOutput, OpenspecError> {
         self.call("status", args).await
+    }
+
+    /// Names of the tools the endpoint offers (MCP `tools/list`, every page).
+    pub async fn list_tools(&self) -> std::result::Result<Vec<String>, OpenspecError> {
+        const TOOL: &str = "tools/list";
+        let (peer, id) = self.peer().await?;
+        match tokio::time::timeout(self.cfg.call_timeout, peer.list_all_tools()).await {
+            Err(_) => {
+                self.forget(id).await;
+                Err(OpenspecError::Timeout {
+                    tool: TOOL,
+                    limit: self.cfg.call_timeout,
+                })
+            }
+            Ok(Err(ServiceError::McpError(e))) => Err(OpenspecError::ToolFailed(e.to_string())),
+            Ok(Err(e)) => {
+                self.forget(id).await;
+                Err(OpenspecError::ConnectionLost {
+                    tool: TOOL,
+                    detail: e.to_string(),
+                })
+            }
+            Ok(Ok(tools)) => Ok(tools.into_iter().map(|t| t.name.to_string()).collect()),
+        }
+    }
+
+    /// Compare the endpoint's tools with the names binone uses
+    /// ([`EXPECTED_TOOLS`]). Usable for a connection check at start-up or from a
+    /// settings screen: `Ok` says what is there and what is missing; `Err` means
+    /// the endpoint could not be asked at all.
+    pub async fn check_tools(&self) -> std::result::Result<ToolCheck, OpenspecError> {
+        Ok(ToolCheck::from_offered(self.list_tools().await?))
     }
 
     async fn call(
