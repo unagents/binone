@@ -5,15 +5,20 @@
 //!   cargo test --test live_openspec -- --ignored --nocapture
 //! ```
 //!
-//! - `live_openspec_read_only`: initialize, tool names (`list`, `new`, `status`),
-//!   then `list` and `status` are called and read into binone's types.
-//!   If `list` is empty, `status` is skipped: the last output line then says
-//!   `status は未確認`.
-//! - `live_openspec_new`: runs only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1`; it
-//!   creates one change named `binone-live-test-<unix time>`, checks it shows
-//!   up in `list`, then calls `status` on that name and reads the answer into
-//!   binone's type. There is no delete tool: the name is printed so it can be
-//!   removed by hand.
+//! - `live_openspec_read_only`: initialize, tool names, then the change list
+//!   and `status` are called and read into binone's types. If the change list
+//!   is empty, `status` is skipped: the last output line then says
+//!   `status は未確認`. When the endpoint offers the newer form of `list`
+//!   (input `artifact`), the requirement list (read only, no body) is read
+//!   too; when it does not, one line says that check was NOT RUN.
+//! - `live_openspec_new`: runs only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1`.
+//!   With the newer form (`create`, `change`, `update` offered) it creates one
+//!   requirement titled `binone-live-test-<unix time>`, updates its title, and
+//!   checks that the requirement list shows it with the new title; the id is
+//!   printed. With the 1.0.0 form (`new` offered) it creates one change named
+//!   `binone-live-test-<unix time>`, checks it shows up in the list, then calls
+//!   `status` on that name. There is no delete tool: the id / name is printed so
+//!   it can be removed by hand.
 //!
 //! Environment: `BINONE_LIVE_OPENSPEC_ENDPOINT` (required),
 //! `BINONE_LIVE_OPENSPEC_STORE` (store id; default `default`),
@@ -23,9 +28,11 @@
 //! A difference from what binone expects is printed as a sentence that names the
 //! tool, the argument and the item, and fails the test.
 
+#![allow(deprecated)] // `new_change`: the 1.0.0 form is still checked
+
 use binone::openspec::{
-    parse_change_list, parse_change_status, OpenSpecRemote, OpenspecError, RemoteConfig,
-    ToolOutput, EXPECTED_TOOLS,
+    parse_change_status, ChangeSummary, ListForm, NewRequirement, OpenSpecRemote, OpenspecError,
+    RemoteConfig, RequirementUpdate, ToolOutput, EXPECTED_TOOLS,
 };
 
 const STORE_VAR: &str = "BINONE_LIVE_OPENSPEC_STORE";
@@ -53,6 +60,19 @@ fn must(tool: &str, args: &[&str], r: Result<ToolOutput, OpenspecError>) -> Tool
     })
 }
 
+/// The change list in whichever form the endpoint has. An answer binone cannot
+/// read is a mismatch (returned as a problem); any other failure panics.
+async fn changes(r: &OpenSpecRemote, problems: &mut Vec<String>) -> Vec<ChangeSummary> {
+    match r.list_changes(None).await {
+        Ok(c) => c,
+        Err(OpenspecError::BadAnswer { tool, detail }) => {
+            problems.push(format!("tool `{tool}` (changes): {detail}"));
+            vec![]
+        }
+        Err(e) => panic!("tool `list` (changes): the call failed, binone expected an answer: {e}"),
+    }
+}
+
 /// Tool names, checked against what binone calls. Returns the problems found.
 async fn check_tools(r: &OpenSpecRemote) -> Vec<String> {
     let check = r
@@ -65,7 +85,10 @@ async fn check_tools(r: &OpenSpecRemote) -> Vec<String> {
         check.offered.len(),
         check.offered.join(", ")
     );
-    println!("tools binone uses: {}", EXPECTED_TOOLS.join(", "));
+    println!(
+        "tools binone uses: {} and (`new`, or `create` + `change` + `update`)",
+        EXPECTED_TOOLS.join(", ")
+    );
     if check.is_compatible() {
         println!("tool names: all expected names are offered");
         vec![]
@@ -80,20 +103,36 @@ async fn live_openspec_read_only() {
     let r = remote();
     let mut problems = check_tools(&r).await;
 
-    let out = must("list", &["--json"], r.list(&["--json"]).await);
-    let changes = match parse_change_list(&out.text) {
-        Ok(c) => c,
-        Err(e) => {
-            problems.push(format!("tool `list`, args [\"--json\"]: {e}"));
-            vec![]
-        }
-    };
+    let changes = changes(&r, &mut problems).await;
     let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
     println!(
         "list: {} change(s) read as binone changes: [{}]",
         names.len(),
         names.join(", ")
     );
+
+    // requirement list: only when the endpoint offers the newer form of `list`
+    let tools = r.tool_set().await.expect("tool list");
+    if tools.list_form() == Some(ListForm::Artifact) {
+        match r.list_requirements(None).await {
+            Ok(reqs) => println!(
+                "requirement list: {} requirement(s) read: [{}]",
+                reqs.len(),
+                reqs.iter()
+                    .map(|q| format!("{}:{}", q.id, q.status.as_deref().unwrap_or("(no status)")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(OpenspecError::BadAnswer { tool, detail }) => {
+                problems.push(format!("tool `{tool}` (requirement): {detail}"))
+            }
+            Err(e) => panic!("tool `list` (requirement): the call failed: {e}"),
+        }
+    } else {
+        println!(
+            "requirement list: NOT RUN (this openspec-mcp does not offer `list` with the input `artifact`; nothing was checked)"
+        );
+    }
 
     let mut status_checked = false;
     match names.first() {
@@ -147,28 +186,93 @@ async fn live_openspec_new() {
     if std::env::var(ALLOW_NEW_VAR).as_deref() != Ok("1") {
         // still demand the endpoint, so a missing setting is not hidden by the skip
         let _ = remote();
-        println!("new: NOT RUN ({ALLOW_NEW_VAR}=1 is not set; nothing was created)");
+        println!("create/update/new: NOT RUN ({ALLOW_NEW_VAR}=1 is not set; nothing was created)");
         return;
     }
     let r = remote();
+    let check = r
+        .check_tools()
+        .await
+        .unwrap_or_else(|e| panic!("MCP initialize / tools/list failed: {e}"));
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let name = format!("binone-live-test-{stamp}");
-    let out = must("new", &[&name], r.new_change(&[&name]).await);
+    if check.has_new_form() {
+        new_form(&r, &name).await;
+    } else if check.has_legacy_new() {
+        legacy_new(&r, &name).await;
+    } else {
+        println!(
+            "create/update/new: NOT RUN (this openspec-mcp offers neither `create` + `change` + `update` nor `new`: {}; nothing was created)",
+            check.describe()
+        );
+    }
+    r.shutdown().await;
+}
+
+/// The newer form: one requirement is created, its title updated, and the
+/// requirement list must show it with the new title.
+async fn new_form(r: &OpenSpecRemote, name: &str) {
+    let id = r
+        .create_requirement(&NewRequirement {
+            title: name.to_string(),
+            body: "made by binone's live test; safe to delete".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("tool `create` (requirement): {e}"));
+    println!("create requirement: id {id} (no delete tool: remove it by hand if wanted)");
+    let renamed = format!("{name}-renamed");
+    let got = r
+        .update_requirement(
+            &id,
+            &RequirementUpdate {
+                title: Some(renamed.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tool `update` (requirement {id}): {e}"));
+    println!("update requirement: answered id {got}");
+    let listed = r
+        .list_requirements(None)
+        .await
+        .unwrap_or_else(|e| panic!("tool `list` (requirement): {e}"));
+    let found = listed.iter().find(|q| q.id == id);
+    println!(
+        "list after update: {} requirement(s); id {id} present: {}, title: {:?}",
+        listed.len(),
+        found.is_some(),
+        found.and_then(|q| q.title.clone())
+    );
+    assert_eq!(got, id, "tool `update` answered a different id");
+    let found = found.unwrap_or_else(|| {
+        panic!("tool `create` answered success for {id}, but `list` (requirement) does not show it")
+    });
+    assert_eq!(
+        found.title.as_deref(),
+        Some(renamed.as_str()),
+        "tool `update` answered success but `list` shows another title"
+    );
+}
+
+/// The 1.0.0 form: a change is made with `new`, and shows up in the list and in `status`.
+async fn legacy_new(r: &OpenSpecRemote, name: &str) {
+    let out = must("new", &[name], r.new_change(&[name]).await);
     println!("new `{name}`: created, answer: {}", out.text.trim());
     if !out.stderr.is_empty() {
         println!("new stderr (not read as the answer): {}", out.stderr.trim());
     }
 
-    let out = must("list", &["--json"], r.list(&["--json"]).await);
-    let changes = parse_change_list(&out.text)
-        .unwrap_or_else(|e| panic!("tool `list`, args [\"--json\"]: {e}"));
-    let found = changes.iter().any(|c| c.name == name);
+    let mut problems = Vec::new();
+    let listed = changes(r, &mut problems).await;
+    assert!(problems.is_empty(), "{problems:?}");
+    let found = listed.iter().any(|c| c.name == name);
     println!(
         "list after new: {} change(s); `{name}` present: {found}",
-        changes.len()
+        listed.len()
     );
     println!("cleanup: openspec-mcp has no delete tool; remove `{name}` by hand if wanted");
     assert!(
@@ -177,8 +281,8 @@ async fn live_openspec_new() {
     );
 
     // status on the change just made, read into binone's type
-    let args = ["--change", name.as_str(), "--json"];
-    let out = must("status", &args, r.status_of_change(&name).await);
+    let args = ["--change", name, "--json"];
+    let out = must("status", &args, r.status_of_change(name).await);
     let s = parse_change_status(&out.text)
         .unwrap_or_else(|e| panic!("tool `status`, args {args:?}: {e}"));
     println!(
@@ -191,7 +295,6 @@ async fn live_openspec_new() {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    r.shutdown().await;
     assert_eq!(
         s.change_name, name,
         "tool `status` answered a different `changeName`"

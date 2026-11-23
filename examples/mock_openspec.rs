@@ -8,12 +8,14 @@
 //! ```
 //!
 //! Binds 127.0.0.1 only (port from `MOCK_OPENSPEC_PORT`, default: any free one),
-//! keeps its changes in memory, and runs until it is killed.
+//! keeps its data in memory, and runs until it is killed. It has the 1.0.0
+//! form (`list`/`new`/`status`) by default; `MOCK_OPENSPEC_FORM=v2` gives the
+//! newer form (`list` with `artifact`/`filter`, `create`, `change`, `update`, `status`).
 
 #[path = "../tests/common/mock_openspec.rs"]
 mod mock_openspec;
 
-use mock_openspec::{Mock, Received};
+use mock_openspec::{Mock, MockV2, Received, StateV2};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -28,14 +30,25 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("bind");
-    let changes = Arc::new(Mutex::new(Vec::new()));
     let received = Received::default();
-    let service: StreamableHttpService<Mock, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(Mock::with_state(changes.clone(), received.clone())),
-        Default::default(),
-        StreamableHttpServerConfig::default(),
-    );
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = if std::env::var("MOCK_OPENSPEC_FORM").as_deref() == Ok("v2") {
+        let state = Arc::new(Mutex::new(StateV2::default()));
+        let service: StreamableHttpService<MockV2, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(MockV2::with_state(state.clone(), received.clone())),
+                Default::default(),
+                StreamableHttpServerConfig::default(),
+            );
+        axum::Router::new().nest_service("/mcp", service)
+    } else {
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let service: StreamableHttpService<Mock, LocalSessionManager> = StreamableHttpService::new(
+            move || Ok(Mock::with_state(changes.clone(), received.clone())),
+            Default::default(),
+            StreamableHttpServerConfig::default(),
+        );
+        axum::Router::new().nest_service("/mcp", service)
+    };
     println!("http://{}/mcp", listener.local_addr().unwrap());
     axum::serve(listener, router).await.unwrap();
 }

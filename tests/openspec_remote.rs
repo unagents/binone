@@ -1,14 +1,18 @@
 //! The openspec-mcp boundary against a small MCP server on a real TCP port
 //! (in-process, in its own runtime so it can be stopped and brought back on
 //! the same port).
+//!
+//! `new_change` is deprecated (kept for the 1.0.0 form), and is still tested.
+#![allow(deprecated)]
 
 use binone::boundary::{Boundaries, OpenSpecClient};
 use binone::config::Config;
 use binone::error::{CoreError, ErrorKind, ExternalService, UnavailableReason};
 use binone::model::RequestId;
 use binone::openspec::{
-    parse_change_list, parse_change_status, OpenSpecRemote, OpenspecError, RemoteConfig, ToolCheck,
-    ToolOutput, UNSUPPORTED_OPERATIONS,
+    parse_change_list, parse_change_status, parse_requirement_list, read_text_answer, Filter,
+    ListForm, NewArtifact, NewChange, NewRequirement, OpenSpecRemote, OpenspecError, RemoteConfig,
+    RequirementUpdate, ToolCheck, ToolOutput, UNSUPPORTED_OPERATIONS,
 };
 use binone::service::{SaveDraft, Service};
 use binone::store::Store;
@@ -20,7 +24,16 @@ use std::time::{Duration, Instant};
 
 #[path = "common/mock_openspec.rs"]
 mod mock_openspec;
-use mock_openspec::{Mock, Received};
+use mock_openspec::{Mock, MockOdd, MockV2, Received, StateV2};
+
+/// Which form of openspec-mcp the mock server has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `list(store, args)`, `new`, `status`.
+    V1,
+    /// `list(store, artifact, filter)`, `create`, `change`, `update`, `status`.
+    V2,
+}
 
 /// The mock server: its own runtime thread; dropping the runtime closes the
 /// listener and every connection (a server that went away).
@@ -33,10 +46,17 @@ struct Server {
     accepted: Arc<std::sync::atomic::AtomicUsize>,
     /// Requests received by the tools.
     received: Received,
+    /// Names of every `tools/call` that reached the server (read from the HTTP
+    /// request body, so a call to a tool the server does not have is counted too).
+    calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
     fn start(port: u16) -> Server {
+        Self::start_form(port, Form::V1)
+    }
+
+    fn start_form(port: u16, form: Form) -> Server {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -48,6 +68,8 @@ impl Server {
         let a2 = accepted.clone();
         let received = Received::default();
         let rc = received.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls2 = calls.clone();
         // a stopped server's listener is released asynchronously: bounded retry on the same port
         let mut tries = 0;
         let listener = loop {
@@ -70,31 +92,65 @@ impl Server {
                 .tap_io(move |_| {
                     a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 });
-            let changes = Arc::new(Mutex::new(Vec::new()));
-            let service: StreamableHttpService<Mock, LocalSessionManager> =
-                StreamableHttpService::new(
-                    move || Ok(Mock::with_state(changes.clone(), rc.clone())),
-                    Default::default(),
-                    StreamableHttpServerConfig::default(),
-                );
-            let router =
-                axum::Router::new()
-                    .nest_service("/mcp", service)
-                    .layer(axum::middleware::from_fn(
-                        move |req: axum::extract::Request, next: axum::middleware::Next| {
-                            let s = s2.clone();
-                            async move {
-                                for (k, v) in req.headers() {
-                                    s.lock().unwrap().push(format!(
-                                        "{}: {}",
-                                        k,
-                                        v.to_str().unwrap_or("")
-                                    ));
+            let service = match form {
+                Form::V1 => {
+                    let changes = Arc::new(Mutex::new(Vec::new()));
+                    axum::Router::new().nest_service(
+                        "/mcp",
+                        StreamableHttpService::<Mock, LocalSessionManager>::new(
+                            move || Ok(Mock::with_state(changes.clone(), rc.clone())),
+                            Default::default(),
+                            StreamableHttpServerConfig::default(),
+                        ),
+                    )
+                }
+                Form::V2 => {
+                    let state = Arc::new(Mutex::new(StateV2::default()));
+                    axum::Router::new().nest_service(
+                        "/mcp",
+                        StreamableHttpService::<MockV2, LocalSessionManager>::new(
+                            move || Ok(MockV2::with_state(state.clone(), rc.clone())),
+                            Default::default(),
+                            StreamableHttpServerConfig::default(),
+                        ),
+                    )
+                }
+            };
+            let router = service.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let s = s2.clone();
+                    let calls = calls2.clone();
+                    async move {
+                        for (k, v) in req.headers() {
+                            s.lock()
+                                .unwrap()
+                                .push(format!("{}: {}", k, v.to_str().unwrap_or("")));
+                        }
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1 << 22)
+                            .await
+                            .unwrap_or_default();
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            let msgs = match v {
+                                serde_json::Value::Array(a) => a,
+                                one => vec![one],
+                            };
+                            for m in msgs {
+                                if m["method"] == "tools/call" {
+                                    calls.lock().unwrap().push(
+                                        m["params"]["name"].as_str().unwrap_or("").to_string(),
+                                    );
                                 }
-                                next.run(req).await
                             }
-                        },
-                    ));
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ));
             axum::serve(listener, router).await.unwrap();
         });
         Server {
@@ -103,7 +159,12 @@ impl Server {
             seen,
             accepted,
             received,
+            calls,
         }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
 
     fn url(&self) -> String {
@@ -430,7 +491,8 @@ async fn e5_new_that_cannot_connect_is_unavailable() {
     // told, so for `new` it counts as "after sending" (outcome unknown); a read stays unavailable
     let mut srv = Server::start(0);
     let r = OpenSpecRemote::new(cfg(&srv.url()));
-    assert!(text(r.list(&[]).await).starts_with("store="));
+    // the tool list is read once per connection; with it known, the request is sent
+    assert!(r.check_tools().await.unwrap().has_legacy_new());
     srv.stop();
     let e: CoreError = r.new_change(&["c2"]).await.unwrap_err().into();
     assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
@@ -564,12 +626,21 @@ async fn g_tool_check_against_the_mock_and_against_missing_names() {
 
     let c = ToolCheck::from_offered(vec!["list".into(), "propose".into()]);
     assert!(!c.is_compatible());
-    assert_eq!(c.missing, ["new", "status"]);
+    assert_eq!(c.missing, ["status", "create", "change", "update"]);
     let d = c.describe();
     assert!(
-        d.contains("new, status") && d.contains("list, propose"),
+        d.contains("status, create, change, update") && d.contains("list, propose"),
         "{d}"
     );
+    // the newer form is as compatible as the 1.0.0 form
+    let c = ToolCheck::from_offered(
+        ["list", "create", "change", "update", "status"]
+            .map(String::from)
+            .to_vec(),
+    );
+    assert!(c.is_compatible() && c.has_new_form() && !c.has_legacy_new());
+    let c = ToolCheck::from_offered(["list", "create", "status"].map(String::from).to_vec());
+    assert_eq!(c.missing, ["change", "update"]);
 
     // an endpoint nobody answers: the question itself fails (not "incompatible")
     let r = OpenSpecRemote::new(cfg(&format!("http://127.0.0.1:{}/mcp", dead_port())));
@@ -627,4 +698,635 @@ fn i_error_kind_agrees_with_the_converted_kind() {
 fn j_status_args_are_option_form() {
     use binone::openspec::status_args;
     assert_eq!(status_args("a"), ["--change", "a", "--json"]);
+}
+
+// ------------------------------------------------- the newer form (v2 mock)
+
+fn tool_failed(e: OpenspecError) -> String {
+    match e {
+        OpenspecError::ToolFailed(m) => m,
+        other => panic!("expected the other side's failure, got {other:?}"),
+    }
+}
+
+fn not_supported_text(e: OpenspecError) -> String {
+    assert_eq!(e.kind(), "unsupported_by_openspec_mcp", "{e:?}");
+    assert!(matches!(e, OpenspecError::NotSupported { .. }), "{e:?}");
+    let m = e.to_string();
+    assert!(m.contains("openspec-mcp 未対応"), "{m}");
+    // it is "refused", not unavailable and not "outcome unknown"
+    let c: CoreError = e.into();
+    match c {
+        CoreError::ExternalUnavailable {
+            reason: UnavailableReason::Refused,
+            detail,
+            ..
+        } => assert!(
+            detail.starts_with("unsupported_by_openspec_mcp"),
+            "{detail}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn k_v2_every_method_works_and_filter_matches() {
+    let srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    let check = r.check_tools().await.unwrap();
+    assert!(check.is_compatible() && check.has_new_form() && !check.has_legacy_new());
+    assert_eq!(
+        r.tool_set().await.unwrap().list_form(),
+        Some(ListForm::Artifact)
+    );
+
+    // change: the answer is the change name; a duplicate is the other side's failure
+    let nc = NewChange {
+        name: "add-auth".into(),
+        description: Some("login".into()),
+        goal: Some("let people in".into()),
+        schema: None,
+    };
+    assert_eq!(r.create_change(&nc).await.unwrap(), "add-auth");
+    assert!(tool_failed(r.create_change(&nc).await.unwrap_err()).contains("already exists"));
+    let names: Vec<_> = r
+        .list_changes(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["add-auth"]);
+    assert_eq!(
+        r.list_changes(Some(&Filter::new("name", "add-auth")))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(r
+        .list_changes(Some(&Filter::new("name", "other")))
+        .await
+        .unwrap()
+        .is_empty());
+
+    // requirement: create (status defaults to draft), list without body
+    let id1 = r
+        .create_requirement(&NewRequirement {
+            title: "Login".into(),
+            body: "people log in".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(id1.len(), 36, "{id1}");
+    let id2 = r
+        .create_requirement(&NewRequirement {
+            title: "Logout".into(),
+            body: "people log out".into(),
+            status: Some("open".into()),
+            change: Some("add-auth".into()),
+        })
+        .await
+        .unwrap();
+    let all = r.list_requirements(None).await.unwrap();
+    assert_eq!(all.len(), 2);
+    let first = all.iter().find(|x| x.id == id1).unwrap();
+    assert_eq!(first.title.as_deref(), Some("Login"));
+    assert_eq!(first.status.as_deref(), Some("draft"));
+    assert_eq!(first.change, None, "an item that is not there stays None");
+    assert!(first.updated_at.is_some());
+    let second = all.iter().find(|x| x.id == id2).unwrap();
+    assert_eq!(second.change.as_deref(), Some("add-auth"));
+
+    // filter: match, no match, a key no item has, a key only some items have
+    let ids = |v: Vec<binone::openspec::RequirementSummary>| {
+        v.into_iter().map(|x| x.id).collect::<Vec<_>>()
+    };
+    let f = |k: &str, v: &str| Filter::new(k, v);
+    assert_eq!(
+        ids(r
+            .list_requirements(Some(&f("status", "draft")))
+            .await
+            .unwrap()),
+        [id1.clone()]
+    );
+    assert_eq!(
+        ids(r
+            .list_requirements(Some(&f("status", "open")))
+            .await
+            .unwrap()),
+        [id2.clone()]
+    );
+    assert!(r
+        .list_requirements(Some(&f("status", "done")))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(r
+        .list_requirements(Some(&f("nokey", "x")))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        ids(r
+            .list_requirements(Some(&f("change", "add-auth")))
+            .await
+            .unwrap()),
+        [id2.clone()]
+    );
+
+    // schema artifacts
+    let art = |a: &str, cap: Option<&str>| NewArtifact {
+        artifact: a.into(),
+        change: "add-auth".into(),
+        body: "## Why".into(),
+        capability: cap.map(String::from),
+    };
+    assert!(!r
+        .create_artifact(&art("proposal", None))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!r
+        .create_artifact(&art("specs", Some("user-auth")))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        tool_failed(r.create_artifact(&art("specs", None)).await.unwrap_err())
+            .contains("capability")
+    );
+    assert!(
+        tool_failed(r.create_artifact(&art("steps", None)).await.unwrap_err()).contains("schema")
+    );
+    let mut missing = art("proposal", None);
+    missing.change = "no-such-change".into();
+    assert!(tool_failed(r.create_artifact(&missing).await.unwrap_err()).contains("does not exist"));
+
+    // update: only the items given change; the answer is the id
+    let got = r
+        .update_requirement(
+            &id1,
+            &RequirementUpdate {
+                status: Some("open".into()),
+                change: Some("add-auth".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, id1);
+    let now = r.list_requirements(None).await.unwrap();
+    let u = now.iter().find(|x| x.id == id1).unwrap();
+    assert_eq!(
+        (u.status.as_deref(), u.change.as_deref(), u.title.as_deref()),
+        (Some("open"), Some("add-auth"), Some("Login"))
+    );
+    assert!(u.updated_at > first.updated_at);
+    r.update_requirement(
+        &id1,
+        &RequirementUpdate {
+            title: Some("Sign in".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let now = r
+        .list_requirements(Some(&f("title", "Sign in")))
+        .await
+        .unwrap();
+    assert_eq!(ids(now), [id1.clone()]);
+    // an id without a document is an error; nothing is created by it
+    let e = r
+        .update_requirement(
+            "00000000-0000-4000-8000-000000000000",
+            &RequirementUpdate::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(tool_failed(e).contains("no requirement"));
+    assert_eq!(r.list_requirements(None).await.unwrap().len(), 2);
+    // the other side's failure is not "outcome unknown"
+    let e = r.create_change(&nc).await.unwrap_err();
+    assert_eq!(e.kind(), "external_tool_failed");
+    let c: CoreError = e.into();
+    assert_ne!(c.kind(), ErrorKind::ExternalOutcomeUnknown);
+}
+
+/// The v2 mock answers a missing or wrong input with `isError: true` (the
+/// specification's input checks), seen through a raw client.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_v2_mock_checks_its_inputs_as_specified() {
+    use rmcp::model::{CallToolRequestParams, ClientConfig, ProtocolVersion};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+    use serde_json::{json, Value};
+    let srv = Server::start_form(0, Form::V2);
+    let client = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .serve(StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(srv.url().as_str()),
+        ))
+        .await
+        .unwrap();
+    let peer = client.peer().clone();
+    let call = |tool: &'static str, args: Value| {
+        let peer = peer.clone();
+        async move {
+            let Value::Object(m) = args else { panic!() };
+            let res = peer
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(m))
+                .await
+                .unwrap_or_else(|e| panic!("{tool}: protocol error instead of isError: {e}"));
+            let t = res.content[0].as_text().unwrap().text.clone();
+            (res.is_error == Some(true), t)
+        }
+    };
+    // good calls first: so that "unknown id" etc. have something to differ from
+    let (e, id) = call(
+        "create",
+        json!({"store":"s","artifact":"requirement","title":"t","body":"b"}),
+    )
+    .await;
+    assert!(!e);
+    let id: String = serde_json::from_str(&id).expect("the id is a JSON string");
+    let (e, _) = call("change", json!({"store":"s","name":"c1"})).await;
+    assert!(!e);
+    // (tool, input, text that must be in the failure)
+    let bad: Vec<(&str, Value, &str)> = vec![
+        ("list", json!({}), "store"),
+        ("list", json!({"store":""}), "store"),
+        ("list", json!({"store":"s","artifact":"specs"}), "artifact"),
+        ("list", json!({"store":"s","filter":"status"}), "filter"),
+        (
+            "list",
+            json!({"store":"s","filter":{"key":"status"}}),
+            "filter",
+        ),
+        (
+            "list",
+            json!({"store":"s","filter":{"key":"status","value":1}}),
+            "filter",
+        ),
+        (
+            "list",
+            json!({"store":"s","filter":{"key":"a","value":"b","x":"c"}}),
+            "filter",
+        ),
+        (
+            "create",
+            json!({"artifact":"requirement","title":"t","body":"b"}),
+            "store",
+        ),
+        (
+            "create",
+            json!({"store":"s","title":"t","body":"b"}),
+            "artifact",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","title":"t"}),
+            "body",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","body":"b"}),
+            "title",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"proposal","body":"b"}),
+            "change",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"specs","change":"c1","body":"b"}),
+            "capability",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"nonsense","change":"c1","body":"b"}),
+            "schema",
+        ),
+        ("change", json!({"store":"s"}), "name"),
+        ("change", json!({"store":"s","name":"c1"}), "already exists"),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement"}),
+            "id",
+        ),
+        ("update", json!({"store":"s","id":id}), "artifact"),
+        (
+            "update",
+            json!({"store":"s","artifact":"proposal","id":id}),
+            "requirement",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":"nope"}),
+            "no requirement",
+        ),
+    ];
+    for (tool, input, needle) in bad {
+        let (is_error, text) = call(tool, input.clone()).await;
+        assert!(is_error, "{tool} {input}: expected isError, got {text}");
+        assert!(text.contains(needle), "{tool} {input}: {text}");
+    }
+    // nothing the failures asked for was done
+    let (_, t) = call("list", json!({"store":"s","artifact":"requirement"})).await;
+    assert_eq!(parse_requirement_list(&t).unwrap().len(), 1);
+    // the declared inputs are what the client sniffs
+    let tools = client.peer().list_all_tools().await.unwrap();
+    let list = tools.iter().find(|t| t.name == "list").unwrap();
+    let props = list.input_schema["properties"].as_object().unwrap();
+    assert!(
+        props.contains_key("artifact")
+            && props.contains_key("filter")
+            && !props.contains_key("args")
+    );
+    let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["change", "create", "list", "status", "update"]);
+}
+
+/// A request whose answer is lost after it was sent: the outcome is unknown
+/// (create, change and update alike); the other side's refusal is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn m_v2_state_changing_calls_cut_after_sending_are_outcome_unknown() {
+    macro_rules! cut_case {
+        ($tag:expr, $setup:expr, $call:expr, $tool:expr) => {{
+            let mut srv = Server::start_form(0, Form::V2);
+            let r = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
+            let setup: Box<dyn Fn(Arc<OpenSpecRemote>) -> _> = Box::new($setup);
+            let tag: String = setup(r.clone()).await;
+            let call = $call;
+            let r2 = r.clone();
+            let tag2 = tag.clone();
+            let pending = tokio::spawn(async move { call(r2, tag2).await });
+            let expect = $tag(&tag);
+            srv.received.wait_for(&expect).await; // the request has reached the server
+            srv.stop();
+            let err = pending.await.unwrap().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OpenspecError::ConnectionLost { tool: $tool, .. }
+                        | OpenspecError::Timeout { tool: $tool, .. }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.kind(), "external_outcome_unknown");
+            let e: CoreError = err.into();
+            assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+        }};
+    }
+    cut_case!(
+        |_: &String| "create:requirement".to_string(),
+        |_r| async { String::new() },
+        |r: Arc<OpenSpecRemote>, _t: String| async move {
+            r.create_requirement(&NewRequirement {
+                title: "hang".into(),
+                body: "b".into(),
+                ..Default::default()
+            })
+            .await
+        },
+        "create"
+    );
+    cut_case!(
+        |_: &String| "change:hang".to_string(),
+        |_r| async { String::new() },
+        |r: Arc<OpenSpecRemote>, _t: String| async move {
+            r.create_change(&NewChange {
+                name: "hang".into(),
+                ..Default::default()
+            })
+            .await
+        },
+        "change"
+    );
+    cut_case!(
+        |t: &String| format!("update:{t}"),
+        |r: Arc<OpenSpecRemote>| async move {
+            r.create_requirement(&NewRequirement {
+                title: "t".into(),
+                body: "b".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        },
+        |r: Arc<OpenSpecRemote>, id: String| async move {
+            r.update_requirement(
+                &id,
+                &RequirementUpdate {
+                    title: Some("hang".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+        },
+        "update"
+    );
+
+    // no answer in time: also unknown
+    let srv = Server::start_form(0, Form::V2);
+    let mut c = cfg(&srv.url());
+    c.call_timeout = Duration::from_millis(500);
+    let r = OpenSpecRemote::new(c);
+    let err = r
+        .create_change(&NewChange {
+            name: "hang".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(srv.received.has("change:hang"));
+    assert!(matches!(err, OpenspecError::Timeout { tool: "change", .. }));
+    assert_eq!(err.kind(), "external_outcome_unknown");
+
+    // cannot connect: nothing was sent, so "unavailable"
+    let _ports = PORT_USE.lock().await;
+    let r = OpenSpecRemote::new(cfg(&format!("http://127.0.0.1:{}/mcp", dead_port())));
+    let e: CoreError = r
+        .create_requirement(&NewRequirement::default())
+        .await
+        .unwrap_err()
+        .into();
+    assert_unavailable(e);
+
+    // a reading call that is cut stays "unavailable"
+    let mut srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    assert!(r.list_requirements(None).await.unwrap().is_empty());
+    srv.stop();
+    let e = r.list_requirements(None).await.unwrap_err();
+    assert_eq!(e.kind(), "external_unavailable");
+    assert_unavailable(e.into());
+}
+
+/// A 1.0.0 openspec-mcp: the new operations are told apart as "not supported"
+/// and are never sent (read from the HTTP requests the server got).
+#[tokio::test(flavor = "multi_thread")]
+async fn n_v1_new_operations_are_not_supported_and_not_sent() {
+    let srv = Server::start_form(0, Form::V1);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    assert_eq!(
+        r.tool_set().await.unwrap().list_form(),
+        Some(ListForm::Legacy)
+    );
+    let create = r
+        .create_requirement(&NewRequirement {
+            title: "t".into(),
+            body: "b".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(not_supported_text(create).contains("`create`"));
+    let art = r
+        .create_artifact(&NewArtifact {
+            artifact: "proposal".into(),
+            change: "c".into(),
+            body: "b".into(),
+            capability: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(not_supported_text(art).contains("`create`"));
+    let change = r
+        .create_change(&NewChange {
+            name: "c".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(not_supported_text(change).contains("`change`"));
+    let update = r
+        .update_requirement("id", &RequirementUpdate::default())
+        .await
+        .unwrap_err();
+    assert!(not_supported_text(update).contains("`update`"));
+    let reqs = r.list_requirements(None).await.unwrap_err();
+    let m = not_supported_text(reqs);
+    assert!(
+        m.contains("`artifact`") && m.contains("list, new, status"),
+        "{m}"
+    );
+    let filtered = r
+        .list_changes(Some(&Filter::new("name", "x")))
+        .await
+        .unwrap_err();
+    assert!(not_supported_text(filtered).contains("`filter`"));
+    // none of them reached the server: no tools/call at all
+    assert!(srv.calls().is_empty(), "sent: {:?}", srv.calls());
+    for t in ["create", "change", "update"] {
+        assert!(
+            !srv.received.has(&format!("{t}:requirement")) && !srv.received.has(&format!("{t}:c"))
+        );
+    }
+
+    // the 1.0.0 `list` still lists changes (a plain call, no filter) and `new` still works
+    assert!(r.list_changes(None).await.unwrap().is_empty());
+    assert_eq!(srv.calls(), ["list"]);
+    let created = r.new_change(&["c1"]).await.unwrap();
+    assert_eq!(created.text, "Created change 'c1'");
+    let names: Vec<_> = r
+        .list_changes(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["c1"]);
+}
+
+/// The newer form has no `new`: the old method is refused before sending.
+#[tokio::test(flavor = "multi_thread")]
+async fn o_v2_has_no_new_and_it_is_not_sent() {
+    let srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    let m = not_supported_text(r.new_change(&["c1"]).await.unwrap_err());
+    assert!(m.contains("`new`") && m.contains("create"), "{m}");
+    assert!(srv.calls().is_empty(), "sent: {:?}", srv.calls());
+    // a connection with no `list` at all
+    let t = binone::openspec::ToolSet::default();
+    assert_eq!(t.list_form(), None);
+}
+
+/// A `list` whose input form cannot be told is called in the newer form, and a
+/// refusal is "not supported".
+#[tokio::test(flavor = "multi_thread")]
+async fn p_unknown_list_form_is_tried_and_a_refusal_is_not_supported() {
+    let received = Received::default();
+    let rc = received.clone();
+    let service: StreamableHttpService<MockOdd, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(MockOdd::new(rc.clone())),
+        Default::default(),
+        StreamableHttpServerConfig::default(),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(l, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    let r = OpenSpecRemote::new(cfg(&url));
+    assert_eq!(
+        r.tool_set().await.unwrap().list_form(),
+        Some(ListForm::Unknown)
+    );
+    let m = not_supported_text(r.list_requirements(None).await.unwrap_err());
+    assert!(m.contains("not understood") && m.contains("neither"), "{m}");
+    assert!(received.has("list:"), "it was tried");
+    task.abort();
+}
+
+#[test]
+fn q_answers_of_the_new_tools_are_read() {
+    let l = parse_requirement_list(
+        r#"{"requirements":[{"id":"u1","title":"t","status":"draft","change":"c","updatedAt":1700000000000},{"id":"u2","x":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].updated_at, Some(1_700_000_000_000));
+    assert_eq!(
+        (
+            l[1].title.clone(),
+            l[1].status.clone(),
+            l[1].change.clone(),
+            l[1].updated_at
+        ),
+        (None, None, None, None)
+    );
+    assert!(parse_requirement_list("plain")
+        .unwrap_err()
+        .contains("not JSON"));
+    assert!(parse_requirement_list(r#"{"changes":[]}"#)
+        .unwrap_err()
+        .contains("`requirements`"));
+    assert!(
+        parse_requirement_list(r#"{"requirements":[{"title":"t"}]}"#)
+            .unwrap_err()
+            .contains("`id`")
+    );
+    // an id or a change name: a JSON string or bare text
+    assert_eq!(read_text_answer("create", "\"abc\"").unwrap(), "abc");
+    assert_eq!(read_text_answer("create", " abc\n").unwrap(), "abc");
+    for bad in ["", "  ", "\"unterminated"] {
+        let e = read_text_answer("create", bad).unwrap_err();
+        assert_eq!(e.kind(), "external_outcome_unknown", "{bad:?}");
+    }
+    // an unreadable answer of a reading tool is not "unknown"
+    let e = OpenspecError::BadAnswer {
+        tool: "list",
+        detail: "x".into(),
+    };
+    assert_eq!(e.kind(), "external_bad_answer");
 }

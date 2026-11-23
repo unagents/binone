@@ -1,9 +1,18 @@
-//! A small MCP server shaped like the real openspec-mcp 1.0.0 as measured:
+//! Two small MCP servers shaped like openspec-mcp.
+//!
+//! [`Mock`] is the 1.0.0 form as measured:
 //! tools `list`, `new`, `status`; input `{store, args}`; the answer is the CLI's
 //! stdout as one text content, then (when the CLI printed anything on stderr)
 //! a second text content that starts with `stderr:\n`; a CLI failure is
-//! `isError: true`. Shared by `tests/openspec_remote.rs` and
-//! `examples/mock_openspec.rs`.
+//! `isError: true`.
+//!
+//! [`MockV2`] is the newer form: `list` (input `store`, `artifact`, `filter`),
+//! `create`, `change`, `update`, `status`; no `new`. Its inputs are checked as
+//! the tool specification says and every failure is `isError: true`; results
+//! are one JSON text (`list`), or the document id / change name as a JSON
+//! string (`create`, `update`, `change`).
+//!
+//! Shared by `tests/openspec_remote.rs` and `examples/mock_openspec.rs`.
 #![allow(dead_code)] // each user takes a part
 
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -144,55 +153,433 @@ impl Mock {
     /// as the CLI does. A success carries a progress line on stderr.
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        let args = a.args.unwrap_or_default();
-        let mut change = None;
-        let mut json = false;
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--json" => json = true,
-                "--change" => {
-                    i += 1;
-                    change = args.get(i).cloned();
-                }
-                x if x.starts_with('-') => {
-                    return failed(format!("stderr:\nerror: unknown option '{x}'\n"))
-                }
-                _ => return failed(STATUS_TOO_MANY.to_string()),
+        let names = self.changes.lock().unwrap().clone();
+        status_result(&names, &self.received, a.args.unwrap_or_default()).await
+    }
+}
+
+/// `status` as the CLI does it, for the changes `names`.
+async fn status_result(names: &[String], received: &Received, args: Vec<String>) -> CallToolResult {
+    let mut change = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--change" => {
+                i += 1;
+                change = args.get(i).cloned();
             }
-            i += 1;
+            x if x.starts_with('-') => {
+                return failed(format!("stderr:\nerror: unknown option '{x}'\n"))
+            }
+            _ => return failed(STATUS_TOO_MANY.to_string()),
         }
-        self.received.push("status", change.as_deref());
-        let Some(name) = change else {
-            return failed("stderr:\nerror: Missing required option --change\n".into());
-        };
-        if name == "hang" {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
-        if !self.changes.lock().unwrap().contains(&name) {
-            return failed(format!("stderr:\nError: Change '{name}' not found\n"));
-        }
-        let progress = "- Loading change status...\n";
-        if json {
-            let v = serde_json::json!({
-                "changeName": name,
-                "schemaName": "spec-driven",
-                "isComplete": false,
-                "applyRequires": ["tasks"],
-                "artifacts": [
-                    {"id": "proposal", "outputPath": "proposal.md", "status": "ready"},
-                    {"id": "design", "outputPath": "design.md", "status": "blocked"}
-                ]
-            });
-            ok(v.to_string(), progress)
-        } else {
-            ok(format!("Change: {name}"), progress)
-        }
+        i += 1;
+    }
+    received.push("status", change.as_deref());
+    let Some(name) = change else {
+        return failed("stderr:\nerror: Missing required option --change\n".into());
+    };
+    if name == "hang" {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+    if !names.contains(&name) {
+        return failed(format!("stderr:\nError: Change '{name}' not found\n"));
+    }
+    let progress = "- Loading change status...\n";
+    if json {
+        let v = serde_json::json!({
+            "changeName": name,
+            "schemaName": "spec-driven",
+            "isComplete": false,
+            "applyRequires": ["tasks"],
+            "artifacts": [
+                {"id": "proposal", "outputPath": "proposal.md", "status": "ready"},
+                {"id": "design", "outputPath": "design.md", "status": "blocked"}
+            ]
+        });
+        ok(v.to_string(), progress)
+    } else {
+        ok(format!("Change: {name}"), progress)
     }
 }
 
 #[tool_handler]
 impl ServerHandler for Mock {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+// ---------------------------------------------------------------- newer form
+
+/// Input of `list` (newer form). Every item is optional in the schema so that a
+/// missing or wrong item is answered as `isError: true`, as the specification says.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ListArgsV2 {
+    pub store: Option<String>,
+    /// `changes` (default) or `requirement`.
+    pub artifact: Option<String>,
+    /// `{ "key": string, "value": string }`.
+    pub filter: Option<serde_json::Value>,
+}
+
+/// Input of `create`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateArgs {
+    pub store: Option<String>,
+    pub artifact: Option<String>,
+    pub body: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub change: Option<String>,
+    pub capability: Option<String>,
+}
+
+/// Input of `change`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ChangeArgs {
+    pub store: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub goal: Option<String>,
+    pub schema: Option<String>,
+}
+
+/// Input of `update`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct UpdateArgs {
+    pub store: Option<String>,
+    pub artifact: Option<String>,
+    pub id: Option<String>,
+    pub status: Option<String>,
+    pub change: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Requirement {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub change: Option<String>,
+    pub body: String,
+    pub updated_at: i64,
+}
+
+/// What the newer mock keeps.
+#[derive(Debug, Default)]
+pub struct StateV2 {
+    /// (name, schema)
+    pub changes: Vec<(String, String)>,
+    pub requirements: Vec<Requirement>,
+    /// (artifact, change, capability) of every schema artifact created
+    pub artifacts: Vec<(String, String, Option<String>)>,
+    clock: i64,
+}
+
+/// The artifacts of the schema every change gets in this mock.
+pub const MOCK_SCHEMA_ARTIFACTS: [&str; 4] = ["proposal", "specs", "design", "tasks"];
+
+fn id_text(id: &str) -> CallToolResult {
+    ok(serde_json::to_string(id).unwrap(), "")
+}
+
+fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, CallToolResult> {
+    match v.as_deref() {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(failed(format!("{what} is required"))),
+    }
+}
+
+/// `String(value)` of a JSON value, as the real list compares.
+fn as_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn check_filter(f: &Option<serde_json::Value>) -> Result<Option<(String, String)>, CallToolResult> {
+    let Some(f) = f else { return Ok(None) };
+    let bad = || failed("filter must be {\"key\": string, \"value\": string}".into());
+    let o = f.as_object().ok_or_else(bad)?;
+    if o.len() != 2 {
+        return Err(bad());
+    }
+    match (
+        o.get("key").and_then(|v| v.as_str()),
+        o.get("value").and_then(|v| v.as_str()),
+    ) {
+        (Some(k), Some(v)) => Ok(Some((k.to_string(), v.to_string()))),
+        _ => Err(bad()),
+    }
+}
+
+fn keep(
+    items: Vec<serde_json::Value>,
+    filter: &Option<(String, String)>,
+) -> Vec<serde_json::Value> {
+    match filter {
+        None => items,
+        Some((k, v)) => items
+            .into_iter()
+            .filter(|i| i.get(k).is_some_and(|x| &as_text(x) == v))
+            .collect(),
+    }
+}
+
+#[derive(Clone)]
+pub struct MockV2 {
+    pub state: Arc<Mutex<StateV2>>,
+    pub received: Received,
+    pub tool_router: ToolRouter<Self>,
+}
+
+impl MockV2 {
+    pub fn with_state(state: Arc<Mutex<StateV2>>, received: Received) -> Self {
+        MockV2 {
+            state,
+            received,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[tool_router]
+impl MockV2 {
+    #[tool(description = "list changes or requirements")]
+    async fn list(&self, Parameters(a): Parameters<ListArgsV2>) -> CallToolResult {
+        self.received.push("list", a.artifact.as_deref());
+        if let Err(e) = need(&a.store, "store") {
+            return e;
+        }
+        let artifact = a.artifact.as_deref().unwrap_or("changes");
+        if artifact != "changes" && artifact != "requirement" {
+            return failed(format!(
+                "artifact must be one of changes, requirement: {artifact:?}"
+            ));
+        }
+        let filter = match check_filter(&a.filter) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let st = self.state.lock().unwrap();
+        if artifact == "changes" {
+            let items = st
+                .changes
+                .iter()
+                .map(|(n, s)| serde_json::json!({"name": n, "status": "no-tasks", "schema": s}))
+                .collect();
+            let v = serde_json::json!({
+                "changes": keep(items, &filter),
+                "root": {"path": "/mock/openspec", "source": "default"}
+            });
+            return ok(v.to_string(), "");
+        }
+        let items = st
+            .requirements
+            .iter()
+            .map(|r| {
+                let mut o = serde_json::json!({
+                    "id": r.id, "title": r.title, "status": r.status, "updatedAt": r.updated_at
+                });
+                if let Some(c) = &r.change {
+                    o["change"] = c.clone().into();
+                }
+                o
+            })
+            .collect();
+        ok(
+            serde_json::json!({ "requirements": keep(items, &filter) }).to_string(),
+            "",
+        )
+    }
+
+    #[tool(description = "create a requirement or a schema artifact")]
+    async fn create(&self, Parameters(a): Parameters<CreateArgs>) -> CallToolResult {
+        self.received.push("create", a.artifact.as_deref());
+        if let Err(e) = need(&a.store, "store") {
+            return e;
+        }
+        let artifact = match need(&a.artifact, "artifact") {
+            Ok(x) => x.to_string(),
+            Err(e) => return e,
+        };
+        let Some(body) = a.body.clone() else {
+            return failed("body is required".into());
+        };
+        if artifact == "requirement" {
+            let title = match need(&a.title, "title (for a requirement)") {
+                Ok(t) => t.to_string(),
+                Err(e) => return e,
+            };
+            if title == "hang" {
+                // request received, never answered
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+            let mut st = self.state.lock().unwrap();
+            st.clock += 1;
+            let r = Requirement {
+                id: uuid::Uuid::new_v4().to_string(),
+                title,
+                status: a.status.clone().unwrap_or_else(|| "draft".into()),
+                change: a.change.clone(),
+                body,
+                updated_at: 1_700_000_000_000 + st.clock,
+            };
+            let id = r.id.clone();
+            st.requirements.push(r);
+            return id_text(&id);
+        }
+        let change = match need(&a.change, "change (for a schema artifact)") {
+            Ok(c) => c.to_string(),
+            Err(e) => return e,
+        };
+        let mut st = self.state.lock().unwrap();
+        let Some((_, schema)) = st.changes.iter().find(|(n, _)| *n == change).cloned() else {
+            return failed(format!("change {change:?} does not exist in the store"));
+        };
+        if !MOCK_SCHEMA_ARTIFACTS.contains(&artifact.as_str()) {
+            return failed(format!(
+                "artifact {artifact:?} is not defined by the schema {schema:?} of change {change:?}"
+            ));
+        }
+        if artifact == "specs" && a.capability.as_deref().unwrap_or_default().is_empty() {
+            return failed("capability is required for specs".into());
+        }
+        st.artifacts.push((artifact, change, a.capability.clone()));
+        id_text(&uuid::Uuid::new_v4().to_string())
+    }
+
+    #[tool(description = "create a change")]
+    async fn change(&self, Parameters(a): Parameters<ChangeArgs>) -> CallToolResult {
+        self.received.push("change", a.name.as_deref());
+        if let Err(e) = need(&a.store, "store") {
+            return e;
+        }
+        let name = match need(&a.name, "name") {
+            Ok(n) => n.to_string(),
+            Err(e) => return e,
+        };
+        if name == "hang" {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.changes.iter().any(|(n, _)| *n == name) {
+            return failed(format!("Change '{name}' already exists"));
+        }
+        let schema = a.schema.clone().unwrap_or_else(|| "spec-driven".into());
+        st.changes.push((name.clone(), schema));
+        id_text(&name)
+    }
+
+    #[tool(description = "update a requirement")]
+    async fn update(&self, Parameters(a): Parameters<UpdateArgs>) -> CallToolResult {
+        self.received.push("update", a.id.as_deref());
+        if let Err(e) = need(&a.store, "store") {
+            return e;
+        }
+        match need(&a.artifact, "artifact") {
+            Ok("requirement") => {}
+            Ok(other) => {
+                return failed(format!("artifact must be requirement: {other:?}"));
+            }
+            Err(e) => return e,
+        }
+        let id = match need(&a.id, "id") {
+            Ok(i) => i.to_string(),
+            Err(e) => return e,
+        };
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .requirements
+            .iter()
+            .any(|r| r.id == id)
+        {
+            return failed(format!("no requirement with id {id:?}"));
+        }
+        if a.title.as_deref() == Some("hang") {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.clock += 1;
+        let at = 1_700_000_000_000 + st.clock;
+        let r = st.requirements.iter_mut().find(|r| r.id == id).unwrap();
+        if let Some(v) = a.status {
+            r.status = v;
+        }
+        if let Some(v) = a.change {
+            r.change = Some(v);
+        }
+        if let Some(v) = a.title {
+            r.title = v;
+        }
+        if let Some(v) = a.body {
+            r.body = v;
+        }
+        r.updated_at = at;
+        id_text(&id)
+    }
+
+    #[tool(description = "status")]
+    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
+        let names: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .changes
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        status_result(&names, &self.received, a.args.unwrap_or_default()).await
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for MockV2 {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+/// A `list` whose input schema names neither `artifact` nor `args` (its form
+/// cannot be told) and that refuses what it does not understand.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct OddArgs {
+    pub store: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct MockOdd {
+    pub received: Received,
+    pub tool_router: ToolRouter<Self>,
+}
+
+impl MockOdd {
+    pub fn new(received: Received) -> Self {
+        MockOdd {
+            received,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[tool_router]
+impl MockOdd {
+    #[tool(description = "list of an unknown form")]
+    async fn list(&self, Parameters(_): Parameters<OddArgs>) -> CallToolResult {
+        self.received.push("list", None);
+        failed("the input of list is not understood".into())
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for MockOdd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }

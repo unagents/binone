@@ -6,12 +6,22 @@
 //! - Endpoint configured but unreachable / dropped / not answering: the call
 //!   fails with `ExternalUnavailable { reason: ConnectionFailed }`. Nothing else
 //!   in binone is affected.
-//! - `new` changes state in openspec-mcp and cannot be redone. Once its request
-//!   may have been sent, a missing answer (connection lost, or time limit) is
-//!   `ExternalOutcomeUnknown`: it is never resent automatically. A failure
-//!   before sending (cannot connect) stays `ExternalUnavailable`. A failure
-//!   that cannot be placed before or after sending counts as "after" for `new`.
-//!   `list` and `status` only read, so they stay `ExternalUnavailable`.
+//! - `create`, `change`, `update` (and the old `new`) change state in
+//!   openspec-mcp and cannot be redone. Once their request may have been sent, a
+//!   missing answer (connection lost, or time limit), or an answer that cannot
+//!   be read, is `ExternalOutcomeUnknown`: it is never resent automatically. A
+//!   failure before sending (cannot connect, the tool list cannot be fetched)
+//!   stays `ExternalUnavailable`. A failure that cannot be placed before or
+//!   after sending counts as "after". `isError: true` is the other side's
+//!   failure ([`OpenspecError::ToolFailed`]), never "unknown". `list` and
+//!   `status` only read, so they stay `ExternalUnavailable`.
+//! - openspec-mcp comes in two forms. The 1.0.0 form offers `list` (input
+//!   `store`, `args`), `new`, `status`. The newer form offers `list` (input
+//!   `store`, `artifact`, `filter`), `create`, `change`, `update`, `status`.
+//!   Before a new operation is sent, the tool list (with each tool's input
+//!   schema) is read once per connection. An operation whose tool or input is
+//!   not offered is not sent: it fails with [`OpenspecError::NotSupported`]
+//!   (kind `unsupported_by_openspec_mcp`) that names what is missing.
 //! - A connection is made when a call needs it and dropped when a call shows it
 //!   is broken; the next call connects again. There is no reconnect loop.
 //! - Every connect and every call has a time limit.
@@ -45,7 +55,7 @@ use thiserror::Error;
 /// Returns the headers to add to a new connection. Called on every connect.
 pub type HeaderHook = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
-/// What openspec-mcp (tools `list`, `new`, `status` only) cannot do yet.
+/// What openspec-mcp cannot do yet (no tool for it in either form).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     SchemaGet,
@@ -118,17 +128,32 @@ pub enum OpenspecError {
     /// The operation needs something openspec-mcp does not have (yet).
     #[error("openspec-mcp does not support `{}`: missing {}", .0.name(), .0.missing())]
     Unsupported(Operation),
+    /// openspec-mcp 未対応: the connected openspec-mcp does not offer a tool or an
+    /// input this call needs. Nothing was sent (except when the form of `list`
+    /// could not be told and the call itself was refused: `detail` says so).
+    #[error("openspec-mcp 未対応: {missing}{detail}")]
+    NotSupported { missing: String, detail: String },
+    /// The call succeeded but its answer does not fit what binone reads.
+    #[error("openspec-mcp answer of `{tool}` cannot be read: {detail}")]
+    BadAnswer { tool: &'static str, detail: String },
 }
 
+/// Tools whose call changes state in openspec-mcp (cannot be redone).
+const STATE_CHANGING_TOOLS: [&str; 4] = ["new", "create", "change", "update"];
+
 impl OpenspecError {
-    /// The single rule for `new`: once its request may have been sent, a lost
-    /// answer (connection lost or time limit) means the outcome is unknown.
-    /// Everything else (cannot connect, reads, tool failures) is not.
+    /// The single rule for the state-changing tools (`create`, `change`,
+    /// `update`, `new`): once the request may have been sent, a lost answer
+    /// (connection lost or time limit) or an unreadable answer means the
+    /// outcome is unknown. Everything else (cannot connect, reads, tool
+    /// failures, unsupported) is not.
     pub fn outcome_unknown(&self) -> bool {
-        matches!(
-            self,
-            Self::Timeout { tool: "new", .. } | Self::ConnectionLost { tool: "new", .. }
-        )
+        match self {
+            Self::Timeout { tool, .. }
+            | Self::ConnectionLost { tool, .. }
+            | Self::BadAnswer { tool, .. } => STATE_CHANGING_TOOLS.contains(tool),
+            _ => false,
+        }
     }
 
     /// Stable kind string.
@@ -141,7 +166,8 @@ impl OpenspecError {
                 "external_unavailable"
             }
             Self::ToolFailed(_) => "external_tool_failed",
-            Self::Unsupported(_) => "unsupported_by_openspec_mcp",
+            Self::Unsupported(_) | Self::NotSupported { .. } => "unsupported_by_openspec_mcp",
+            Self::BadAnswer { .. } => "external_bad_answer",
         }
     }
 }
@@ -150,7 +176,7 @@ impl From<OpenspecError> for CoreError {
     fn from(e: OpenspecError) -> Self {
         let service = ExternalService::OpenSpec;
         if e.outcome_unknown() {
-            // `new` changes state: a lost answer may mean it was done.
+            // these tools change state: a lost answer may mean it was done.
             return CoreError::ExternalOutcomeUnknown {
                 service,
                 detail: e.to_string(),
@@ -164,42 +190,132 @@ impl From<OpenspecError> for CoreError {
                 reason: UnavailableReason::ConnectionFailed,
                 detail: e.to_string(),
             },
-            OpenspecError::ToolFailed(_) | OpenspecError::Unsupported(_) => {
-                CoreError::ExternalUnavailable {
-                    service,
-                    reason: UnavailableReason::Refused,
-                    detail: format!("{}: {e}", e.kind()),
-                }
-            }
+            OpenspecError::ToolFailed(_)
+            | OpenspecError::Unsupported(_)
+            | OpenspecError::NotSupported { .. }
+            | OpenspecError::BadAnswer { .. } => CoreError::ExternalUnavailable {
+                service,
+                reason: UnavailableReason::Refused,
+                detail: format!("{}: {e}", e.kind()),
+            },
         }
     }
 }
 
-/// Tools binone calls on openspec-mcp (the three it uses today).
-pub const EXPECTED_TOOLS: [&str; 3] = ["list", "new", "status"];
+/// Tools every form of openspec-mcp offers and binone calls.
+pub const EXPECTED_TOOLS: [&str; 2] = ["list", "status"];
+/// The tool of the 1.0.0 form that creates a change (deprecated, see
+/// [`OpenSpecRemote::new_change`]).
+pub const LEGACY_TOOLS: [&str; 1] = ["new"];
+/// The tools of the newer form that change state.
+pub const NEW_FORM_TOOLS: [&str; 3] = ["create", "change", "update"];
 
-/// Result of comparing the offered tool names with [`EXPECTED_TOOLS`].
+/// One tool the endpoint offers and the names of the input items its input
+/// schema declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInfo {
+    pub name: String,
+    pub inputs: Vec<String>,
+}
+
+/// How the offered `list` takes its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListForm {
+    /// `store`, `artifact`, `filter` (newer form).
+    Artifact,
+    /// `store`, `args` (1.0.0 form).
+    Legacy,
+    /// The input schema names neither `artifact` nor `args`.
+    Unknown,
+}
+
+/// The tools an endpoint offers, with their declared input items.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolSet {
+    pub tools: Vec<ToolInfo>,
+}
+
+impl ToolSet {
+    pub fn get(&self, name: &str) -> Option<&ToolInfo> {
+        self.tools.iter().find(|t| t.name == name)
+    }
+
+    pub fn offers(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// Form of `list`, read from its input schema; `None` when `list` is not offered.
+    pub fn list_form(&self) -> Option<ListForm> {
+        let list = self.get("list")?;
+        let has = |n: &str| list.inputs.iter().any(|i| i == n);
+        Some(if has("artifact") {
+            ListForm::Artifact
+        } else if has("args") {
+            ListForm::Legacy
+        } else {
+            ListForm::Unknown
+        })
+    }
+
+    fn from_tools(tools: Vec<rmcp::model::Tool>) -> Self {
+        Self {
+            tools: tools
+                .into_iter()
+                .map(|t| ToolInfo {
+                    name: t.name.to_string(),
+                    inputs: t
+                        .input_schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .map(|p| p.keys().cloned().collect())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Result of comparing the offered tool names with what binone calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCheck {
     /// Every tool name the endpoint offers, in the order it gave them.
     pub offered: Vec<String>,
-    /// Expected names the endpoint does not offer.
+    /// Names binone calls that the endpoint does not offer: [`EXPECTED_TOOLS`]
+    /// that are absent, and (when `new` is not offered) the absent ones of
+    /// [`NEW_FORM_TOOLS`].
     pub missing: Vec<&'static str>,
 }
 
 impl ToolCheck {
     pub fn from_offered(offered: Vec<String>) -> Self {
-        let missing = EXPECTED_TOOLS
-            .iter()
-            .copied()
-            .filter(|n| !offered.iter().any(|o| o == n))
-            .collect();
+        let has = |n: &str| offered.iter().any(|o| o == n);
+        let mut missing: Vec<&'static str> =
+            EXPECTED_TOOLS.iter().copied().filter(|n| !has(n)).collect();
+        if !has("new") {
+            missing.extend(NEW_FORM_TOOLS.iter().copied().filter(|n| !has(n)));
+        }
         Self { offered, missing }
     }
 
-    /// Every expected tool is offered.
+    /// Every tool binone calls is offered (the 1.0.0 form or the newer form).
     pub fn is_compatible(&self) -> bool {
         self.missing.is_empty()
+    }
+
+    /// The endpoint offers the newer form's state-changing tools.
+    pub fn has_new_form(&self) -> bool {
+        NEW_FORM_TOOLS
+            .iter()
+            .all(|n| self.offered.iter().any(|o| o == n))
+    }
+
+    /// The endpoint offers the old `new` tool.
+    pub fn has_legacy_new(&self) -> bool {
+        self.offered.iter().any(|o| o == "new")
     }
 
     /// One readable sentence for a log line or a settings screen.
@@ -207,7 +323,7 @@ impl ToolCheck {
         if self.is_compatible() {
             format!(
                 "openspec-mcp offers all expected tools ({})",
-                EXPECTED_TOOLS.join(", ")
+                self.offered.join(", ")
             )
         } else {
             format!(
@@ -311,6 +427,131 @@ pub fn parse_change_status(text: &str) -> std::result::Result<ChangeStatus, Stri
     })
 }
 
+/// One requirement as `list` (artifact `requirement`) reports it. The body is
+/// not part of the list; an item that is absent from the answer is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequirementSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub change: Option<String>,
+    /// Milliseconds.
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+/// Read the text of a requirement `list`: `{"requirements":[{id,..}]}`.
+pub fn parse_requirement_list(text: &str) -> std::result::Result<Vec<RequirementSummary>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| {
+        format!(
+            "`list` answered text that is not JSON ({e}): {}",
+            head(text)
+        )
+    })?;
+    let items = v
+        .as_object()
+        .and_then(|o| o.get("requirements"))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "`list` (requirement) answered JSON without the item `requirements`: {}",
+                head(text)
+            )
+        })?;
+    serde_json::from_value(items).map_err(|e| {
+        format!("`list` (requirement) items do not fit binone's requirement (needs `id`): {e}")
+    })
+}
+
+/// Exact-match filter of `list`: keeps the items whose `key` item equals `value`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    pub key: String,
+    pub value: String,
+}
+
+impl Filter {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Input of `create` for a requirement (`title` and `body` are required).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewRequirement {
+    pub title: String,
+    pub body: String,
+    /// openspec-mcp uses `draft` when omitted.
+    pub status: Option<String>,
+    pub change: Option<String>,
+}
+
+/// Input of `create` for an artifact of a change's schema (`proposal`, `specs`, ..).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewArtifact {
+    pub artifact: String,
+    pub change: String,
+    pub body: String,
+    /// Required by openspec-mcp for `specs`.
+    pub capability: Option<String>,
+}
+
+/// Input of `change`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewChange {
+    pub name: String,
+    pub description: Option<String>,
+    pub goal: Option<String>,
+    pub schema: Option<String>,
+}
+
+/// Input of `update` for a requirement: only the items that are `Some` are sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequirementUpdate {
+    pub status: Option<String>,
+    pub change: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+type Args = serde_json::Map<String, Value>;
+
+fn put(m: &mut Args, key: &str, v: &Option<String>) {
+    if let Some(v) = v {
+        m.insert(key.into(), Value::String(v.clone()));
+    }
+}
+
+/// The id or name a state-changing tool answers: bare text, or a JSON string.
+pub fn read_text_answer(
+    tool: &'static str,
+    text: &str,
+) -> std::result::Result<String, OpenspecError> {
+    let t = text.trim();
+    let value = if t.starts_with('"') {
+        serde_json::from_str::<String>(t).map_err(|e| OpenspecError::BadAnswer {
+            tool,
+            detail: format!("not a JSON string ({e}): {}", head(t)),
+        })?
+    } else {
+        t.to_string()
+    };
+    if value.is_empty() {
+        return Err(OpenspecError::BadAnswer {
+            tool,
+            detail: "empty answer".into(),
+        });
+    }
+    Ok(value)
+}
+
 /// Arguments of `status` for one change: `openspec status` takes the change
 /// as the option `--change`, not as a positional argument.
 pub fn status_args(change: &str) -> [&str; 3] {
@@ -364,6 +605,8 @@ pub struct OpenSpecRemote {
     /// Held while connecting (bounded by `connect_timeout`), never across a call.
     conn: tokio::sync::Mutex<Option<Conn>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// Tools offered by connection `id`, read once per connection.
+    tools: std::sync::Mutex<Option<(u64, Arc<ToolSet>)>>,
 }
 
 /// `None` when the config names no endpoint (the boundary then stays "not connected").
@@ -378,6 +621,7 @@ impl OpenSpecRemote {
             headers: None,
             conn: tokio::sync::Mutex::new(None),
             next_id: 1.into(),
+            tools: std::sync::Mutex::new(None),
         }
     }
 
@@ -398,12 +642,23 @@ impl OpenSpecRemote {
         self.call("list", args).await
     }
 
-    /// `new`: the change name, then options.
+    /// `new` (1.0.0 form): the change name, then options.
+    ///
+    /// Deprecated: the newer form of openspec-mcp has no `new`; use
+    /// [`OpenSpecRemote::create_change`]. This works only while the endpoint
+    /// offers `new`; otherwise it fails with [`OpenspecError::NotSupported`]
+    /// without sending anything. It will be removed.
+    #[deprecated(note = "openspec-mcp drops `new`; use `create_change`")]
     pub async fn new_change(
         &self,
         args: &[&str],
     ) -> std::result::Result<ToolOutput, OpenspecError> {
-        self.call("new", args).await
+        let (peer, id, set) = self.session().await?;
+        require_tool(&set, "new")?;
+        let Value::Object(arguments) = json!({ "store": self.cfg.store, "args": args }) else {
+            unreachable!()
+        };
+        self.call_on(&peer, id, "new", arguments).await
     }
 
     /// `status`, with the CLI arguments as given (`openspec status` takes no
@@ -420,10 +675,160 @@ impl OpenSpecRemote {
         self.call("status", &status_args(change)).await
     }
 
+    /// Requirements of the store (no body). `filter` keeps the items whose
+    /// `key` item equals `value`; a `key` no item has gives an empty list.
+    pub async fn list_requirements(
+        &self,
+        filter: Option<&Filter>,
+    ) -> std::result::Result<Vec<RequirementSummary>, OpenspecError> {
+        let (peer, id, set) = self.session().await?;
+        let form = require_list(&set)?;
+        if form == ListForm::Legacy {
+            return Err(not_supported(
+                "input `artifact` of `list` (it takes `args`)",
+                &set,
+            ));
+        }
+        let out = self
+            .list_artifact(&peer, id, &set, "requirement", filter, form)
+            .await?;
+        parse_requirement_list(&out.text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "list",
+            detail,
+        })
+    }
+
+    /// Changes of the store. Against the 1.0.0 form (`list` takes `args`) this
+    /// calls `list` with `["--json"]`, which lists changes; a `filter` cannot be
+    /// sent there and fails with [`OpenspecError::NotSupported`].
+    pub async fn list_changes(
+        &self,
+        filter: Option<&Filter>,
+    ) -> std::result::Result<Vec<ChangeSummary>, OpenspecError> {
+        let (peer, id, set) = self.session().await?;
+        let form = require_list(&set)?;
+        let out = if form == ListForm::Legacy {
+            if filter.is_some() {
+                return Err(not_supported(
+                    "input `filter` of `list` (it takes `args`)",
+                    &set,
+                ));
+            }
+            let Value::Object(arguments) = json!({ "store": self.cfg.store, "args": ["--json"] })
+            else {
+                unreachable!()
+            };
+            self.call_on(&peer, id, "list", arguments).await?
+        } else {
+            self.list_artifact(&peer, id, &set, "changes", filter, form)
+                .await?
+        };
+        parse_change_list(&out.text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "list",
+            detail,
+        })
+    }
+
+    /// `create` of a requirement. Returns the document id.
+    pub async fn create_requirement(
+        &self,
+        r: &NewRequirement,
+    ) -> std::result::Result<String, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("artifact".into(), "requirement".into());
+        a.insert("title".into(), r.title.clone().into());
+        a.insert("body".into(), r.body.clone().into());
+        put(&mut a, "status", &r.status);
+        put(&mut a, "change", &r.change);
+        self.state_call("create", a).await
+    }
+
+    /// `create` of an artifact of a change's schema (`proposal`, `specs`, ..).
+    /// Returns the document id.
+    pub async fn create_artifact(
+        &self,
+        r: &NewArtifact,
+    ) -> std::result::Result<String, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("artifact".into(), r.artifact.clone().into());
+        a.insert("change".into(), r.change.clone().into());
+        a.insert("body".into(), r.body.clone().into());
+        put(&mut a, "capability", &r.capability);
+        self.state_call("create", a).await
+    }
+
+    /// `change`: create a change. Returns the change name.
+    pub async fn create_change(&self, c: &NewChange) -> std::result::Result<String, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("name".into(), c.name.clone().into());
+        put(&mut a, "description", &c.description);
+        put(&mut a, "goal", &c.goal);
+        put(&mut a, "schema", &c.schema);
+        self.state_call("change", a).await
+    }
+
+    /// `update` of a requirement: only the items that are `Some` are sent.
+    /// Returns the document id.
+    pub async fn update_requirement(
+        &self,
+        id: &str,
+        u: &RequirementUpdate,
+    ) -> std::result::Result<String, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("artifact".into(), "requirement".into());
+        a.insert("id".into(), id.into());
+        put(&mut a, "status", &u.status);
+        put(&mut a, "change", &u.change);
+        put(&mut a, "title", &u.title);
+        put(&mut a, "body", &u.body);
+        self.state_call("update", a).await
+    }
+
     /// Names of the tools the endpoint offers (MCP `tools/list`, every page).
     pub async fn list_tools(&self) -> std::result::Result<Vec<String>, OpenspecError> {
-        const TOOL: &str = "tools/list";
         let (peer, id) = self.peer().await?;
+        Ok(self.fetch_tools(&peer, id).await?.names())
+    }
+
+    /// Compare the endpoint's tools with the names binone uses
+    /// ([`EXPECTED_TOOLS`], and `new` or [`NEW_FORM_TOOLS`]). Usable for a
+    /// connection check at start-up or from a settings screen: `Ok` says what
+    /// is there and what is missing; `Err` means the endpoint could not be
+    /// asked at all.
+    pub async fn check_tools(&self) -> std::result::Result<ToolCheck, OpenspecError> {
+        Ok(ToolCheck::from_offered(self.list_tools().await?))
+    }
+
+    /// The tools of the connection with their input items, read once per
+    /// connection (an operation that is not offered must not be sent).
+    pub async fn tool_set(&self) -> std::result::Result<Arc<ToolSet>, OpenspecError> {
+        Ok(self.session().await?.2)
+    }
+
+    async fn session(
+        &self,
+    ) -> std::result::Result<(Peer<RoleClient>, u64, Arc<ToolSet>), OpenspecError> {
+        let (peer, id) = self.peer().await?;
+        let cached = self
+            .tools
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(cid, _)| *cid == id)
+            .map(|(_, s)| s.clone());
+        let set = match cached {
+            Some(s) => s,
+            None => self.fetch_tools(&peer, id).await?,
+        };
+        Ok((peer, id, set))
+    }
+
+    async fn fetch_tools(
+        &self,
+        peer: &Peer<RoleClient>,
+        id: u64,
+    ) -> std::result::Result<Arc<ToolSet>, OpenspecError> {
+        const TOOL: &str = "tools/list";
         match tokio::time::timeout(self.cfg.call_timeout, peer.list_all_tools()).await {
             Err(_) => {
                 self.forget(id).await;
@@ -440,16 +845,54 @@ impl OpenSpecRemote {
                     detail: e.to_string(),
                 })
             }
-            Ok(Ok(tools)) => Ok(tools.into_iter().map(|t| t.name.to_string()).collect()),
+            Ok(Ok(tools)) => {
+                let set = Arc::new(ToolSet::from_tools(tools));
+                *self.tools.lock().unwrap() = Some((id, set.clone()));
+                Ok(set)
+            }
         }
     }
 
-    /// Compare the endpoint's tools with the names binone uses
-    /// ([`EXPECTED_TOOLS`]). Usable for a connection check at start-up or from a
-    /// settings screen: `Ok` says what is there and what is missing; `Err` means
-    /// the endpoint could not be asked at all.
-    pub async fn check_tools(&self) -> std::result::Result<ToolCheck, OpenspecError> {
-        Ok(ToolCheck::from_offered(self.list_tools().await?))
+    /// `list` with `artifact` (and `filter`). When the form of `list` could not
+    /// be told, the call is made in the newer form and a refusal is reported as
+    /// "not supported".
+    async fn list_artifact(
+        &self,
+        peer: &Peer<RoleClient>,
+        id: u64,
+        set: &ToolSet,
+        artifact: &str,
+        filter: Option<&Filter>,
+        form: ListForm,
+    ) -> std::result::Result<ToolOutput, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("store".into(), self.cfg.store.clone().into());
+        a.insert("artifact".into(), artifact.into());
+        if let Some(f) = filter {
+            a.insert("filter".into(), json!({ "key": f.key, "value": f.value }));
+        }
+        match self.call_on(peer, id, "list", a).await {
+            Err(OpenspecError::ToolFailed(d)) if form == ListForm::Unknown => Err(not_supported(
+                &format!(
+                    "input `artifact` of `list` (its input schema names neither `artifact` nor `args`; the call was refused: {d})"
+                ),
+                set,
+            )),
+            other => other,
+        }
+    }
+
+    /// A state-changing tool of the newer form: check it is offered, send, read the id/name.
+    async fn state_call(
+        &self,
+        tool: &'static str,
+        mut args: Args,
+    ) -> std::result::Result<String, OpenspecError> {
+        let (peer, id, set) = self.session().await?;
+        require_tool(&set, tool)?;
+        args.insert("store".into(), self.cfg.store.clone().into());
+        let out = self.call_on(&peer, id, tool, args).await?;
+        read_text_answer(tool, &out.text)
     }
 
     async fn call(
@@ -461,6 +904,16 @@ impl OpenSpecRemote {
         let Value::Object(arguments) = json!({ "store": self.cfg.store, "args": args }) else {
             unreachable!()
         };
+        self.call_on(&peer, id, tool, arguments).await
+    }
+
+    async fn call_on(
+        &self,
+        peer: &Peer<RoleClient>,
+        id: u64,
+        tool: &'static str,
+        arguments: Args,
+    ) -> std::result::Result<ToolOutput, OpenspecError> {
         let request = peer.call_tool(CallToolRequestParams::new(tool).with_arguments(arguments));
         match tokio::time::timeout(self.cfg.call_timeout, request).await {
             Err(_) => {
@@ -485,7 +938,7 @@ impl OpenSpecRemote {
                     .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
                     .collect();
                 if res.is_error == Some(true) {
-                    // The CLI failed: everything it printed, stderr included.
+                    // The other side failed: everything it said, stderr included.
                     Err(OpenspecError::ToolFailed(texts.join("\n")))
                 } else {
                     let (text, stderr) = split_contents(&texts);
@@ -518,6 +971,10 @@ impl OpenSpecRemote {
         let mut guard = self.conn.lock().await;
         if guard.as_ref().is_some_and(|c| c.id == id) {
             *guard = None;
+        }
+        let mut tools = self.tools.lock().unwrap();
+        if tools.as_ref().is_some_and(|(cid, _)| *cid == id) {
+            *tools = None;
         }
     }
 
@@ -558,6 +1015,26 @@ impl OpenSpecRemote {
             ))),
         }
     }
+}
+
+fn not_supported(missing: &str, set: &ToolSet) -> OpenspecError {
+    OpenspecError::NotSupported {
+        missing: missing.to_string(),
+        detail: format!(" (offered tools: {})", set.names().join(", ")),
+    }
+}
+
+fn require_tool(set: &ToolSet, tool: &str) -> std::result::Result<(), OpenspecError> {
+    if set.offers(tool) {
+        Ok(())
+    } else {
+        Err(not_supported(&format!("tool `{tool}`"), set))
+    }
+}
+
+fn require_list(set: &ToolSet) -> std::result::Result<ListForm, OpenspecError> {
+    set.list_form()
+        .ok_or_else(|| not_supported("tool `list`", set))
 }
 
 fn unsupported<T>(op: Operation) -> Result<T> {
