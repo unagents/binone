@@ -98,6 +98,19 @@ impl Scheduler {
                     run_no,
                     wait_id,
                 } => {
+                    // The body of a request kept as a requirement cannot be read
+                    // (openspec-mcp has no tool for it): do not send an empty one.
+                    if store.content_store(&req.id)?.is_some() {
+                        store.note_external(
+                            &req.id,
+                            "openspec",
+                            "body_unreadable",
+                            "the body of this request lives in openspec-mcp and cannot be read; nothing was handed to bantou",
+                            now,
+                        )?;
+                        report.unavailable += 1;
+                        continue;
+                    }
                     // Record the run before sending; only one holder per run.
                     if !store.claim_intake(&req.id, &step, run_no, now)? {
                         continue;

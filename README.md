@@ -125,15 +125,64 @@ See `binone.example.toml`. Main settings:
   A key is still required, and the Origin rule still applies.
 - `[scheduler] interval_secs`: periodic processing interval.
 - `[openspec] endpoint, connect_timeout_ms, call_timeout_ms, store`: connection to the stand-alone
-  openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected.
+  openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected; content stays in SQLite.
 
 HTTP interface (no TLS in this build):
 
 - `POST /key` (no body): 200 `{"key": "..."}` from an allowed source IP, otherwise 403.
 - Everything else needs `Authorization: Bearer <key>` (401 otherwise):
-  - `POST /graphql`: `serverInfo { version }`, drafts, submit (todo), list, detail, ...
-  - `/mcp`: Streamable HTTP MCP with the same operations as tools.
-  - A request without an `Origin` header is accepted; one with an `Origin` must be allowed.
+  - `POST /graphql` and `/mcp` (Streamable HTTP MCP) give the same operations; MCP uses snake_case tool
+    names and JSON in the answer, GraphQL camelCase fields. A request without an `Origin` header is
+    accepted; one with an `Origin` must be allowed.
+
+| Operation | GraphQL | MCP tool |
+|---|---|---|
+| server version, where content is kept | `serverInfo { version contentBackend contentSupported contentMissingTools contentDetail }` | `server_info` |
+| save a new / edited draft | `saveDraft(input)` | `save_draft` |
+| dry run: may this draft become a todo? | `checkSubmitRequest(id, version)` | `check_submit_request` |
+| draft -> todo | `submitRequest(id, version)` | `submit_request` |
+| several drafts -> todos, all or none | `submitRequests(items)` | `submit_requests` |
+| list for the board | `requests(filter)` | `list_requests` |
+| one request | `request(id)`, `requestDetail(id)` | `get_request` |
+| artifact, conversation | `artifact`, `conversation`, `registerConversation` | `get_artifact`, `conversation_link` |
+| approval, question | `decideApproval`, `answerQuestion` | `decide_approval`, `answer_question` |
+| projects, notifications, memory relay | `projects`, `createProject`, `notifications` | `list_projects`, `create_project`, `list_notifications`, `relay_memory` |
+| settings, agent MCP config | `settings`, `updateSettings`, `agentMcpConfig` | (GraphQL only) |
+
+### Where the content of a request is kept
+
+The title, body, state and change of a request are its *content*. Where they are kept follows the settings:
+
+- No `[openspec] endpoint`: in binone's own SQLite, as before (`serverInfo.contentBackend = "sqlite"`).
+- `endpoint` set and openspec-mcp offers `create`, `update` and a `list` that takes `artifact`
+  (`contentBackend = "requirement"`, `contentSupported = true`): a request is a requirement of openspec-mcp
+  and its id is the requirement's id (UUID).
+- `endpoint` set but openspec-mcp lacks one of those (the 1.0.0 form, say): `contentSupported = false`,
+  `contentMissingTools` names what is missing, and saving fails with `EXTERNAL_UNAVAILABLE` (`reason`
+  `unsupported_by_openspec_mcp`, `missing`). It is never saved to SQLite instead.
+
+For a requirement (the rules are in `src/content.rs`; they are provisional until the design decisions D-6, D-12,
+D-13 and D-14 are made):
+
+- The store id is the request's project name; a draft with no project uses `[openspec] store` (default `default`).
+  A request keeps the store it was created in. The list looks in the registered projects' stores, then the default store.
+- Project, kind, tags, protocol, lane and binone's version (used for conflicts) are kept in SQLite, tied to the id.
+  openspec-mcp's `status` is `draft` while the request is a draft and `open` from todo on.
+- `saveDraft` creates with `status: draft`. On an edit only the given items are sent: omit `title` / `body` when
+  they did not change (binone cannot read a saved body and keeps no copy; a blank title is never sent). An edit of
+  managed fields only does not call openspec-mcp. Changes made to a requirement by other tools are not detected.
+- A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
+  error carries `attempted`, the content that was to be sent.
+- Making a todo sets `status: open` and the lane `todo`; it creates no change and writes no change name.
+  A requirement without a change shows `change: null`. `submitRequests` first sends every `update`, and writes
+  SQLite once only when all succeeded; if one fails, the ones done (and the failed one if its outcome is unknown)
+  are updated back to `draft`, the answer is `ok: false` with per item codes `rolled_back`, `content_update_failed`,
+  `rollback_failed`, `not_attempted`, and `unreverted` lists the ids that stayed `open` in openspec-mcp.
+- `requests` joins openspec-mcp's `list` (id, title, status, change, updatedAt) with binone's fields. A requirement
+  only openspec-mcp has gets lane `draft` (status `draft`) or `todo` (any other), empty managed fields and version 0.
+- `request` returns title, change, managed fields and lane. The body cannot be read (openspec-mcp has no tool for
+  it): `body` is `null`, `bodyMissing` is `true`, and `requestDetail.missing_sources` has an entry with
+  `item: "body"`. An empty body is never returned for it. The scheduler does not hand such a request to bantou.
 
 The library crate `binone` holds the storage, progression rules, service layer,
 scheduler, the `api` module and the external boundaries. bantou and memory are not

@@ -5,6 +5,10 @@
 
 use crate::boundary::{Artifact, Boundaries};
 use crate::config::{validate_lanes, Config};
+use crate::content::{ContentBackend, ContentInfo};
+use crate::openspec::{NewRequirement, OpenspecError, RequirementSummary, RequirementUpdate};
+
+mod requirement;
 use crate::error::{CoreError, ErrorKind, ExternalService, RefusalCode, Result, SubmitRefusal};
 use crate::keys::ApiKey;
 use crate::model::*;
@@ -71,6 +75,13 @@ pub struct SaveDraft {
     pub protocol: Option<String>,
     pub change_ref: Option<String>,
     pub body: String,
+    /// The caller did not send a title (it is unchanged). Only matters for a
+    /// request kept as a requirement: an unsent title is not sent to
+    /// openspec-mcp. A blank title is never sent there.
+    pub title_unchanged: bool,
+    /// The caller did not send a body (it is unchanged); same as above. binone
+    /// cannot read a saved body, so "unchanged" is the caller's word.
+    pub body_unchanged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,6 +116,8 @@ pub struct RequestSummary {
     pub lane: Lane,
     pub current_step: Option<String>,
     pub updated_ms: i64,
+    /// Name of the change of the requirement; `None` = not written yet.
+    pub change: Option<String>,
 }
 
 /// Result of the judgment "may this draft become a todo?" for one request.
@@ -147,6 +160,9 @@ pub struct SubmitBatch {
     pub ok: bool,
     pub results: Vec<SubmitCheck>,
     pub requests: Vec<Request>,
+    /// Ids that openspec-mcp has as `open` but binone could not return to
+    /// draft after a failed batch (binone has them as drafts). Empty normally.
+    pub unreverted: Vec<String>,
 }
 
 impl SubmitBatch {
@@ -162,6 +178,7 @@ impl SubmitBatch {
                 .map(|((id, _), j)| SubmitCheck::from_judgment(id, j.map(|_| ())))
                 .collect(),
             requests: vec![],
+            unreverted: vec![],
         }
     }
 }
@@ -180,6 +197,10 @@ pub struct MissingSource {
     pub service: ExternalService,
     pub kind: ErrorKind,
     pub detail: String,
+    /// Which item could not be read (`body`, `title, status, change`); absent
+    /// when the whole source could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +215,8 @@ pub struct RequestDetail {
     /// Newest first.
     pub history: Vec<HistoryEntry>,
     pub missing_sources: Vec<MissingSource>,
+    /// Where this request's content (title, body, state, change) is kept.
+    pub content: ContentBackend,
     pub external_notes: Vec<ExternalNote>,
 }
 
@@ -393,6 +416,7 @@ impl Service {
                     version: Version(1),
                     created_ms: now,
                     updated_ms: now,
+                    body_missing: false,
                 };
                 self.store.insert_request(&r)?;
                 r
@@ -442,6 +466,17 @@ impl Service {
         id: &RequestId,
         version: Version,
     ) -> Result<std::result::Result<Request, SubmitRefusal>> {
+        self.judge_submit_with(id, version, None)
+    }
+
+    /// [`Service::judge_submit`] with the title taken from `title` when given
+    /// (a request kept as a requirement has its title in openspec-mcp).
+    fn judge_submit_with(
+        &self,
+        id: &RequestId,
+        version: Version,
+        title: Option<&str>,
+    ) -> Result<std::result::Result<Request, SubmitRefusal>> {
         let refuse = |code, missing: Vec<String>, message: String| {
             Ok(Err(SubmitRefusal {
                 code,
@@ -478,7 +513,7 @@ impl Service {
             );
         }
         let mut missing = Vec::new();
-        if cur.title.trim().is_empty() {
+        if title.unwrap_or(&cur.title).trim().is_empty() {
             missing.push("title".to_string());
         }
         if cur.project.is_empty() {
@@ -580,6 +615,7 @@ impl Service {
                     .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
                     .collect(),
                 requests: writes.into_iter().map(|(r, _, _)| r).collect(),
+                unreverted: vec![],
             });
         }
         // Something changed between the judgment and the write; nothing was
@@ -634,6 +670,7 @@ impl Service {
                     lane: r.lane,
                     current_step,
                     updated_ms: r.updated_ms,
+                    change: r.change_ref,
                 })
             })
             .collect()
@@ -675,7 +712,8 @@ impl Service {
             Err(e) => missing.push(missing_source(ExternalService::OpenSpec, &e)),
         }
         history.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
-        Ok(RequestDetail {
+        let content_store = self.store.content_store(id)?;
+        let mut detail = RequestDetail {
             lane: request.lane.clone(),
             steps: self.store.steps(id)?,
             allowed_operations: allowed_operations(&request, &waits),
@@ -684,8 +722,13 @@ impl Service {
             external_notes: self.store.external_notes(id)?,
             history,
             missing_sources: missing,
+            content: ContentBackend::Sqlite,
             request,
-        })
+        };
+        if let Some(store) = content_store {
+            self.apply_requirement_content(&mut detail, &store).await;
+        }
+        Ok(detail)
     }
 
     pub async fn get_artifact(&self, id: &RequestId, artifact_ref: &str) -> Result<Artifact> {
@@ -864,5 +907,6 @@ fn missing_source(service: ExternalService, e: &CoreError) -> MissingSource {
         service,
         kind: e.kind(),
         detail: e.to_string(),
+        item: None,
     }
 }

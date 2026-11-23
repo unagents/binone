@@ -104,6 +104,10 @@ pub struct Request {
     pub version: Version,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// `true` when the content lives in openspec-mcp and its body cannot be
+    /// read: `body` is then empty and must not be shown as an empty body.
+    #[serde(default)]
+    pub body_missing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

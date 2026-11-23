@@ -78,6 +78,16 @@ pub enum RefusalCode {
     VersionConflict,
     /// Required fields are missing (see `missing`).
     Incomplete,
+    /// (batch with requirements) the update of this item in openspec-mcp
+    /// failed, or its outcome is unknown; the batch was undone.
+    ContentUpdateFailed,
+    /// (batch with requirements) this item was updated and then returned to draft.
+    RolledBack,
+    /// (batch with requirements) this item was updated and could NOT be
+    /// returned to draft: openspec-mcp has it as `open`, binone as a draft.
+    RollbackFailed,
+    /// (batch with requirements) this item was not touched because an earlier one failed.
+    NotAttempted,
 }
 
 impl RefusalCode {
@@ -87,6 +97,10 @@ impl RefusalCode {
             RefusalCode::NotDraft => "not_draft",
             RefusalCode::VersionConflict => "version_conflict",
             RefusalCode::Incomplete => "incomplete",
+            RefusalCode::ContentUpdateFailed => "content_update_failed",
+            RefusalCode::RolledBack => "rolled_back",
+            RefusalCode::RollbackFailed => "rollback_failed",
+            RefusalCode::NotAttempted => "not_attempted",
         }
     }
 }
@@ -109,6 +123,10 @@ impl SubmitRefusal {
             RefusalCode::NotFound => ErrorKind::NotFound,
             RefusalCode::NotDraft | RefusalCode::VersionConflict => ErrorKind::Conflict,
             RefusalCode::Incomplete => ErrorKind::InvalidInput,
+            RefusalCode::ContentUpdateFailed
+            | RefusalCode::RolledBack
+            | RefusalCode::RollbackFailed
+            | RefusalCode::NotAttempted => ErrorKind::ExternalUnavailable,
         }
     }
 }
@@ -136,6 +154,19 @@ pub enum CoreError {
         service: ExternalService,
         detail: String,
     },
+    /// openspec-mcp is connected but does not offer what keeping requirements
+    /// needs (it is the 1.0.0 form, say). Nothing was sent, nothing was saved
+    /// anywhere else. `missing` names the tools / inputs it lacks.
+    #[error("openspec-mcp 未対応: missing {}", .missing.join(", "))]
+    ContentUnsupported { missing: Vec<String> },
+    /// A save to openspec-mcp may or may not have been done (the answer was
+    /// lost). Binone did not record it and does not resend it. `attempted` is
+    /// what was to be sent, so that the caller can decide to try again.
+    #[error("external outcome unknown: openspec: {detail}")]
+    ContentOutcomeUnknown {
+        detail: String,
+        attempted: serde_json::Value,
+    },
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -147,9 +178,27 @@ impl CoreError {
             CoreError::InvalidInput(_) => ErrorKind::InvalidInput,
             CoreError::NotFound(_) => ErrorKind::NotFound,
             CoreError::Conflict(_) => ErrorKind::Conflict,
-            CoreError::ExternalUnavailable { .. } => ErrorKind::ExternalUnavailable,
-            CoreError::ExternalOutcomeUnknown { .. } => ErrorKind::ExternalOutcomeUnknown,
+            CoreError::ExternalUnavailable { .. } | CoreError::ContentUnsupported { .. } => {
+                ErrorKind::ExternalUnavailable
+            }
+            CoreError::ExternalOutcomeUnknown { .. } | CoreError::ContentOutcomeUnknown { .. } => {
+                ErrorKind::ExternalOutcomeUnknown
+            }
             CoreError::Internal(_) => ErrorKind::Internal,
+        }
+    }
+
+    /// Extra machine-readable items of an error: (`reason`, `missing`,
+    /// `attempted`), for the entry points to put next to the code.
+    pub fn extras(&self) -> Option<serde_json::Value> {
+        match self {
+            CoreError::SubmitRefused(r) => Some(serde_json::json!({
+                "reason": r.code.as_str(), "missing": r.missing })),
+            CoreError::ContentUnsupported { missing } => Some(serde_json::json!({
+                "reason": "unsupported_by_openspec_mcp", "missing": missing })),
+            CoreError::ContentOutcomeUnknown { attempted, .. } => Some(serde_json::json!({
+                "reason": "outcome_unknown", "attempted": attempted })),
+            _ => None,
         }
     }
 

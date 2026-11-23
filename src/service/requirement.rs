@@ -1,0 +1,737 @@
+//! Operations on requests whose content (title, body, state, change) is kept
+//! as a requirement in openspec-mcp, and the routing between that and the
+//! SQLite implementation.
+//!
+//! The `*_routed` functions are what the entry points (GraphQL, MCP) call. A
+//! request is routed by where its content lives: a request with a row in
+//! `request_content` is a requirement; everything else is the SQLite
+//! implementation (the plain `save_draft`, `submit_request`, ... of
+//! [`Service`], unchanged). A new draft is a requirement when openspec-mcp is
+//! configured. The provisional rules are in [`crate::content`].
+
+use super::*;
+use crate::content::{
+    lane_for_status, status_for_lane, store_for, stores_to_list, BODY_ITEM, LIST_ITEMS,
+    STATUS_DRAFT, STATUS_OPEN,
+};
+use std::collections::HashMap;
+
+/// The requirements of the stores looked at, by id.
+type Index = HashMap<String, RequirementSummary>;
+
+fn content_err(e: OpenspecError, attempted: serde_json::Value) -> CoreError {
+    if e.outcome_unknown() {
+        return CoreError::ContentOutcomeUnknown {
+            detail: e.to_string(),
+            attempted,
+        };
+    }
+    match e {
+        OpenspecError::NotSupported { missing, .. } => CoreError::ContentUnsupported {
+            missing: vec![missing],
+        },
+        e => e.into(),
+    }
+}
+
+fn nonempty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty())
+}
+
+impl Service {
+    /// A new draft is kept as a requirement (an openspec-mcp endpoint is set).
+    fn requirements_configured(&self) -> bool {
+        self.boundaries.requirements.configured()
+    }
+
+    /// Which implementation is in effect, and whether it can save. For
+    /// `requirement` this asks openspec-mcp which tools it offers.
+    pub async fn content_info(&self) -> ContentInfo {
+        if !self.requirements_configured() {
+            return ContentInfo {
+                backend: ContentBackend::Sqlite,
+                supported: true,
+                missing_tools: vec![],
+                detail: None,
+            };
+        }
+        match self.boundaries.requirements.missing_tools().await {
+            Ok(missing) => ContentInfo {
+                backend: ContentBackend::Requirement,
+                supported: missing.is_empty(),
+                missing_tools: missing,
+                detail: None,
+            },
+            Err(e) => ContentInfo {
+                backend: ContentBackend::Requirement,
+                supported: false,
+                missing_tools: vec![],
+                detail: Some(e.to_string()),
+            },
+        }
+    }
+
+    /// `Err(ContentUnsupported)` naming what is missing, `Err(..)` when
+    /// openspec-mcp cannot be asked.
+    async fn ensure_requirements_supported(&self) -> Result<()> {
+        let missing = self
+            .boundaries
+            .requirements
+            .missing_tools()
+            .await
+            .map_err(CoreError::from)?;
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(CoreError::ContentUnsupported { missing })
+        }
+    }
+
+    fn check_kind(&self, kind: &str) -> Result<()> {
+        let settings = self.settings()?;
+        if !kind.is_empty()
+            && !settings.kinds.is_empty()
+            && !settings.kinds.contains(&kind.to_string())
+        {
+            return Err(CoreError::InvalidInput(format!("unknown kind: {kind}")));
+        }
+        Ok(())
+    }
+
+    /// `list` of each store once; the requirements by id.
+    async fn requirement_index(&self, stores: &[String]) -> Result<Index> {
+        let mut seen: Vec<&String> = Vec::new();
+        let mut index = Index::new();
+        for s in stores {
+            if seen.contains(&s) {
+                continue;
+            }
+            seen.push(s);
+            let items = self
+                .boundaries
+                .requirements
+                .list(s)
+                .await
+                .map_err(|e| content_err(e, serde_json::Value::Null))?;
+            for i in items {
+                index.insert(i.id.clone(), i);
+            }
+        }
+        Ok(index)
+    }
+
+    // ---- save ------------------------------------------------------------
+
+    /// Save a new or edited draft. New: a requirement is created in
+    /// openspec-mcp (when it is configured) and its id becomes the request's
+    /// id. Edit: routed by where the request's content lives. See
+    /// [`Service::save_draft`] for the SQLite implementation.
+    pub async fn save_draft_routed(&self, input: SaveDraft) -> Result<Request> {
+        match input.id.clone() {
+            None if self.requirements_configured() => self.create_draft_requirement(input).await,
+            None => self.save_draft(input),
+            Some(id) => match self.store.content_store(&id)? {
+                Some(store) => self.update_draft_requirement(input, &id, &store).await,
+                None => self.save_draft(input),
+            },
+        }
+    }
+
+    fn attempted_of(input: &SaveDraft) -> serde_json::Value {
+        serde_json::json!({
+            "id": input.id.as_ref().map(|i| i.as_str()),
+            "version": input.base_version.map(|v| v.0),
+            "title": input.title,
+            "body": input.body,
+            "project": input.project.trim(),
+            "kind": input.kind,
+            "tags": input.tags,
+            "protocol": input.protocol,
+            "change": input.change_ref,
+            "title_unchanged": input.title_unchanged,
+            "body_unchanged": input.body_unchanged,
+        })
+    }
+
+    async fn create_draft_requirement(&self, input: SaveDraft) -> Result<Request> {
+        self.check_kind(&input.kind)?;
+        if input.title.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "a title is required to save a new draft in openspec-mcp".into(),
+            ));
+        }
+        self.ensure_requirements_supported().await?;
+        let project = input.project.trim().to_string();
+        let store = store_for(&project, &self.config.openspec.store);
+        let change = nonempty(input.change_ref.clone());
+        let new = NewRequirement {
+            title: input.title.clone(),
+            body: input.body.clone(),
+            status: Some(STATUS_DRAFT.into()),
+            change: change.clone(),
+        };
+        let attempted = Self::attempted_of(&input);
+        let id = self
+            .boundaries
+            .requirements
+            .create(&store, &new)
+            .await
+            .map_err(|e| content_err(e, attempted))?;
+        let now = now_ms();
+        // Title, body and change live in openspec-mcp; no copy is kept here.
+        let row = Request {
+            id: RequestId::new(id.clone()),
+            title: String::new(),
+            project: project.clone(),
+            kind: input.kind.clone(),
+            tags: dedup(input.tags.clone()),
+            protocol: nonempty(input.protocol.clone()),
+            change_ref: None,
+            lane: Lane::new(Lane::DRAFT),
+            body: String::new(),
+            version: Version(1),
+            created_ms: now,
+            updated_ms: now,
+            body_missing: true,
+        };
+        if let Err(e) = self.store.insert_request_with_content(&row, &store) {
+            // the requirement exists in openspec-mcp but binone could not record it
+            tracing::error!(requirement = %id, store = %store, error = %e,
+                "created a requirement but could not record it");
+            return Err(e);
+        }
+        if !project.is_empty() {
+            self.store.add_project(&project, now)?;
+        }
+        // The answer to this call carries what the caller just sent.
+        Ok(Request {
+            title: input.title,
+            body: input.body,
+            change_ref: change,
+            body_missing: false,
+            ..row
+        })
+    }
+
+    async fn update_draft_requirement(
+        &self,
+        input: SaveDraft,
+        id: &RequestId,
+        store: &str,
+    ) -> Result<Request> {
+        let base = input.base_version.ok_or_else(|| {
+            CoreError::InvalidInput("base_version is required to update a draft".into())
+        })?;
+        let cur = self.load(id)?;
+        self.ensure_allowed(&cur, Operation::SaveDraft)?;
+        if cur.version != base {
+            return Err(CoreError::Conflict(format!(
+                "request {id} was changed (stored version {}, given {})",
+                cur.version.0, base.0
+            )));
+        }
+        self.check_kind(&input.kind)?;
+        let change = nonempty(input.change_ref.clone());
+        let update = RequirementUpdate {
+            status: None,
+            change: change.clone(),
+            title: (!input.title_unchanged && !input.title.trim().is_empty())
+                .then(|| input.title.clone()),
+            body: (!input.body_unchanged).then(|| input.body.clone()),
+        };
+        // Managed fields only: openspec-mcp is not called.
+        if update != RequirementUpdate::default() {
+            self.ensure_requirements_supported().await?;
+            let attempted = Self::attempted_of(&input);
+            self.boundaries
+                .requirements
+                .update(store, id.as_str(), &update)
+                .await
+                .map_err(|e| content_err(e, attempted))?;
+        }
+        let now = now_ms();
+        let next = Request {
+            project: input.project.trim().to_string(),
+            kind: input.kind.clone(),
+            tags: dedup(input.tags.clone()),
+            protocol: nonempty(input.protocol.clone()),
+            version: Version(cur.version.0 + 1),
+            updated_ms: now.max(cur.updated_ms),
+            ..cur
+        };
+        if !self.store.update_request_cas(&next, base, None)? {
+            return Err(CoreError::Conflict(format!(
+                "request {id} was changed (openspec-mcp may already hold the new content)"
+            )));
+        }
+        if !next.project.is_empty() {
+            self.store.add_project(&next.project, now)?;
+        }
+        Ok(Request {
+            title: if update.title.is_some() {
+                input.title
+            } else {
+                String::new()
+            },
+            body: if update.body.is_some() {
+                input.body
+            } else {
+                String::new()
+            },
+            change_ref: change,
+            body_missing: update.body.is_none(),
+            ..next
+        })
+    }
+
+    // ---- todo ------------------------------------------------------------
+
+    /// The judgment for each item, with titles read from openspec-mcp for the
+    /// requests that are requirements. A refusal is `Ok(Err(..))`.
+    async fn judge_all_routed(
+        &self,
+        items: &[(RequestId, Version)],
+    ) -> Result<Vec<std::result::Result<Request, SubmitRefusal>>> {
+        let mut backed: Vec<Option<String>> = Vec::new();
+        for (id, _) in items {
+            backed.push(self.store.content_store(id)?);
+        }
+        let stores: Vec<String> = backed.iter().flatten().cloned().collect();
+        let index = if stores.is_empty() {
+            Index::new()
+        } else {
+            self.ensure_requirements_supported().await?;
+            self.requirement_index(&stores).await?
+        };
+        let mut out = Vec::new();
+        for ((id, v), store) in items.iter().zip(&backed) {
+            if store.is_none() {
+                out.push(self.judge_submit(id, *v)?);
+                continue;
+            }
+            match index.get(id.as_str()) {
+                None => out.push(Err(SubmitRefusal {
+                    code: RefusalCode::NotFound,
+                    missing: vec![],
+                    message: format!("not found: requirement {id} in openspec-mcp"),
+                })),
+                Some(r) => {
+                    let title = r.title.clone().unwrap_or_default();
+                    out.push(self.judge_submit_with(id, *v, Some(&title))?.map(|mut q| {
+                        q.title = title;
+                        q.change_ref = r.change.clone();
+                        q.body_missing = true;
+                        q
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Dry run of [`Service::submit_request_routed`]: changes nothing.
+    pub async fn check_submit_routed(
+        &self,
+        id: &RequestId,
+        version: Version,
+    ) -> Result<SubmitCheck> {
+        let j = self
+            .judge_all_routed(&[(id.clone(), version)])
+            .await?
+            .remove(0);
+        Ok(SubmitCheck::from_judgment(id, j.map(|_| ())))
+    }
+
+    /// draft -> todo. A requirement gets `status: open` in openspec-mcp
+    /// first, then binone records the lane; a lane change that cannot be
+    /// recorded is followed by an attempt to put the status back to `draft`.
+    pub async fn submit_request_routed(&self, id: &RequestId, version: Version) -> Result<Request> {
+        if self.store.content_store(id)?.is_none() {
+            return self.submit_request(id, version);
+        }
+        let store = self.store.content_store(id)?.expect("checked above");
+        let cur = match self
+            .judge_all_routed(&[(id.clone(), version)])
+            .await?
+            .remove(0)
+        {
+            Ok(cur) => cur,
+            Err(refusal) => return Err(CoreError::SubmitRefused(refusal)),
+        };
+        let open = RequirementUpdate {
+            status: Some(status_for_lane(Lane::TODO).into()),
+            ..Default::default()
+        };
+        let attempted = serde_json::json!({ "id": id.as_str(), "status": STATUS_OPEN });
+        self.boundaries
+            .requirements
+            .update(&store, id.as_str(), &open)
+            .await
+            .map_err(|e| content_err(e, attempted))?;
+        let next = Self::todo_of(&cur, now_ms());
+        let written =
+            self.store
+                .update_request_cas(&next, version, Some((ActionKind::Register, None, None)));
+        if !matches!(written, Ok(true)) {
+            self.put_back_to_draft(&store, id.as_str()).await;
+            return match written {
+                Ok(_) => Err(CoreError::Conflict(format!("request {id} was changed"))),
+                Err(e) => Err(e),
+            };
+        }
+        Ok(next)
+    }
+
+    /// Best effort: `status` of the requirement back to `draft`. `false` = it
+    /// could not be done.
+    async fn put_back_to_draft(&self, store: &str, id: &str) -> bool {
+        let back = RequirementUpdate {
+            status: Some(STATUS_DRAFT.into()),
+            ..Default::default()
+        };
+        self.boundaries
+            .requirements
+            .update(store, id, &back)
+            .await
+            .is_ok()
+    }
+
+    /// Turn several drafts into todos all together or not at all.
+    ///
+    /// SQLite-only items behave as in [`Service::submit_requests`]. When some
+    /// items are requirements: every item is judged first (nothing is sent if
+    /// one is refused); then the `status: open` updates are sent one by one,
+    /// in input order; only when all succeeded is SQLite written, in one
+    /// transaction. If an update fails (or its answer is lost), the ones done
+    /// (and the failed one, when its outcome is unknown) are returned to
+    /// `draft`; items that could not be returned are in `unreverted`. The
+    /// result is `ok: false` with the per-item codes `content_update_failed`,
+    /// `rolled_back`, `rollback_failed`, `not_attempted`.
+    pub async fn submit_requests_routed(
+        &self,
+        items: &[(RequestId, Version)],
+    ) -> Result<SubmitBatch> {
+        let mut stores: Vec<Option<String>> = Vec::new();
+        for (id, _) in items {
+            stores.push(self.store.content_store(id)?);
+        }
+        if stores.iter().all(Option::is_none) {
+            return self.submit_requests(items);
+        }
+        if items.is_empty() {
+            return Err(CoreError::InvalidInput("items must not be empty".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (id, _) in items {
+            if !seen.insert(id.as_str()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "request {id} is listed more than once"
+                )));
+            }
+        }
+        let judged = self.judge_all_routed(items).await?;
+        if judged.iter().any(|j| j.is_err()) {
+            return Ok(SubmitBatch::refused(items, judged));
+        }
+        let open = RequirementUpdate {
+            status: Some(STATUS_OPEN.into()),
+            ..Default::default()
+        };
+        let mut done: Vec<usize> = Vec::new();
+        let mut failed: Option<(usize, OpenspecError)> = None;
+        for (i, store) in stores.iter().enumerate() {
+            let Some(store) = store else { continue };
+            match self
+                .boundaries
+                .requirements
+                .update(store, items[i].0.as_str(), &open)
+                .await
+            {
+                Ok(_) => done.push(i),
+                Err(e) => {
+                    failed = Some((i, e));
+                    break;
+                }
+            }
+        }
+        if let Some((k, e)) = failed {
+            return Ok(self
+                .undo_batch(items, &stores, &done, k, e, STATUS_OPEN)
+                .await);
+        }
+        let now = now_ms();
+        let writes: Vec<_> = judged
+            .iter()
+            .zip(items)
+            .map(|(j, (_, v))| {
+                let cur = j.as_ref().expect("checked above");
+                (
+                    Self::todo_of(cur, now),
+                    *v,
+                    (ActionKind::Register, None, None),
+                )
+            })
+            .collect();
+        // Stored rows keep no title/body/change; the answer shows what was read.
+        let written = self.store.update_requests_cas_all(&writes);
+        if matches!(written, Ok(true)) {
+            return Ok(SubmitBatch {
+                ok: true,
+                results: items
+                    .iter()
+                    .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
+                    .collect(),
+                requests: writes.into_iter().map(|(r, _, _)| r).collect(),
+                unreverted: vec![],
+            });
+        }
+        // The write did not happen: put the statuses back, then say why.
+        let mut stuck = Vec::new();
+        for &i in &done {
+            if let Some(store) = &stores[i] {
+                if !self.put_back_to_draft(store, items[i].0.as_str()).await {
+                    stuck.push(items[i].0.as_str().to_string());
+                }
+            }
+        }
+        match written {
+            Err(e) => Err(e),
+            Ok(_) => Err(CoreError::Conflict(format!(
+                "requests were changed while submitting; nothing was changed{}",
+                if stuck.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (still `open` in openspec-mcp: {})", stuck.join(", "))
+                }
+            ))),
+        }
+    }
+
+    /// An update failed at item `k`: put the done ones (and `k` when its
+    /// outcome is unknown) back to draft and describe every item.
+    async fn undo_batch(
+        &self,
+        items: &[(RequestId, Version)],
+        stores: &[Option<String>],
+        done: &[usize],
+        k: usize,
+        e: OpenspecError,
+        _from: &str,
+    ) -> SubmitBatch {
+        let unknown = e.outcome_unknown();
+        let mut to_revert: Vec<usize> = done.to_vec();
+        if unknown {
+            to_revert.push(k);
+        }
+        let mut reverted: Vec<usize> = Vec::new();
+        let mut unreverted: Vec<usize> = Vec::new();
+        for i in to_revert {
+            let store = stores[i].as_deref().expect("only requirements were sent");
+            if self.put_back_to_draft(store, items[i].0.as_str()).await {
+                reverted.push(i);
+            } else {
+                unreverted.push(i);
+            }
+        }
+        let item = |i: usize, code: RefusalCode, message: String| SubmitCheck {
+            id: items[i].0.as_str().to_string(),
+            ok: false,
+            code: Some(code),
+            missing: vec![],
+            message,
+        };
+        let results = (0..items.len())
+            .map(|i| {
+                if i == k {
+                    let tail = if unknown {
+                        if unreverted.contains(&k) {
+                            "; its outcome is unknown and it could not be returned to draft"
+                        } else {
+                            "; its outcome was unknown, it was returned to draft"
+                        }
+                    } else {
+                        ""
+                    };
+                    item(
+                        i,
+                        RefusalCode::ContentUpdateFailed,
+                        format!("openspec-mcp did not take `status: open`: {e}{tail}"),
+                    )
+                } else if unreverted.contains(&i) {
+                    item(
+                        i,
+                        RefusalCode::RollbackFailed,
+                        "updated to `open` and could not be returned to draft in openspec-mcp"
+                            .into(),
+                    )
+                } else if reverted.contains(&i) {
+                    item(
+                        i,
+                        RefusalCode::RolledBack,
+                        "updated to `open` and returned to draft".into(),
+                    )
+                } else {
+                    item(
+                        i,
+                        RefusalCode::NotAttempted,
+                        "nothing was sent for this item".into(),
+                    )
+                }
+            })
+            .collect();
+        SubmitBatch {
+            ok: false,
+            results,
+            requests: vec![],
+            unreverted: unreverted
+                .into_iter()
+                .map(|i| items[i].0.as_str().to_string())
+                .collect(),
+        }
+    }
+
+    // ---- read ------------------------------------------------------------
+
+    /// Requests for the list view. With openspec-mcp configured, the
+    /// requirements it lists (in the registered projects' stores, then the
+    /// default store) are joined with binone's managed fields and lanes; a
+    /// requirement binone has no row for gets its lane from its status and
+    /// empty managed fields. Rows kept in SQLite are listed as before.
+    pub async fn list_requests_routed(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
+        if !self.requirements_configured() {
+            return self.list_requests(filter);
+        }
+        let backed = self.store.content_stores()?;
+        let mut stores = stores_to_list(&self.store.projects()?, &self.config.openspec.store);
+        for s in backed.values() {
+            if !stores.contains(s) {
+                stores.push(s.clone());
+            }
+        }
+        self.ensure_requirements_supported().await?;
+        let index = self.requirement_index(&stores).await?;
+
+        let mut rows: Vec<RequestSummary> = Vec::new();
+        for r in self.store.all_requests()? {
+            let current_step = self
+                .store
+                .steps(&r.id)?
+                .into_iter()
+                .find(|s| s.status == StepStatus::Active)
+                .map(|s| s.key);
+            let mut summary = RequestSummary {
+                id: r.id.clone(),
+                version: r.version,
+                title: r.title,
+                project: r.project,
+                kind: r.kind,
+                tags: r.tags,
+                lane: r.lane,
+                current_step,
+                updated_ms: r.updated_ms,
+                change: r.change_ref,
+            };
+            if backed.contains_key(r.id.as_str()) {
+                if let Some(q) = index.get(r.id.as_str()) {
+                    summary.title = q.title.clone().unwrap_or_default();
+                    summary.change = q.change.clone();
+                    summary.updated_ms = q.updated_at.unwrap_or(0).max(summary.updated_ms);
+                }
+            }
+            rows.push(summary);
+        }
+        let known: std::collections::HashSet<String> =
+            rows.iter().map(|r| r.id.as_str().to_string()).collect();
+        for q in index.values() {
+            if known.contains(&q.id) {
+                continue;
+            }
+            rows.push(RequestSummary {
+                id: RequestId::new(q.id.clone()),
+                version: Version(0),
+                title: q.title.clone().unwrap_or_default(),
+                project: String::new(),
+                kind: String::new(),
+                tags: vec![],
+                lane: lane_for_status(q.status.as_deref()),
+                current_step: None,
+                updated_ms: q.updated_at.unwrap_or(0),
+                change: q.change.clone(),
+            });
+        }
+        let rows = rows
+            .into_iter()
+            .filter(|r| filter.project.as_ref().is_none_or(|p| &r.project == p))
+            .filter(|r| filter.kinds.is_empty() || filter.kinds.contains(&r.kind))
+            .filter(|r| filter.tags.is_empty() || r.tags.iter().any(|t| filter.tags.contains(t)));
+        let mut rows: Vec<RequestSummary> = rows.collect();
+        match filter.sort {
+            SortOrder::ProjectAsc => rows.sort_by(|a, b| {
+                a.project
+                    .cmp(&b.project)
+                    .then(b.updated_ms.cmp(&a.updated_ms))
+                    .then(a.id.as_str().cmp(b.id.as_str()))
+            }),
+            SortOrder::ProjectDesc => rows.sort_by(|a, b| {
+                b.project
+                    .cmp(&a.project)
+                    .then(b.updated_ms.cmp(&a.updated_ms))
+                    .then(a.id.as_str().cmp(b.id.as_str()))
+            }),
+            SortOrder::UpdatedDesc => rows.sort_by(|a, b| {
+                b.updated_ms
+                    .cmp(&a.updated_ms)
+                    .then(a.id.as_str().cmp(b.id.as_str()))
+            }),
+            SortOrder::UpdatedAsc => rows.sort_by(|a, b| {
+                a.updated_ms
+                    .cmp(&b.updated_ms)
+                    .then(a.id.as_str().cmp(b.id.as_str()))
+            }),
+        }
+        Ok(rows)
+    }
+
+    /// What `get_request` adds for a request kept as a requirement: title,
+    /// change from openspec-mcp, and the body as a source that could not be
+    /// read (never an empty body).
+    pub(super) async fn apply_requirement_content(&self, detail: &mut RequestDetail, store: &str) {
+        detail.content = ContentBackend::Requirement;
+        detail.request.body_missing = true;
+        detail.request.body = String::new();
+        detail.missing_sources.push(MissingSource {
+            service: ExternalService::OpenSpec,
+            kind: ErrorKind::ExternalUnavailable,
+            detail: "openspec-mcp has no tool that reads the body of a requirement; binone keeps no copy"
+                .into(),
+            item: Some(BODY_ITEM.into()),
+        });
+        let found = match self.requirement_index(&[store.to_string()]).await {
+            Ok(index) => index.get(detail.request.id.as_str()).cloned(),
+            Err(e) => {
+                detail.missing_sources.push(MissingSource {
+                    service: ExternalService::OpenSpec,
+                    kind: e.kind(),
+                    detail: e.to_string(),
+                    item: Some(LIST_ITEMS.into()),
+                });
+                return;
+            }
+        };
+        match found {
+            Some(q) => {
+                detail.request.title = q.title.unwrap_or_default();
+                detail.request.change_ref = q.change;
+                if let Some(at) = q.updated_at {
+                    detail.request.updated_ms = detail.request.updated_ms.max(at);
+                }
+            }
+            None => detail.missing_sources.push(MissingSource {
+                service: ExternalService::OpenSpec,
+                kind: ErrorKind::NotFound,
+                detail: format!("requirement {} is not in store {store}", detail.request.id),
+                item: Some(LIST_ITEMS.into()),
+            }),
+        }
+    }
+}

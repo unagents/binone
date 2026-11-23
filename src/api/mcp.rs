@@ -54,7 +54,9 @@ impl BinoneMcp {
 }
 
 fn ok<T: Serialize>(v: &T) -> Result<String, String> {
-    serde_json::to_string(v).map_err(|e| err_text("internal", &e.to_string()))
+    let mut v = serde_json::to_value(v).map_err(|e| err_text("internal", &e.to_string()))?;
+    super::scrub_missing_body(&mut v);
+    Ok(v.to_string())
 }
 
 fn err_text(code: &str, message: &str) -> String {
@@ -72,9 +74,10 @@ fn fail(e: CoreError) -> String {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "internal".into());
     let mut v = serde_json::json!({ "error": { "code": code, "message": message } });
-    if let CoreError::SubmitRefused(r) = &e {
-        v["error"]["reason"] = r.code.as_str().into();
-        v["error"]["missing"] = serde_json::json!(r.missing);
+    if let Some(serde_json::Value::Object(extras)) = e.extras() {
+        for (k, x) in extras {
+            v["error"][k] = x;
+        }
     }
     v.to_string()
 }
@@ -84,10 +87,11 @@ pub struct SaveDraftArgs {
     /// Omit to create; with `version` to update.
     pub id: Option<String>,
     pub version: Option<i64>,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
+    /// Omit = unchanged (a request kept in openspec-mcp does not get it sent).
+    pub title: Option<String>,
+    /// Omit = unchanged. binone cannot read a saved body: send `body` only
+    /// when it changed, or the one in openspec-mcp is replaced.
+    pub body: Option<String>,
     #[serde(default)]
     pub project: String,
     #[serde(default)]
@@ -193,22 +197,39 @@ pub fn parse_order(s: Option<&str>) -> Result<SortOrder, CoreError> {
 #[tool_router]
 impl BinoneMcp {
     #[tool(
+        description = "Version of the server and where the content of a request is kept: {version, content_backend: sqlite | requirement, content_supported, content_missing_tools, content_detail}. `requirement` with content_supported false means openspec-mcp lacks tools: saving fails, it is never done in SQLite."
+    )]
+    async fn server_info(&self) -> Result<String, String> {
+        let c = self.svc.content_info().await;
+        ok(&serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "content_backend": c.backend.as_str(),
+            "content_supported": c.supported,
+            "content_missing_tools": c.missing_tools,
+            "content_detail": c.detail,
+        }))
+    }
+
+    #[tool(
         description = "Save a new or edited draft request. Updating needs id and the version read; a stale version is a conflict."
     )]
     async fn save_draft(&self, Parameters(a): Parameters<SaveDraftArgs>) -> Result<String, String> {
         let r = self
             .svc
-            .save_draft(SaveDraft {
+            .save_draft_routed(SaveDraft {
                 id: a.id.map(RequestId::new),
                 base_version: a.version.map(Version),
-                title: a.title,
+                title_unchanged: a.title.is_none(),
+                body_unchanged: a.body.is_none(),
+                title: a.title.unwrap_or_default(),
                 project: a.project,
                 kind: a.kind,
                 tags: a.tags,
                 protocol: a.protocol,
                 change_ref: a.change,
-                body: a.body,
+                body: a.body.unwrap_or_default(),
             })
+            .await
             .map_err(fail)?;
         ok(&r)
     }
@@ -222,7 +243,8 @@ impl BinoneMcp {
     ) -> Result<String, String> {
         let r = self
             .svc
-            .submit_request(&RequestId::new(a.id), Version(a.version))
+            .submit_request_routed(&RequestId::new(a.id), Version(a.version))
+            .await
             .map_err(fail)?;
         ok(&r)
     }
@@ -236,7 +258,8 @@ impl BinoneMcp {
     ) -> Result<String, String> {
         ok(&self
             .svc
-            .check_submit(&RequestId::new(a.id), Version(a.version))
+            .check_submit_routed(&RequestId::new(a.id), Version(a.version))
+            .await
             .map_err(fail)?)
     }
 
@@ -252,7 +275,11 @@ impl BinoneMcp {
             .into_iter()
             .map(|i| (RequestId::new(i.id), Version(i.version)))
             .collect();
-        ok(&self.svc.submit_requests(&items).map_err(fail)?)
+        ok(&self
+            .svc
+            .submit_requests_routed(&items)
+            .await
+            .map_err(fail)?)
     }
 
     #[tool(
@@ -265,7 +292,7 @@ impl BinoneMcp {
             tags: a.tags,
             sort: parse_order(a.order_by.as_deref()).map_err(fail)?,
         };
-        ok(&self.svc.list_requests(&filter).map_err(fail)?)
+        ok(&self.svc.list_requests_routed(&filter).await.map_err(fail)?)
     }
 
     #[tool(

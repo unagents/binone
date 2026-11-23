@@ -87,3 +87,19 @@ async fn require_key(State(s): State<ApiState>, req: Request, next: Next) -> Res
 async fn graphql_handler(State(s): State<ApiState>, req: GraphQLRequest) -> GraphQLResponse {
     s.schema.execute(req.into_inner()).await.into()
 }
+
+/// A request whose body cannot be read (`body_missing: true`) carries
+/// `"body": null` in JSON: absent, never an empty body. Applied to every JSON
+/// the entry points hand out that may contain a request.
+pub fn scrub_missing_body(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("body_missing") == Some(&serde_json::Value::Bool(true)) {
+                o.insert("body".into(), serde_json::Value::Null);
+            }
+            o.values_mut().for_each(scrub_missing_body);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_missing_body),
+        _ => {}
+    }
+}

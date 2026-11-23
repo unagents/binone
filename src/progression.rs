@@ -155,6 +155,7 @@ mod tests {
             version: Version(1),
             created_ms: 0,
             updated_ms: 0,
+            body_missing: false,
         }
     }
 

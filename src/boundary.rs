@@ -8,6 +8,7 @@
 
 use crate::error::{CoreError, ExternalService, Result};
 use crate::model::{QuestionId, RequestId};
+use crate::openspec::{NewRequirement, OpenspecError, RequirementSummary, RequirementUpdate};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -75,6 +76,70 @@ pub trait OpenSpecClient: Send + Sync {
     async fn get_conversation(&self, request: &RequestId) -> Result<Option<String>>;
 }
 
+/// Where the content of a request (title, body, state, change) lives when
+/// openspec-mcp keeps it: the requirement documents of a store. Only the
+/// connected implementation ([`crate::openspec::OpenSpecRemote`]) is
+/// `configured`; with the unconnected one binone keeps the content in its own
+/// SQLite (see [`crate::content`]).
+///
+/// The state-changing calls (`create`, `update`) report a lost answer as
+/// [`OpenspecError::outcome_unknown`]; they are never resent here.
+#[async_trait]
+pub trait RequirementClient: Send + Sync {
+    /// An openspec-mcp endpoint is set in the configuration.
+    fn configured(&self) -> bool;
+    /// What the connected openspec-mcp lacks for requirements (empty = nothing).
+    async fn missing_tools(&self) -> std::result::Result<Vec<String>, OpenspecError>;
+    /// Requirements of `store` (no body).
+    async fn list(
+        &self,
+        store: &str,
+    ) -> std::result::Result<Vec<RequirementSummary>, OpenspecError>;
+    /// Create a requirement; returns its id.
+    async fn create(
+        &self,
+        store: &str,
+        r: &NewRequirement,
+    ) -> std::result::Result<String, OpenspecError>;
+    /// Update the given items of a requirement; returns its id.
+    async fn update(
+        &self,
+        store: &str,
+        id: &str,
+        u: &RequirementUpdate,
+    ) -> std::result::Result<String, OpenspecError>;
+}
+
+pub struct UnconnectedRequirements;
+
+#[async_trait]
+impl RequirementClient for UnconnectedRequirements {
+    fn configured(&self) -> bool {
+        false
+    }
+    async fn missing_tools(&self) -> std::result::Result<Vec<String>, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn list(&self, _: &str) -> std::result::Result<Vec<RequirementSummary>, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn create(
+        &self,
+        _: &str,
+        _: &NewRequirement,
+    ) -> std::result::Result<String, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn update(
+        &self,
+        _: &str,
+        _: &str,
+        _: &RequirementUpdate,
+    ) -> std::result::Result<String, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+}
+
 /// Relay of memory-MCP calls from agents on the client side.
 #[async_trait]
 pub trait MemoryRelay: Send + Sync {
@@ -126,6 +191,8 @@ impl MemoryRelay for UnconnectedMemory {
 pub struct Boundaries {
     pub bantou: Arc<dyn BantouClient>,
     pub openspec: Arc<dyn OpenSpecClient>,
+    /// Requirement documents of openspec-mcp (content of a request).
+    pub requirements: Arc<dyn RequirementClient>,
     pub memory: Arc<dyn MemoryRelay>,
 }
 
@@ -135,6 +202,7 @@ impl Boundaries {
         Boundaries {
             bantou: Arc::new(UnconnectedBantou),
             openspec: Arc::new(UnconnectedOpenSpec),
+            requirements: Arc::new(UnconnectedRequirements),
             memory: Arc::new(UnconnectedMemory),
         }
     }

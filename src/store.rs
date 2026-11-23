@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS requests(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
   tags TEXT NOT NULL, protocol TEXT, change_ref TEXT, lane TEXT NOT NULL, body TEXT NOT NULL,
   version INTEGER NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS request_content(
+  request_id TEXT PRIMARY KEY, store TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS requests_lane ON requests(lane);
 CREATE TABLE IF NOT EXISTS steps(
   request_id TEXT NOT NULL, key TEXT NOT NULL, position INTEGER NOT NULL,
@@ -73,6 +75,7 @@ fn request_from_row(r: &Row<'_>) -> rusqlite::Result<Request> {
         version: Version(r.get("version")?),
         created_ms: r.get("created_ms")?,
         updated_ms: r.get("updated_ms")?,
+        body_missing: false,
     })
 }
 
@@ -176,6 +179,48 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert a request whose content lives in the requirement `r.id` of
+    /// openspec-mcp's store `store`, in one transaction.
+    pub fn insert_request_with_content(&self, r: &Request, store: &str) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO requests(id,title,project,kind,tags,protocol,change_ref,lane,body,version,created_ms,updated_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                r.id.0, r.title, r.project, r.kind, serde_json::to_string(&r.tags)?,
+                r.protocol, r.change_ref, r.lane.0, r.body, r.version.0, r.created_ms, r.updated_ms
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO request_content(request_id, store) VALUES(?1, ?2)",
+            params![r.id.0, store],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The openspec-mcp store holding the requirement of `id`; `None` = the
+    /// request keeps its content in this database.
+    pub fn content_store(&self, id: &RequestId) -> Result<Option<String>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT store FROM request_content WHERE request_id=?1",
+                [&id.0],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every request id whose content is a requirement, with its store.
+    pub fn content_stores(&self) -> Result<std::collections::HashMap<String, String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT request_id, store FROM request_content")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_request(&self, id: &RequestId) -> Result<Option<Request>> {

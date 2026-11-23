@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let openspec_remote = binone::openspec::from_config(&config);
     if let Some(remote) = &openspec_remote {
         boundaries.openspec = remote.clone();
+        boundaries.requirements = remote.clone();
     }
     let service = Arc::new(Service::new(store, Arc::new(config), boundaries)?);
     let addr = service.config().listen_addr();

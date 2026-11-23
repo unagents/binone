@@ -262,6 +262,7 @@ pub struct UpdateArgs {
 #[derive(Debug, Clone)]
 pub struct Requirement {
     pub id: String,
+    pub store: String,
     pub title: String,
     pub status: String,
     pub change: Option<String>,
@@ -277,7 +278,27 @@ pub struct StateV2 {
     pub requirements: Vec<Requirement>,
     /// (artifact, change, capability) of every schema artifact created
     pub artifacts: Vec<(String, String, Option<String>)>,
+    /// `(id, status)`: an `update` of that requirement with that `status` is
+    /// received and never answered.
+    pub hang_status: Vec<(String, String)>,
+    /// `(id, status)`: an `update` of that requirement with that `status` fails.
+    pub fail_status: Vec<(String, String)>,
+    /// Every `update` that passed the input checks, in order.
+    pub updates: Vec<UpdateCall>,
+    /// Every `create` of a requirement that passed the input checks.
+    pub creates: Vec<(String, String)>,
     clock: i64,
+}
+
+/// One `update` the mock took in: the items it carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCall {
+    pub store: String,
+    pub id: String,
+    pub status: Option<String>,
+    pub change: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
 }
 
 /// The artifacts of the schema every change gets in this mock.
@@ -366,6 +387,7 @@ impl MockV2 {
             Ok(f) => f,
             Err(e) => return e,
         };
+        let store = a.store.clone().unwrap_or_default();
         let st = self.state.lock().unwrap();
         if artifact == "changes" {
             let items = st
@@ -382,6 +404,7 @@ impl MockV2 {
         let items = st
             .requirements
             .iter()
+            .filter(|r| r.store == store)
             .map(|r| {
                 let mut o = serde_json::json!({
                     "id": r.id, "title": r.title, "status": r.status, "updatedAt": r.updated_at
@@ -422,8 +445,11 @@ impl MockV2 {
             }
             let mut st = self.state.lock().unwrap();
             st.clock += 1;
+            st.creates
+                .push((a.store.clone().unwrap_or_default(), title.clone()));
             let r = Requirement {
                 id: uuid::Uuid::new_v4().to_string(),
+                store: a.store.clone().unwrap_or_default(),
                 title,
                 status: a.status.clone().unwrap_or_else(|| "draft".into()),
                 change: a.change.clone(),
@@ -493,17 +519,31 @@ impl MockV2 {
             Ok(i) => i.to_string(),
             Err(e) => return e,
         };
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .requirements
-            .iter()
-            .any(|r| r.id == id)
-        {
-            return failed(format!("no requirement with id {id:?}"));
+        let store = a.store.clone().unwrap_or_default();
+        let (hang, fail) = {
+            let mut st = self.state.lock().unwrap();
+            if !st
+                .requirements
+                .iter()
+                .any(|r| r.id == id && r.store == store)
+            {
+                return failed(format!("no requirement with id {id:?}"));
+            }
+            st.updates.push(UpdateCall {
+                store: store.clone(),
+                id: id.clone(),
+                status: a.status.clone(),
+                change: a.change.clone(),
+                title: a.title.clone(),
+                body: a.body.clone(),
+            });
+            let key = (id.clone(), a.status.clone().unwrap_or_default());
+            (st.hang_status.contains(&key), st.fail_status.contains(&key))
+        };
+        if fail {
+            return failed("update refused".into());
         }
-        if a.title.as_deref() == Some("hang") {
+        if hang || a.title.as_deref() == Some("hang") {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
         let mut st = self.state.lock().unwrap();

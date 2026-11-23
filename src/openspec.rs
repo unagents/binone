@@ -681,6 +681,15 @@ impl OpenSpecRemote {
         &self,
         filter: Option<&Filter>,
     ) -> std::result::Result<Vec<RequirementSummary>, OpenspecError> {
+        self.list_requirements_in(&self.cfg.store, filter).await
+    }
+
+    /// [`OpenSpecRemote::list_requirements`] in the store `store`.
+    pub async fn list_requirements_in(
+        &self,
+        store: &str,
+        filter: Option<&Filter>,
+    ) -> std::result::Result<Vec<RequirementSummary>, OpenspecError> {
         let (peer, id, set) = self.session().await?;
         let form = require_list(&set)?;
         if form == ListForm::Legacy {
@@ -690,7 +699,7 @@ impl OpenSpecRemote {
             ));
         }
         let out = self
-            .list_artifact(&peer, id, &set, "requirement", filter, form)
+            .list_artifact(&peer, id, &set, store, "requirement", filter, form)
             .await?;
         parse_requirement_list(&out.text).map_err(|detail| OpenspecError::BadAnswer {
             tool: "list",
@@ -720,7 +729,7 @@ impl OpenSpecRemote {
             };
             self.call_on(&peer, id, "list", arguments).await?
         } else {
-            self.list_artifact(&peer, id, &set, "changes", filter, form)
+            self.list_artifact(&peer, id, &set, &self.cfg.store, "changes", filter, form)
                 .await?
         };
         parse_change_list(&out.text).map_err(|detail| OpenspecError::BadAnswer {
@@ -734,13 +743,22 @@ impl OpenSpecRemote {
         &self,
         r: &NewRequirement,
     ) -> std::result::Result<String, OpenspecError> {
+        self.create_requirement_in(&self.cfg.store, r).await
+    }
+
+    /// [`OpenSpecRemote::create_requirement`] in the store `store`.
+    pub async fn create_requirement_in(
+        &self,
+        store: &str,
+        r: &NewRequirement,
+    ) -> std::result::Result<String, OpenspecError> {
         let mut a = Args::new();
         a.insert("artifact".into(), "requirement".into());
         a.insert("title".into(), r.title.clone().into());
         a.insert("body".into(), r.body.clone().into());
         put(&mut a, "status", &r.status);
         put(&mut a, "change", &r.change);
-        self.state_call("create", a).await
+        self.state_call_in(store, "create", a).await
     }
 
     /// `create` of an artifact of a change's schema (`proposal`, `specs`, ..).
@@ -754,7 +772,7 @@ impl OpenSpecRemote {
         a.insert("change".into(), r.change.clone().into());
         a.insert("body".into(), r.body.clone().into());
         put(&mut a, "capability", &r.capability);
-        self.state_call("create", a).await
+        self.state_call_in(&self.cfg.store, "create", a).await
     }
 
     /// `change`: create a change. Returns the change name.
@@ -764,13 +782,23 @@ impl OpenSpecRemote {
         put(&mut a, "description", &c.description);
         put(&mut a, "goal", &c.goal);
         put(&mut a, "schema", &c.schema);
-        self.state_call("change", a).await
+        self.state_call_in(&self.cfg.store, "change", a).await
     }
 
     /// `update` of a requirement: only the items that are `Some` are sent.
     /// Returns the document id.
     pub async fn update_requirement(
         &self,
+        id: &str,
+        u: &RequirementUpdate,
+    ) -> std::result::Result<String, OpenspecError> {
+        self.update_requirement_in(&self.cfg.store, id, u).await
+    }
+
+    /// [`OpenSpecRemote::update_requirement`] in the store `store`.
+    pub async fn update_requirement_in(
+        &self,
+        store: &str,
         id: &str,
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError> {
@@ -781,7 +809,7 @@ impl OpenSpecRemote {
         put(&mut a, "change", &u.change);
         put(&mut a, "title", &u.title);
         put(&mut a, "body", &u.body);
-        self.state_call("update", a).await
+        self.state_call_in(store, "update", a).await
     }
 
     /// Names of the tools the endpoint offers (MCP `tools/list`, every page).
@@ -797,6 +825,25 @@ impl OpenSpecRemote {
     /// asked at all.
     pub async fn check_tools(&self) -> std::result::Result<ToolCheck, OpenspecError> {
         Ok(ToolCheck::from_offered(self.list_tools().await?))
+    }
+
+    /// What this openspec-mcp lacks for keeping requirements: the tools
+    /// `create` and `update`, and a `list` that takes `artifact`. Empty = it
+    /// can. `Err` = the endpoint could not be asked.
+    pub async fn requirement_missing(&self) -> std::result::Result<Vec<String>, OpenspecError> {
+        let set = self.tool_set().await?;
+        let mut missing = Vec::new();
+        for t in ["create", "update"] {
+            if !set.offers(t) {
+                missing.push(t.to_string());
+            }
+        }
+        match set.list_form() {
+            None => missing.push("list".to_string()),
+            Some(ListForm::Artifact) => {}
+            Some(_) => missing.push("list (input `artifact`)".to_string()),
+        }
+        Ok(missing)
     }
 
     /// The tools of the connection with their input items, read once per
@@ -856,17 +903,19 @@ impl OpenSpecRemote {
     /// `list` with `artifact` (and `filter`). When the form of `list` could not
     /// be told, the call is made in the newer form and a refusal is reported as
     /// "not supported".
+    #[allow(clippy::too_many_arguments)]
     async fn list_artifact(
         &self,
         peer: &Peer<RoleClient>,
         id: u64,
         set: &ToolSet,
+        store: &str,
         artifact: &str,
         filter: Option<&Filter>,
         form: ListForm,
     ) -> std::result::Result<ToolOutput, OpenspecError> {
         let mut a = Args::new();
-        a.insert("store".into(), self.cfg.store.clone().into());
+        a.insert("store".into(), store.into());
         a.insert("artifact".into(), artifact.into());
         if let Some(f) = filter {
             a.insert("filter".into(), json!({ "key": f.key, "value": f.value }));
@@ -883,14 +932,15 @@ impl OpenSpecRemote {
     }
 
     /// A state-changing tool of the newer form: check it is offered, send, read the id/name.
-    async fn state_call(
+    async fn state_call_in(
         &self,
+        store: &str,
         tool: &'static str,
         mut args: Args,
     ) -> std::result::Result<String, OpenspecError> {
         let (peer, id, set) = self.session().await?;
         require_tool(&set, tool)?;
-        args.insert("store".into(), self.cfg.store.clone().into());
+        args.insert("store".into(), store.into());
         let out = self.call_on(&peer, id, tool, args).await?;
         read_text_answer(tool, &out.text)
     }
@@ -1054,5 +1104,36 @@ impl OpenSpecClient for OpenSpecRemote {
     }
     async fn get_conversation(&self, _: &RequestId) -> Result<Option<String>> {
         unsupported(Operation::ConversationLinkGet)
+    }
+}
+
+#[async_trait]
+impl crate::boundary::RequirementClient for OpenSpecRemote {
+    fn configured(&self) -> bool {
+        true
+    }
+    async fn missing_tools(&self) -> std::result::Result<Vec<String>, OpenspecError> {
+        self.requirement_missing().await
+    }
+    async fn list(
+        &self,
+        store: &str,
+    ) -> std::result::Result<Vec<RequirementSummary>, OpenspecError> {
+        self.list_requirements_in(store, None).await
+    }
+    async fn create(
+        &self,
+        store: &str,
+        r: &NewRequirement,
+    ) -> std::result::Result<String, OpenspecError> {
+        self.create_requirement_in(store, r).await
+    }
+    async fn update(
+        &self,
+        store: &str,
+        id: &str,
+        u: &RequirementUpdate,
+    ) -> std::result::Result<String, OpenspecError> {
+        self.update_requirement_in(store, id, u).await
     }
 }

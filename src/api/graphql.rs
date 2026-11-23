@@ -8,8 +8,8 @@ use crate::error::{CoreError, ErrorKind};
 use crate::model::{Notification, Wait};
 use crate::model::{QuestionId, Request, RequestId, Version};
 use crate::service::{
-    AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestDetail, RequestSummary,
-    SaveDraft, Service, SettingsView, SortOrder, SubmitBatch, SubmitCheck,
+    AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestSummary, SaveDraft, Service,
+    SettingsView, SortOrder, SubmitBatch, SubmitCheck,
 };
 use async_graphql::{
     Context, EmptySubscription, ErrorExtensions, InputObject, Json, Object, Result, Schema,
@@ -42,9 +42,12 @@ fn gql_err(e: CoreError) -> async_graphql::Error {
     };
     async_graphql::Error::new(msg).extend_with(|_, ext| {
         ext.set("code", code);
-        if let CoreError::SubmitRefused(r) = &e {
-            ext.set("reason", r.code.as_str());
-            ext.set("missing", r.missing.clone());
+        if let Some(serde_json::Value::Object(extras)) = e.extras() {
+            for (k, v) in extras {
+                if let Ok(v) = async_graphql::Value::from_json(v) {
+                    ext.set(k, v);
+                }
+            }
         }
     })
 }
@@ -56,6 +59,18 @@ fn svc<'a>(ctx: &Context<'a>) -> Result<&'a Arc<Service>> {
 #[derive(SimpleObject)]
 pub struct ServerInfo {
     pub version: String,
+    /// Where the content of a request (title, body, state, change) is kept:
+    /// `sqlite` (no openspec-mcp endpoint is set) or `requirement`
+    /// (requirement documents of openspec-mcp).
+    pub content_backend: String,
+    /// `false` when `contentBackend` is `requirement` but openspec-mcp cannot
+    /// be used for it (it lacks tools, or it could not be asked: see
+    /// `contentDetail`). Saving then fails; it is never done in SQLite.
+    pub content_supported: bool,
+    /// Tools / inputs openspec-mcp lacks (empty when supported).
+    pub content_missing_tools: Vec<String>,
+    /// Why openspec-mcp could not be asked, if so.
+    pub content_detail: Option<String>,
 }
 
 #[derive(SimpleObject)]
@@ -63,12 +78,20 @@ pub struct GqlRequest {
     pub id: String,
     /// Optimistic-lock version; send it back when updating or submitting.
     pub version: i64,
+    /// A request kept in openspec-mcp: read from it, empty when that failed
+    /// (see `requestDetail.missing_sources`). Only `request` reads it; the
+    /// answer of a save carries what was sent.
     pub title: String,
-    pub body: String,
+    /// null when the body cannot be read (`bodyMissing`): never an empty body.
+    pub body: Option<String>,
+    /// true = the body lives in openspec-mcp and cannot be read; do not show
+    /// an empty body and do not send an empty one back.
+    pub body_missing: bool,
     pub project: String,
     pub kind: String,
     pub tags: Vec<String>,
     pub protocol: Option<String>,
+    /// Name of the change; null = not written yet.
     pub change: Option<String>,
     pub lane: String,
     pub created_ms: i64,
@@ -81,7 +104,8 @@ impl From<Request> for GqlRequest {
             id: r.id.as_str().to_string(),
             version: r.version.0,
             title: r.title,
-            body: r.body,
+            body: if r.body_missing { None } else { Some(r.body) },
+            body_missing: r.body_missing,
             project: r.project,
             kind: r.kind,
             tags: r.tags,
@@ -107,6 +131,8 @@ pub struct GqlSummary {
     pub lane: String,
     pub current_step: Option<String>,
     pub updated_ms: i64,
+    /// Name of the change of the request; null = not written yet.
+    pub change: Option<String>,
 }
 
 impl From<RequestSummary> for GqlSummary {
@@ -121,6 +147,7 @@ impl From<RequestSummary> for GqlSummary {
             lane: r.lane.0,
             current_step: r.current_step,
             updated_ms: r.updated_ms,
+            change: r.change,
         }
     }
 }
@@ -130,10 +157,12 @@ pub struct SaveDraftInput {
     /// Omit to create; set together with `version` to update.
     pub id: Option<String>,
     pub version: Option<i64>,
-    #[graphql(default)]
-    pub title: String,
-    #[graphql(default)]
-    pub body: String,
+    /// Omit = unchanged (a request kept in openspec-mcp does not get it sent;
+    /// a blank title is never sent there).
+    pub title: Option<String>,
+    /// Omit = unchanged. binone cannot read a saved body: send `body` only
+    /// when it changed, or the one in openspec-mcp is replaced.
+    pub body: Option<String>,
     #[graphql(default)]
     pub project: String,
     #[graphql(default)]
@@ -149,7 +178,9 @@ pub struct SaveDraftInput {
 pub struct GqlSubmitCheck {
     pub id: String,
     pub ok: bool,
-    /// null when `ok`; else `not_found` | `not_draft` | `version_conflict` | `incomplete`.
+    /// null when `ok`; else `not_found` | `not_draft` | `version_conflict` | `incomplete`;
+    /// in a failed batch of requirements also `content_update_failed` |
+    /// `rolled_back` | `rollback_failed` | `not_attempted`.
     pub code: Option<String>,
     /// Names of missing fields (`title`, `project`, `protocol`) when `code` is `incomplete`.
     pub missing: Vec<String>,
@@ -178,6 +209,9 @@ pub struct GqlSubmitBatch {
     pub results: Vec<GqlSubmitCheck>,
     /// New state of the requests (input order) when `ok`; empty otherwise.
     pub requests: Vec<GqlRequest>,
+    /// Ids that openspec-mcp has as `open` but could not be returned to draft
+    /// after a failed batch (binone has them as drafts). Normally empty.
+    pub unreverted: Vec<String>,
 }
 
 impl From<SubmitBatch> for GqlSubmitBatch {
@@ -186,6 +220,7 @@ impl From<SubmitBatch> for GqlSubmitBatch {
             ok: b.ok,
             results: b.results.into_iter().map(Into::into).collect(),
             requests: b.requests.into_iter().map(Into::into).collect(),
+            unreverted: b.unreverted,
         }
     }
 }
@@ -224,10 +259,15 @@ pub struct Query;
 
 #[Object]
 impl Query {
-    async fn server_info(&self) -> ServerInfo {
-        ServerInfo {
+    async fn server_info(&self, ctx: &Context<'_>) -> Result<ServerInfo> {
+        let c = svc(ctx)?.content_info().await;
+        Ok(ServerInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
-        }
+            content_backend: c.backend.as_str().to_string(),
+            content_supported: c.supported,
+            content_missing_tools: c.missing_tools,
+            content_detail: c.detail,
+        })
     }
 
     /// Requests for the list view. Real lane, current step, updated time.
@@ -244,7 +284,8 @@ impl Query {
             sort: parse_order(f.order_by.as_deref())?,
         };
         Ok(svc(ctx)?
-            .list_requests(&filter)
+            .list_requests_routed(&filter)
+            .await
             .map_err(gql_err)?
             .into_iter()
             .map(Into::into)
@@ -260,7 +301,8 @@ impl Query {
         version: i64,
     ) -> Result<GqlSubmitCheck> {
         svc(ctx)?
-            .check_submit(&RequestId::new(id), Version(version))
+            .check_submit_routed(&RequestId::new(id), Version(version))
+            .await
             .map(Into::into)
             .map_err(gql_err)
     }
@@ -277,12 +319,19 @@ impl Query {
 
     /// Full detail as JSON: steps, waits, intakes, allowed operations, merged
     /// history, and `missing_sources` (information that could not be read).
-    async fn request_detail(&self, ctx: &Context<'_>, id: String) -> Result<Json<RequestDetail>> {
+    async fn request_detail(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+    ) -> Result<Json<serde_json::Value>> {
         let d = svc(ctx)?
             .get_request(&RequestId::new(id))
             .await
             .map_err(gql_err)?;
-        Ok(Json(d))
+        let mut v = serde_json::to_value(d)
+            .map_err(|e| gql_err(CoreError::Internal(format!("serialization: {e}"))))?;
+        super::scrub_missing_body(&mut v);
+        Ok(Json(v))
     }
 
     /// Content and version of an artifact. Unreadable = an error, not empty.
@@ -338,17 +387,20 @@ pub struct Mutation;
 impl Mutation {
     async fn save_draft(&self, ctx: &Context<'_>, input: SaveDraftInput) -> Result<GqlRequest> {
         svc(ctx)?
-            .save_draft(SaveDraft {
+            .save_draft_routed(SaveDraft {
                 id: input.id.map(RequestId::new),
                 base_version: input.version.map(Version),
-                title: input.title,
+                title_unchanged: input.title.is_none(),
+                body_unchanged: input.body.is_none(),
+                title: input.title.unwrap_or_default(),
                 project: input.project,
                 kind: input.kind,
                 tags: input.tags,
                 protocol: input.protocol,
                 change_ref: input.change,
-                body: input.body,
+                body: input.body.unwrap_or_default(),
             })
+            .await
             .map(Into::into)
             .map_err(gql_err)
     }
@@ -361,7 +413,8 @@ impl Mutation {
         version: i64,
     ) -> Result<GqlRequest> {
         svc(ctx)?
-            .submit_request(&RequestId::new(id), Version(version))
+            .submit_request_routed(&RequestId::new(id), Version(version))
+            .await
             .map(Into::into)
             .map_err(gql_err)
     }
@@ -379,7 +432,8 @@ impl Mutation {
             .map(|i| (RequestId::new(i.id), Version(i.version)))
             .collect();
         svc(ctx)?
-            .submit_requests(&items)
+            .submit_requests_routed(&items)
+            .await
             .map(Into::into)
             .map_err(gql_err)
     }
