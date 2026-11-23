@@ -1,6 +1,6 @@
 //! Minimal server process for the core: loads the config, opens the store and
-//! runs the scheduler until Ctrl-C. The HTTP entry points (key issuance,
-//! GraphQL, MCP) are added by the api layer.
+//! runs the scheduler and the HTTP entry points (key issuance, GraphQL) until
+//! Ctrl-C. MCP is added later.
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
@@ -29,12 +29,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(config),
         Boundaries::unconnected(),
     )?);
+    let addr = service.config().listen_addr();
+    let router = binone::api::router(service.clone());
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let handle = Scheduler::from_service(service.clone())?.spawn();
-    tracing::info!(
-        port = service.config().server.port,
-        "binone core started (no HTTP entry yet)"
-    );
-    tokio::signal::ctrl_c().await?;
+    tracing::info!(%addr, "binone-server listening");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     handle.stop().await;
     Ok(())
 }

@@ -1,0 +1,77 @@
+//! HTTP entry points: key issuance (`POST /key`) and GraphQL (`POST /graphql`).
+//!
+//! Requests without an `Origin` header are accepted (the desktop client calls
+//! from its native side); MCP's Origin validation is a separate milestone.
+//! Keys are never logged or placed in error bodies.
+
+pub mod graphql;
+
+use crate::keys::ApiKey;
+use crate::service::Service;
+use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use graphql::BinoneSchema;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub service: Arc<Service>,
+    pub schema: BinoneSchema,
+}
+
+/// Build the router. Serve it with
+/// `router.into_make_service_with_connect_info::<SocketAddr>()` so that the
+/// socket peer address is available to `POST /key`.
+pub fn router(service: Arc<Service>) -> Router {
+    let state = ApiState {
+        schema: graphql::build_schema(service.clone()),
+        service,
+    };
+    let authed = Router::new()
+        .route("/graphql", post(graphql_handler))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
+    Router::new()
+        .route("/key", post(issue_key))
+        .merge(authed)
+        .with_state(state)
+}
+
+async fn issue_key(
+    State(s): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    // Socket peer only; never X-Forwarded-For.
+    match s.service.issue_key(peer.ip()) {
+        Ok(Some(key)) => Json(serde_json::json!({ "key": key.expose() })).into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn require_key(State(s): State<ApiState>, req: Request, next: Next) -> Response {
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(ApiKey::from_presented);
+    match presented.map(|k| s.service.verify_key(&k)) {
+        Some(Ok(true)) => next.run(req).await,
+        Some(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response(),
+    }
+}
+
+async fn graphql_handler(State(s): State<ApiState>, req: GraphQLRequest) -> GraphQLResponse {
+    s.schema.execute(req.into_inner()).await.into()
+}

@@ -2,6 +2,7 @@
 //! layer, scheduler, and external boundaries. Entry points (GraphQL, MCP, key
 //! issuance) live in a separate crate/module and wrap [`service::Service`].
 
+pub mod api;
 pub mod boundary;
 pub mod config;
 pub mod error;

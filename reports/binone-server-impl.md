@@ -59,3 +59,28 @@ openspec-mcp には何も足していない（clone のみ。commit・push し�
 - 他 task（core/api/review）の push は無かった。
 - 「draft の保存など他の操作は動き続ける」は、draft 保存の実装がまだ無く、結合 test は書けていない。失敗中も呼び出しが即エラーで返り、起動中も status と別の呼び出しが詰まらない所までを示した。
 - 結線（handler からの呼び出し）は未実施。bantou の MCP client とメモリ中継は「未接続」のまま。依頼の保存先 SQLite は触れていない。version bump していない。
+
+
+## Milestone 1 (complete): key issue, GraphQL entry, draft save / todo / list
+
+Built on the existing core (`Service`, `Store`, `Config`, `ApiKey`) already on `feat/server`; nothing in the core was changed. Added module `binone::api` (`src/api/mod.rs`, `src/api/graphql.rs`) and wired it into `src/main.rs`.
+
+### Behavior
+- HTTP (axum), default port 47610 (`DEFAULT_PORT`, overridable via `[server] port`). Run: `binone-server <config.toml>` or `BINONE_CONFIG=<file>`; see `binone.example.toml` (set `[keys] allowed_ranges`).
+- `POST /key` (no body): socket peer inside `keys.allowed_ranges` -> 200 `{"key":"..."}`; otherwise 403. `X-Forwarded-For` is never used.
+- All other routes: `Authorization: Bearer <key>`; missing or invalid -> 401. No Origin header is required (Origin validation applies to `/mcp`, milestone 2).
+- `POST /graphql` (async-graphql 7.2.1): `serverInfo { version }`, `requests(filter)`, `request(id)`, `saveDraft(input)`, `submitRequest(id, version)`.
+- Keys are never logged; the store keeps only the hash.
+
+### GraphQL schema (decided minimally; `feat/client-dist` had no schema to match at the time)
+- `saveDraft(input: {id?, version?, title, body, project, kind, tags, protocol?, change?})` returns `{id, version, title, body, project, kind, tags, protocol, change, lane, createdMs, updatedMs}`. No id = create; with id, `version` is required and a stale one is `CONFLICT`.
+- `submitRequest(id, version)`: draft -> todo.
+- `requests(filter: {project, kinds, tags, orderBy})`: returns real `lane`, `currentStep`, `updatedMs`. kinds OR, tags OR, fields AND. orderBy: `UPDATED_DESC` (default), `UPDATED_ASC`, `PROJECT_ASC`, `PROJECT_DESC`.
+- Errors carry `extensions.code`: INVALID_INPUT, NOT_FOUND, CONFLICT, EXTERNAL_UNAVAILABLE, EXTERNAL_OUTCOME_UNKNOWN, INTERNAL (internal detail is not returned).
+- Lane is a string, not a closed enum.
+
+### Not in milestone 1
+`/mcp`, GraphQL operations for settings / projects / approvals / questions / notifications, key revocation, TLS, openspec-mcp wiring.
+
+### Overlap note
+Another worker (binone-api) was assigned the same entry points. This milestone was pushed first; that worker should rebase onto it rather than re-implement `src/api/`.
