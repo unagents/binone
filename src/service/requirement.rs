@@ -204,13 +204,14 @@ impl Service {
             self.store.add_project(&project, now)?;
         }
         // The answer to this call carries what the caller just sent.
-        Ok(Request {
+        let sent = Request {
             title: input.title,
             body: input.body,
             change_ref: change,
             body_missing: false,
             ..row
-        })
+        };
+        Ok(self.as_requested_or_read(sent).await)
     }
 
     async fn update_draft_requirement(
@@ -316,7 +317,7 @@ impl Service {
                 }
             }
         }
-        Ok(Request {
+        let sent = Request {
             title,
             body: if update.body.is_some() {
                 input.body
@@ -326,7 +327,8 @@ impl Service {
             change_ref,
             body_missing: update.body.is_none(),
             ..next
-        })
+        };
+        Ok(self.as_requested_or_read(sent).await)
     }
 
     /// What `request` would answer for `r`, for the answer of a save or a
@@ -837,7 +839,7 @@ impl Service {
 
     /// What `get_request` adds for a request kept as a requirement: title and
     /// change from `list`, and the body from `show` (artifact `requirement`)
-    /// when the requirement has a change and openspec-mcp offers `show`. When
+    /// by id when its `show` takes `id`, else by change when the requirement has one. When
     /// the body cannot be read it is a source that could not be read, with a
     /// [`MissingReason`]; an empty body is never made up.
     pub(super) async fn apply_requirement_content(&self, detail: &mut RequestDetail, store: &str) {
@@ -882,21 +884,38 @@ impl Service {
         if let Some(at) = q.updated_at {
             detail.request.updated_ms = detail.request.updated_ms.max(at);
         }
-        let Some(change) = q.change.filter(|c| !c.is_empty()) else {
-            detail.missing_sources.push(body_missing_source(
-                ErrorKind::ExternalUnavailable,
-                MissingReason::ChangeNotSet,
-                CHANGE_UNSET_DETAIL.into(),
-            ));
-            return;
-        };
         let id = detail.request.id.as_str().to_string();
-        match self
-            .boundaries
-            .requirements
-            .show_requirements(store, &change)
-            .await
-        {
+        // A peer whose `show` takes `id` reads the body by id, with or without
+        // a change (and no change is sent). Told by the input schema, not by a
+        // version; if that cannot be told, the call by change decides below.
+        let by_id = matches!(self.boundaries.requirements.show_takes_id().await, Ok(true));
+        let (result, what) = if by_id {
+            (
+                self.boundaries
+                    .requirements
+                    .show_requirement_by_id(store, &id)
+                    .await,
+                format!("`show` of requirement {id}"),
+            )
+        } else {
+            let Some(change) = q.change.filter(|c| !c.is_empty()) else {
+                detail.missing_sources.push(body_missing_source(
+                    ErrorKind::ExternalUnavailable,
+                    MissingReason::ChangeNotSet,
+                    CHANGE_UNSET_DETAIL.into(),
+                ));
+                return;
+            };
+            (
+                self.boundaries
+                    .requirements
+                    .show_requirements(store, &change)
+                    .await,
+                format!("`show` of change {change}"),
+            )
+        };
+        match result {
+            // The body is returned as `show` has it: nothing is trimmed or added.
             Ok(docs) => match docs.into_iter().find(|d| d.id == id) {
                 Some(d) => {
                     detail.request.body = d.body;
@@ -905,7 +924,7 @@ impl Service {
                 None => detail.missing_sources.push(body_missing_source(
                     ErrorKind::NotFound,
                     MissingReason::NotFound,
-                    format!("`show` of change {change} did not return requirement {id}"),
+                    format!("{what} did not return requirement {id}"),
                 )),
             },
             Err(OpenspecError::NotSupported { missing, .. }) => {
@@ -919,7 +938,7 @@ impl Service {
                 detail.missing_sources.push(body_missing_source(
                     ErrorKind::NotFound,
                     MissingReason::NotFound,
-                    format!("`show` of change {change} was refused: {text}"),
+                    format!("{what} was refused: {text}"),
                 ))
             }
             Err(e) => {
@@ -932,9 +951,22 @@ impl Service {
             }
         }
     }
+
+    /// The answer of a save: what was sent, unless the peer reads bodies by
+    /// id; then it is what `request` answers right after (the body as read,
+    /// with `body_missing`), so the two never differ.
+    async fn as_requested_or_read(&self, sent: Request) -> Request {
+        if !matches!(self.boundaries.requirements.show_takes_id().await, Ok(true)) {
+            return sent;
+        }
+        match self.get_request(&sent.id).await {
+            Ok(d) => d.request,
+            Err(_) => sent,
+        }
+    }
 }
 
-/// Said when a requirement has no change: `show` reads by change.
+/// Said when a requirement has no change and `show` reads by change only.
 const CHANGE_UNSET_DETAIL: &str = "change が未記入のため、openspec-mcp から本文を読めません";
 
 fn body_missing_source(kind: ErrorKind, reason: MissingReason, detail: String) -> MissingSource {

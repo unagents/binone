@@ -938,6 +938,33 @@ impl OpenSpecRemote {
         })
     }
 
+    /// Whether `show` takes `id` (its input schema names it), so that a
+    /// requirement is read by id without a change. `false` when `show` is not
+    /// offered or has no `id` (2.0.0 reads by change only).
+    pub async fn show_takes_id(&self) -> std::result::Result<bool, OpenspecError> {
+        let set = self.tool_set().await?;
+        Ok(set
+            .get("show")
+            .is_some_and(|t| t.inputs.iter().any(|i| i == "id")))
+    }
+
+    /// `show` of one requirement by its `id` (no `change` is sent). Fails with
+    /// [`OpenspecError::NotSupported`] when `show` is not offered or has no `id`.
+    pub async fn show_requirement_by_id_in(
+        &self,
+        store: &str,
+        id: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("id".into(), id.into());
+        a.insert("artifact".into(), "requirement".into());
+        let text = self.read_call_in(store, "show", a).await?;
+        parse_requirement_show(&text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "show",
+            detail,
+        })
+    }
+
     /// `show` of the proposal of a change.
     pub async fn show_proposal(
         &self,
@@ -1343,5 +1370,15 @@ impl crate::boundary::RequirementClient for OpenSpecRemote {
         change: &str,
     ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
         self.show_requirements_in(store, change).await
+    }
+    async fn show_takes_id(&self) -> std::result::Result<bool, OpenspecError> {
+        OpenSpecRemote::show_takes_id(self).await
+    }
+    async fn show_requirement_by_id(
+        &self,
+        store: &str,
+        id: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
+        self.show_requirement_by_id_in(store, id).await
     }
 }

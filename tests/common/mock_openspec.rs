@@ -74,6 +74,19 @@ impl Received {
             .any(|t| t.starts_with(&prefix))
     }
 
+    /// Every tag of `tool` received so far, in order (`tool:first`).
+    pub fn tags(&self, tool: &str) -> Vec<String> {
+        let prefix = format!("{tool}:");
+        self.0
+             .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
     pub fn has(&self, tag: &str) -> bool {
         self.0 .0.lock().unwrap().iter().any(|t| t == tag)
     }
@@ -262,6 +275,28 @@ pub struct ShowArgs {
     pub capability: Option<String>,
 }
 
+/// Input of `show` in 2.1.0: `id` is added and `change` is no longer required.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ShowArgsV21 {
+    /// Required (with `artifact`) in 2.1.0.
+    pub store: String,
+    /// The UUID of the document (what `list` returns as `id`).
+    pub id: Option<String>,
+    pub change: Option<String>,
+    /// `requirement`, `proposal` or `specs`.
+    pub artifact: String,
+    pub capability: Option<String>,
+}
+
+/// What both forms of `show` are handled as.
+pub struct ShowIn {
+    pub store: Option<String>,
+    pub id: Option<String>,
+    pub change: Option<String>,
+    pub artifact: Option<String>,
+    pub capability: Option<String>,
+}
+
 /// Input of `change`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ChangeArgs {
@@ -319,6 +354,9 @@ pub struct StateV2 {
     pub show_omit: Vec<String>,
     /// `show` is received and never answered.
     pub show_hang: bool,
+    /// Be 2.1.0: `show` takes `id` (required: `store`, `artifact`) and the
+    /// server says version "2.1.0". Read when a session is made; false = 2.0.0.
+    pub show_by_id: bool,
     /// `list` fails as a call (a protocol error, not `isError`), as when openspec-mcp
     /// hits a database exception.
     pub list_call_fails: bool,
@@ -446,6 +484,9 @@ impl MockV2 {
         let hide_show = state.lock().unwrap().hide_show;
         if hide_show {
             tool_router.remove_route("show");
+        } else if state.lock().unwrap().show_by_id {
+            tool_router.remove_route("show");
+            tool_router += Self::tool_router_v21();
         }
         MockV2 {
             state,
@@ -708,11 +749,34 @@ impl MockV2 {
 
     #[tool(description = "show the requirement, proposal or specs of a change")]
     async fn show(&self, Parameters(a): Parameters<ShowArgs>) -> CallToolResult {
-        self.received.push("show", a.change.as_deref());
+        self.show_inner(ShowIn {
+            store: a.store,
+            id: None,
+            change: a.change,
+            artifact: a.artifact,
+            capability: a.capability,
+        })
+        .await
+    }
+
+    async fn show_inner(&self, a: ShowIn) -> CallToolResult {
+        match (&a.id, &a.change) {
+            (Some(id), c) => self.received.push(
+                "show",
+                Some(&format!(
+                    "id={id}{}",
+                    if c.is_some() { "+change" } else { "" }
+                )),
+            ),
+            (None, c) => self.received.push("show", c.as_deref()),
+        }
         let store = match need(&a.store, "store") {
             Ok(x) => x.to_string(),
             Err(e) => return e,
         };
+        if let Some(id) = a.id.clone() {
+            return self.show_by_id(&store, &id, &a).await;
+        }
         let change = match need(&a.change, "change") {
             Ok(x) => x.to_string(),
             Err(e) => return e,
@@ -795,12 +859,101 @@ impl MockV2 {
     }
 }
 
+impl MockV2 {
+    /// 2.1.0 `show` by `id`: one requirement, a draft without a change too.
+    /// `change` / `capability` sent with it must agree with the document.
+    async fn show_by_id(&self, store: &str, id: &str, a: &ShowIn) -> CallToolResult {
+        let artifact = match need(&a.artifact, "artifact") {
+            Ok(x) => x.to_string(),
+            Err(e) => return e,
+        };
+        if self.state.lock().unwrap().show_hang {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let st = self.state.lock().unwrap();
+        if artifact != "requirement" {
+            let Some(d) = st.docs.iter().find(|d| d.id == id && d.store == store) else {
+                return failed(format!("no document with id {id:?}"));
+            };
+            if d.artifact != artifact {
+                return failed(format!(
+                    "document {id} is a {}, not a {artifact}",
+                    d.artifact
+                ));
+            }
+            if let Some(c) = &a.change {
+                if *c != d.change {
+                    return failed(format!(
+                        "change {c:?} does not match the document's change {:?}",
+                        d.change
+                    ));
+                }
+            }
+            let mut o = serde_json::json!({
+                "id": d.id, "change": d.change, "updatedAt": d.updated_at, "body": d.body
+            });
+            if let Some(c) = &d.capability {
+                o["capability"] = c.clone().into();
+            }
+            return ok(o.to_string(), "");
+        }
+        let found = st
+            .requirements
+            .iter()
+            .find(|r| r.id == id && r.store == store && !st.show_omit.contains(&r.id));
+        let Some(r) = found else {
+            return failed(format!("No requirement {id} in store {store}"));
+        };
+        if let Some(c) = &a.change {
+            if r.change.as_deref() != Some(c.as_str()) {
+                return failed(format!(
+                    "change {c:?} does not match the requirement's change {:?}",
+                    r.change
+                ));
+            }
+        }
+        if a.capability.is_some() {
+            return failed("capability does not match: a requirement has none".into());
+        }
+        ok(
+            serde_json::json!({ "requirements": [{
+                "id": r.id, "title": r.title, "status": r.status,
+                "change": r.change, "updatedAt": r.updated_at, "body": r.body
+            }] })
+            .to_string(),
+            "",
+        )
+    }
+}
+
+/// The `show` of 2.1.0 (input schema: `id` too; required `store`, `artifact`).
+#[tool_router(router = tool_router_v21)]
+impl MockV2 {
+    #[tool(name = "show", description = "show a document by id or by change")]
+    async fn show_v21(&self, Parameters(a): Parameters<ShowArgsV21>) -> CallToolResult {
+        self.show_inner(ShowIn {
+            store: Some(a.store),
+            id: a.id,
+            change: a.change,
+            artifact: Some(a.artifact),
+            capability: a.capability,
+        })
+        .await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MockV2 {
-    /// 2.0.0 still says version "1.0.0" here: the form is told by the tools it offers.
+    /// 2.0.0 still says version "1.0.0" here: the form is told by the tools it
+    /// offers. 2.1.0 says "2.1.0" (and its `show` takes `id`).
     fn get_info(&self) -> ServerConfig {
+        let version = if self.state.lock().unwrap().show_by_id {
+            "2.1.0"
+        } else {
+            "1.0.0"
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(rmcp::model::Implementation::new("openspec-mcp", "1.0.0"))
+            .with_server_info(rmcp::model::Implementation::new("openspec-mcp", version))
     }
 }
 

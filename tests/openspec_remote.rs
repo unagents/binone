@@ -33,6 +33,9 @@ enum Form {
     V1,
     /// `list(store, artifact, filter)`, `create`, `change`, `update`, `status`.
     V2,
+    /// V2 as openspec-mcp 2.1.0: `show` takes `id` too (required: `store`,
+    /// `artifact`) and serverInfo says "2.1.0".
+    V21,
 }
 
 /// The mock server: its own runtime thread; dropping the runtime closes the
@@ -104,8 +107,9 @@ impl Server {
                         ),
                     )
                 }
-                Form::V2 => {
+                Form::V2 | Form::V21 => {
                     let state = Arc::new(Mutex::new(StateV2::default()));
+                    state.lock().unwrap().show_by_id = form == Form::V21;
                     axum::Router::new().nest_service(
                         "/mcp",
                         StreamableHttpService::<MockV2, LocalSessionManager>::new(
@@ -1127,6 +1131,126 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         for item in items {
             assert!(props.contains_key(item), "{tool} lacks `{item}`: {props:?}");
         }
+    }
+}
+
+/// The 2.1.0 shape of the mock: `show` by `id` (no change needed, a draft
+/// without a change too), a `change` that disagrees is an error, the schema
+/// requires only `store` and `artifact`, serverInfo says "2.1.0". The 2.0.0
+/// shape (`Form::V2`) has no `id` in `show` and says "1.0.0".
+#[tokio::test(flavor = "multi_thread")]
+async fn l_v21_mock_has_show_by_id_and_v2_has_not() {
+    use rmcp::model::{CallToolRequestParams, ClientConfig, ProtocolVersion};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+    use serde_json::{json, Value};
+    for form in [Form::V2, Form::V21] {
+        let new = form == Form::V21;
+        let srv = Server::start_form(0, form);
+        let client = ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve(StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(srv.url().as_str()),
+            ))
+            .await
+            .unwrap();
+        let peer = client.peer().clone();
+        let call = |tool: &'static str, args: Value| {
+            let peer = peer.clone();
+            async move {
+                let Value::Object(m) = args else { panic!() };
+                let res = peer
+                    .call_tool(CallToolRequestParams::new(tool).with_arguments(m))
+                    .await
+                    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+                (
+                    res.is_error == Some(true),
+                    res.content[0].as_text().unwrap().text.clone(),
+                )
+            }
+        };
+        let version = client
+            .peer_info()
+            .unwrap()
+            .server_info
+            .as_ref()
+            .unwrap()
+            .version
+            .clone();
+        assert_eq!(version, if new { "2.1.0" } else { "1.0.0" });
+        let tools = client.peer().list_all_tools().await.unwrap();
+        let show = tools.iter().find(|t| t.name == "show").unwrap();
+        let props = show.input_schema["properties"].as_object().unwrap();
+        assert_eq!(props.contains_key("id"), new, "{props:?}");
+        if new {
+            let mut req: Vec<String> = show.input_schema["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+                .unwrap_or_default();
+            req.sort();
+            assert_eq!(req, ["artifact", "store"]);
+        }
+        // a draft with no change, and one with a change
+        let (_, a) = call(
+            "create",
+            json!({"store":"s","artifact":"requirement","title":"t","body":"b"}),
+        )
+        .await;
+        let a = serde_json::from_str::<Value>(&a).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_, c) = call("change", json!({"store":"s","name":"c1"})).await;
+        assert!(c.contains("c1"));
+        let (_, b) = call(
+            "create",
+            json!({"store":"s","artifact":"requirement","title":"u","body":"b2","change":"c1"}),
+        )
+        .await;
+        let b = serde_json::from_str::<Value>(&b).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if !new {
+            // 2.0.0: `change` is needed; an `id` is not an item of `show`
+            let (e, t) = call("show", json!({"store":"s","artifact":"requirement"})).await;
+            assert!(e && t.contains("change"), "{t}");
+            continue;
+        }
+        let (e, t) = call("show", json!({"store":"s","artifact":"requirement","id":a})).await;
+        assert!(!e, "{t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["requirements"].as_array().unwrap().len(), 1);
+        assert_eq!(v["requirements"][0]["id"], a.as_str());
+        assert_eq!(
+            v["requirements"][0]["body"], "b\n",
+            "a created body comes back with a newline at its end"
+        );
+        let (e, t) = call(
+            "show",
+            json!({"store":"s","artifact":"requirement","id":b,"change":"c1"}),
+        )
+        .await;
+        assert!(!e, "{t}");
+        // a change that disagrees with the document, or one the draft lacks
+        for (id, change) in [(&b, "other"), (&a, "c1")] {
+            let (e, t) = call(
+                "show",
+                json!({"store":"s","artifact":"requirement","id":id,"change":change}),
+            )
+            .await;
+            assert!(e && t.contains("does not match"), "{t}");
+        }
+        let (e, _) = call(
+            "show",
+            json!({"store":"s","artifact":"requirement","id":"no-such"}),
+        )
+        .await;
+        assert!(e);
+        let (e, t) = call("show", json!({"store":"s"})).await;
+        assert!(e || t.contains("artifact"), "{t}");
     }
 }
 

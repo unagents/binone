@@ -173,7 +173,9 @@ D-13 and D-14 are made):
   managed fields only does not call openspec-mcp. The answer of a save carries what was sent for the title and body;
   an item that was not sent is what `request` reads (a save of `body` alone answers the stored title and change, read
   with `list`). If `list` cannot be read the save still succeeds and the answer, like `request`, has an empty title
-  and no change. Changes made to a requirement by other tools are not detected.
+  and no change. When openspec-mcp's `show` takes `id` (2.1.0), the answer of `saveDraft`, `submitRequest` and
+  `submitRequests` is what `request` answers right after (the body as read, `bodyMissing` the same).
+  Changes made to a requirement by other tools are not detected.
 - A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
   error carries `attempted`, the content that was to be sent.
 - Making a todo sets `status: open` and the lane `todo`; it creates no change and writes no change name.
@@ -184,12 +186,16 @@ D-13 and D-14 are made):
 - `requests` joins openspec-mcp's `list` (id, title, status, change, updatedAt) with binone's fields. A requirement
   only openspec-mcp has gets lane `draft` (status `draft`) or `todo` (any other), empty managed fields and version 0.
 - `request` returns title, change, managed fields and lane. The body is read with openspec-mcp's `show`
-  (artifact `requirement`) when the requirement has a change and `show` is offered. When it cannot be read,
-  `body` is `null`, `bodyMissing` is `true`, `bodyMissingReason` says why, and `requestDetail.missing_sources` has
-  an entry with `item: "body"` and the same `reason`: `change_not_set` (no change is written, so the body cannot be
-  read from openspec-mcp), `show_unsupported` (the peer offers no `show`), `not_found` (`show` did not return it),
-  `unavailable` (no answer). An empty body is never returned for it. The scheduler does not hand such a request to
-  bantou.
+  (artifact `requirement`). If the peer's `show` takes `id` (told by its input schema, not by a version; 2.1.0), the
+  body is read by `id`: any requirement, one with no change too, and `change` is not sent. If `show` has no `id`
+  (2.0.0), it is read by the requirement's change, so a requirement with no change cannot be read. If `show` is not
+  offered (1.0.0) nothing is sent. The body is returned as `show` has it: binone neither trims nor adds anything
+  (openspec-mcp keeps a newline at the end of a created body, so a body comes back with one more `\n` than was sent).
+  When it cannot be read, `body` is `null`, `bodyMissing` is `true`, `bodyMissingReason` says why, and
+  `requestDetail.missing_sources` has an entry with `item: "body"` and the same `reason`: `change_not_set` (the
+  peer reads by change only and no change is written; never given by a peer that reads by `id`), `show_unsupported`
+  (the peer offers no `show`), `not_found` (`show` did not return it), `unavailable` (no answer). An empty body is
+  never returned for it. The scheduler does not hand such a request to bantou. `requests` never calls `show`.
 
 The library crate `binone` holds the storage, progression rules, service layer,
 scheduler, the `api` module and the external boundaries. bantou and memory are not

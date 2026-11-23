@@ -117,6 +117,17 @@ pub trait RequirementClient: Send + Sync {
         store: &str,
         change: &str,
     ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError>;
+    /// Whether `show` takes the requirement's `id` (told from its input
+    /// schema, not from a version): then a body is read by id, with or
+    /// without a change. `false` when `show` is not offered or has no `id`.
+    async fn show_takes_id(&self) -> std::result::Result<bool, OpenspecError>;
+    /// One requirement of `store` with its body, read by `id` (`show`; no
+    /// `change` is sent). [`OpenspecError::NotSupported`] when `show` has no `id`.
+    async fn show_requirement_by_id(
+        &self,
+        store: &str,
+        id: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError>;
 }
 
 pub struct UnconnectedRequirements;
@@ -148,6 +159,16 @@ impl RequirementClient for UnconnectedRequirements {
         Err(OpenspecError::Unavailable("no endpoint is set".into()))
     }
     async fn show_requirements(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn show_takes_id(&self) -> std::result::Result<bool, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn show_requirement_by_id(
         &self,
         _: &str,
         _: &str,

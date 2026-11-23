@@ -40,6 +40,14 @@ const STORE_VAR: &str = "BINONE_LIVE_OPENSPEC_STORE";
 const ENDPOINT_VAR: &str = "BINONE_LIVE_OPENSPEC_ENDPOINT";
 const ALLOW_NEW_VAR: &str = "BINONE_LIVE_OPENSPEC_ALLOW_NEW";
 
+/// The store the live calls use (as `remote` sets it).
+fn store_name() -> String {
+    match std::env::var(STORE_VAR) {
+        Ok(s) if !s.is_empty() => s,
+        _ => RemoteConfig::new(String::new()).store,
+    }
+}
+
 fn remote() -> OpenSpecRemote {
     let endpoint = std::env::var(ENDPOINT_VAR).unwrap_or_else(|_| {
         panic!("環境変数 {ENDPOINT_VAR} が無い (例: {ENDPOINT_VAR}=http://<host>:<port>/mcp)")
@@ -201,6 +209,7 @@ async fn live_openspec_new() {
     let name = format!("binone-live-test-{stamp}");
     if check.has_new_form() {
         new_form(&r, &name).await;
+        show_by_id(&r, &name).await;
     } else if check.has_legacy_new() {
         legacy_new(&r, &name).await;
     } else {
@@ -256,6 +265,43 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
         Some(renamed.as_str()),
         "tool `update` answered success but `list` shows another title"
     );
+}
+
+/// A requirement made with no change is read back with `show` by its `id`
+/// (openspec-mcp 2.1.0). A peer whose `show` does not take `id` is skipped, and
+/// the output says so. The body comes back as `show` has it (the real one adds
+/// a newline at its end), so only the text is compared.
+async fn show_by_id(r: &OpenSpecRemote, name: &str) {
+    match r.show_takes_id().await {
+        Ok(true) => {}
+        Ok(false) => {
+            println!("show by id: SKIPPED (this openspec-mcp's `show` takes no `id`)");
+            return;
+        }
+        Err(e) => {
+            println!("show by id: SKIPPED (the tools could not be read: {e})");
+            return;
+        }
+    }
+    let body = "made by binone's live test (show by id); safe to delete";
+    let id = r
+        .create_requirement(&NewRequirement {
+            title: format!("{name}-by-id"),
+            body: body.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("tool `create` (requirement, no change): {e}"));
+    let docs = r
+        .show_requirement_by_id_in(&store_name(), &id)
+        .await
+        .unwrap_or_else(|e| panic!("tool `show` by id {id} (no change): {e}"));
+    let d = docs
+        .iter()
+        .find(|d| d.id == id)
+        .unwrap_or_else(|| panic!("tool `show` by id {id} did not return it"));
+    println!("show by id: id {id} read, body {:?}", d.body);
+    assert_eq!(d.body.trim_end_matches('\n'), body);
 }
 
 /// The 1.0.0 form: a change is made with `new`, and shows up in the list and in `status`.

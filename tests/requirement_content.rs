@@ -938,7 +938,295 @@ async fn a_request_kept_in_sqlite_before_the_endpoint_was_set_stays_there() {
     assert_eq!(rows.iter().find(|r| r.id == old.id).unwrap().title, "old");
 }
 
+// ---------------------------------------------------------------- show by id
+
+/// The peer is openspec-mcp 2.1.0: `show` takes `id` (the mock's shape).
+fn with_mock_21() -> (Mockd, Arc<Service>) {
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
+    let s = service(config_for(Some(&m.url)));
+    (m, s)
+}
+
+/// Both shapes of the peer: 2.0.0 (`show` has no `id`) and 2.1.0.
+fn with_mock_shape(by_id: bool) -> (Mockd, Arc<Service>) {
+    if by_id {
+        with_mock_21()
+    } else {
+        with_mock(Form::V2)
+    }
+}
+
+/// An edit of `r` that leaves every managed field as it is.
+fn edit_of(r: &binone::model::Request) -> SaveDraft {
+    SaveDraft {
+        id: Some(r.id.clone()),
+        base_version: Some(r.version),
+        project_unchanged: true,
+        kind_unchanged: true,
+        tags_unchanged: true,
+        protocol_unchanged: true,
+        change_unchanged: true,
+        ..Default::default()
+    }
+}
+
+fn show_calls(m: &Mockd) -> Vec<String> {
+    m.received.tags("show")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_without_a_change_has_its_body_read_by_id() {
+    let (m, s) = with_mock_21();
+    let r = made(&s, "mine", "alpha").await;
+    let before = show_calls(&m).len();
+    let d = s.get_request(&r.id).await.unwrap();
+    // as `show` has it: the newline the peer keeps is neither trimmed nor added
+    assert_eq!(d.request.body, "body of mine\n");
+    assert!(!d.request.body_missing);
+    assert!(body_source(&d).is_none(), "{:?}", d.missing_sources);
+    assert_eq!(d.request.change_ref, None);
+    // only `id` is sent: no change, so no disagreement is possible
+    assert_eq!(
+        show_calls(&m)[before..],
+        [format!("show:id={}", r.id)],
+        "one `show` for one `request`"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_with_a_change_is_read_by_id_and_the_change_is_not_sent() {
+    let (m, s) = with_mock_21();
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    let d = s.get_request(&id).await.unwrap();
+    assert_eq!(d.request.body, "body of mine\n");
+    assert!(!d.request.body_missing);
+    assert_eq!(d.request.change_ref.as_deref(), Some("add-auth"));
+    assert!(!m.received.has("show:add-auth"));
+    assert!(show_calls(&m).iter().all(|t| !t.contains("+change")));
+    assert!(show_calls(&m).iter().any(|t| t == &format!("show:id={id}")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_2_0_0_peer_is_read_by_change_as_before() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    let none = made(&s, "none", "alpha").await;
+    let d = s.get_request(&id).await.unwrap();
+    assert_eq!(d.request.body, "body of mine\n");
+    assert_eq!(show_calls(&m), ["show:add-auth"], "no id is sent to 2.0.0");
+    let d = s.get_request(&none.id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(
+        body_source(&d).unwrap().reason,
+        Some(binone::service::MissingReason::ChangeNotSet)
+    );
+    assert_eq!(show_calls(&m), ["show:add-auth"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn by_id_the_reasons_a_body_cannot_be_read_are_kept() {
+    use binone::service::MissingReason as R;
+    // not returned by `show`
+    let (m, s) = with_mock_21();
+    let r = made(&s, "mine", "alpha").await;
+    m.state.lock().unwrap().show_omit.push(r.id.to_string());
+    let d = s.get_request(&r.id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(body_source(&d).unwrap().reason, Some(R::NotFound));
+    // not in the peer at all
+    let (m, s) = with_mock_21();
+    let r = made(&s, "mine", "alpha").await;
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .retain(|q| q.id != r.id.as_str());
+    let d = s.get_request(&r.id).await.unwrap();
+    assert_eq!(body_source(&d).unwrap().reason, Some(R::NotFound));
+    // no answer
+    let (m, s) = with_mock_21();
+    let r = made(&s, "mine", "alpha").await;
+    m.state.lock().unwrap().show_hang = true;
+    let d = s.get_request(&r.id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(body_source(&d).unwrap().reason, Some(R::Unavailable));
+    // `show` not offered: nothing is sent, and it is not `change_not_set`
+    let m = Mockd::start(Form::V2);
+    {
+        let mut st = m.state.lock().unwrap();
+        st.show_by_id = true;
+        st.hide_show = true;
+    }
+    let s = service(config_for(Some(&m.url)));
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    let d = s.get_request(&id).await.unwrap();
+    assert_eq!(body_source(&d).unwrap().reason, Some(R::ShowUnsupported));
+    assert!(!m.received.any("show"));
+}
+
+/// `saveDraft`, `submitRequest` and `submitRequests` answer what `request`
+/// answers right after, in both shapes of the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn saves_and_submits_answer_what_request_answers_next() {
+    for by_id in [true, false] {
+        let (m, s) = with_mock_shape(by_id);
+        // create
+        let a = made(&s, "a", "alpha").await;
+        assert!(!a.body_missing);
+        if by_id {
+            assert_eq!(a, s.get_request(&a.id).await.unwrap().request, "create");
+            assert_eq!(a.body, "body of a\n");
+        } else {
+            // 2.0.0, as before: the answer of a create carries what was sent
+            assert_eq!(a.body, "body of a");
+        }
+        // edit of the title only, of the body only, and of both
+        let mut e = edit_of(&a);
+        e.title = "a2".into();
+        e.body_unchanged = true;
+        let t = s.save_draft_routed(e).await.unwrap();
+        let (t_read, _) = s.as_read(t.clone()).await;
+        assert_eq!(t_read, s.get_request(&a.id).await.unwrap().request, "title");
+        assert_eq!(t.body_missing, !by_id);
+        let mut e = edit_of(&t);
+        e.title_unchanged = true;
+        e.body = "new body".into();
+        let b = s.save_draft_routed(e).await.unwrap();
+        let (b_read, _) = (s.get_request(&a.id).await.unwrap().request, ());
+        if by_id {
+            assert_eq!(b, b_read, "body {by_id}");
+            assert_eq!(b.body, "new body", "as the peer has it after an update");
+            assert!(!b.body_missing);
+        } else {
+            // 2.0.0: no change, so the body cannot be read; the answer keeps what was sent
+            assert_eq!(b.body, "new body");
+            assert!(b_read.body_missing);
+        }
+        // submit one, then a batch
+        let one = s.submit_request_routed(&a.id, b.version).await.unwrap();
+        let (one_read, _) = s.as_read(one).await;
+        assert_eq!(one_read, s.get_request(&a.id).await.unwrap().request);
+        assert_eq!(!one_read.body_missing, by_id);
+        let c = made(&s, "c", "alpha").await;
+        let d = made(&s, "d", "alpha").await;
+        let batch = s
+            .submit_requests_routed(&[(c.id.clone(), c.version), (d.id.clone(), d.version)])
+            .await
+            .unwrap();
+        let (batch, _) = s.as_read_batch(batch).await;
+        for r in &batch.requests {
+            assert_eq!(*r, s.get_request(&r.id).await.unwrap().request);
+            assert_eq!(!r.body_missing, by_id);
+        }
+        drop(m);
+    }
+}
+
+/// `requests` does not call `show` for each item (in both shapes).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_does_not_call_show() {
+    for by_id in [true, false] {
+        let (m, s) = with_mock_shape(by_id);
+        made(&s, "a", "alpha").await;
+        made(&s, "b", "alpha").await;
+        // (a save on 2.1.0 reads its answer back: count from here)
+        let before = show_calls(&m).len();
+        let rows = s
+            .list_requests_routed(&ListFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(show_calls(&m).len(), before, "{:?}", show_calls(&m));
+    }
+}
+
 // ---------------------------------------------------------------- GraphQL = MCP
+
+/// The same through both entries, in both shapes of the peer: the body of a
+/// draft with no change is read by id (2.1.0) or is missing for `change_not_set`
+/// (2.0.0), and a save answers what `request` answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_and_mcp_read_the_body_by_id_and_answer_alike() {
+    for by_id in [true, false] {
+        let (m, s) = with_mock_shape(by_id);
+        let h = serve(s.clone()).await;
+        let k = key(&h).await;
+        let mut mcp = Mcp::open(&h, &k).await;
+        let g = gql(
+            &h,
+            &k,
+            "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version body bodyMissing bodyMissingReason title } }",
+            json!({"i":{"title":"t","body":"b1","project":"alpha","kind":"task","protocol":"spec-driven"}}),
+        )
+        .await;
+        assert!(g["errors"].is_null(), "{g}");
+        let saved = g["data"]["saveDraft"].clone();
+        let id = saved["id"].as_str().unwrap();
+        let g = gql(
+            &h,
+            &k,
+            "query($i:String!){ request(id:$i){ id version body bodyMissing bodyMissingReason title } requestDetail(id:$i) }",
+            json!({"i": id}),
+        )
+        .await;
+        let r = &g["data"]["request"];
+        let (err, d) = mcp.call("get_request", json!({"id": id})).await;
+        assert!(!err);
+        assert_eq!(d, g["data"]["requestDetail"]);
+        if by_id {
+            assert_eq!(r["body"], "b1\n");
+            assert_eq!(r["bodyMissing"], false);
+            assert_eq!(d["request"]["body"], "b1\n");
+            assert_eq!(d["request"]["body_missing"], false);
+            assert!(!d["missing_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["item"] == "body"));
+            assert_eq!(saved, *r, "saveDraft = request");
+            // MCP save_draft = get_request
+            let (err, b) = mcp
+                .call(
+                    "save_draft",
+                    json!({"title":"u","body":"b2","project":"alpha","kind":"task","protocol":"spec-driven"}),
+                )
+                .await;
+            assert!(!err, "{b}");
+            let (_, d2) = mcp.call("get_request", json!({"id": b["id"]})).await;
+            assert_eq!(b, d2["request"]);
+            assert_eq!(b["body"], "b2\n");
+            assert_eq!(b["body_missing"], false);
+            // submit through GraphQL
+            let g = gql(
+                &h,
+                &k,
+                "mutation($i:String!,$v:Int!){ submitRequest(id:$i, version:$v){ id version lane body bodyMissing title } }",
+                json!({"i": id, "v": saved["version"]}),
+            )
+            .await;
+            assert!(g["errors"].is_null(), "{g}");
+            assert_eq!(g["data"]["submitRequest"]["body"], "b1\n");
+            assert_eq!(g["data"]["submitRequest"]["bodyMissing"], false);
+            assert!(m.received.any("show"));
+        } else {
+            assert!(r["body"].is_null());
+            assert_eq!(r["bodyMissing"], true);
+            assert_eq!(r["bodyMissingReason"], "change_not_set");
+            assert!(
+                !m.received.any("show"),
+                "2.0.0 is never asked without a change"
+            );
+        }
+        // the list never calls `show`
+        let before = m.received.tags("show").len();
+        let g = gql(&h, &k, "{ requests { id title } }", json!({})).await;
+        assert!(g["errors"].is_null(), "{g}");
+        let (err, _) = mcp.call("list_requests", json!({})).await;
+        assert!(!err);
+        assert_eq!(m.received.tags("show").len(), before);
+    }
+}
 
 struct Http {
     base: String,
