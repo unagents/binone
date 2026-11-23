@@ -49,11 +49,28 @@ pub struct KeysSection {
     pub allowed_ranges: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpSection {
     /// Allowed `Origin` values for the MCP endpoint.
     pub allowed_origins: Vec<String>,
+    /// Allowed `Host` header values for the MCP endpoint (`name` or `name:port`).
+    /// Default: loopback only. An empty list also means loopback only; the check
+    /// is never switched off.
+    pub allowed_hosts: Vec<String>,
+}
+
+pub fn default_allowed_hosts() -> Vec<String> {
+    vec!["localhost".into(), "127.0.0.1".into(), "::1".into()]
+}
+
+impl Default for HttpSection {
+    fn default() -> Self {
+        Self {
+            allowed_origins: Vec::new(),
+            allowed_hosts: default_allowed_hosts(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,13 +291,13 @@ mod tests {
     #[test]
     fn toml_overrides_and_ip_ranges() {
         let c = Config::from_toml(
-            "[server]\nport = 9999\n[keys]\nallowed_ranges = [\"10.0.0.0/8\", \"192.168.5.7\"]\n",
+            "[server]\nport = 9999\n[keys]\nallowed_ranges = [\"10.0.0.0/8\", \"192.0.2.7\"]\n",
         )
         .unwrap();
         assert_eq!(c.server.port, 9999);
         assert!(c.ip_allowed("10.2.3.4".parse().unwrap()));
-        assert!(c.ip_allowed("192.168.5.7".parse().unwrap()));
-        assert!(!c.ip_allowed("192.168.5.8".parse().unwrap()));
+        assert!(c.ip_allowed("192.0.2.7".parse().unwrap()));
+        assert!(!c.ip_allowed("192.0.2.8".parse().unwrap()));
         assert!(c.ip_allowed("::ffff:10.1.1.1".parse().unwrap()));
     }
 
@@ -295,6 +312,16 @@ mod tests {
         assert!(Config::from_toml("[keys]\nallowed_ranges = [\"nope\"]\n").is_err());
         assert!(Config::from_toml("unknown = 1\n").is_err());
         assert!(Config::from_toml("[scheduler]\ninterval_secs = 0\n").is_err());
+    }
+
+    #[test]
+    fn allowed_hosts_default_is_loopback_and_is_configurable() {
+        let c = Config::default();
+        assert_eq!(c.http.allowed_hosts, vec!["localhost", "127.0.0.1", "::1"]);
+        let c = Config::from_toml("[http]\nallowed_origins = [\"x\"]\n").unwrap();
+        assert_eq!(c.http.allowed_hosts, vec!["localhost", "127.0.0.1", "::1"]);
+        let c = Config::from_toml("[http]\nallowed_hosts = [\"192.0.2.10:47610\"]\n").unwrap();
+        assert_eq!(c.http.allowed_hosts, vec!["192.0.2.10:47610"]);
     }
 
     #[test]

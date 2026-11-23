@@ -22,14 +22,18 @@ use std::sync::Arc;
 pub type McpService = StreamableHttpService<BinoneMcp, LocalSessionManager>;
 
 /// Build the `/mcp` service (mount with `nest_service("/mcp", ..)`).
-/// rmcp's loopback-only `Host` allow list is disabled: remote clients reach the
-/// server under its own name, and the key (plus the Origin rule in the router)
-/// is the guard.
+/// The `Host` header must be in `[http] allowed_hosts` (default: loopback only).
+/// An empty list falls back to loopback; the check is never disabled. The key and
+/// the Origin rule in the router apply in addition.
 pub fn service(svc: Arc<Service>) -> McpService {
+    let mut hosts = svc.config().http.allowed_hosts.clone();
+    if hosts.is_empty() {
+        hosts = crate::config::default_allowed_hosts();
+    }
     StreamableHttpService::new(
         move || Ok(BinoneMcp::new(svc.clone())),
         Default::default(),
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
     )
 }
 

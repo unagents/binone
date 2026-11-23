@@ -52,6 +52,11 @@ See `binone.example.toml`. Main settings:
 - `[storage] db_path`: the SQLite file (requests, lanes, waits, intakes, key hashes).
 - `[keys] allowed_ranges`: source IP ranges (CIDR) that may obtain a key. Empty = nobody.
 - `[http] allowed_origins`: Origins accepted when an Origin header is sent.
+- `[http] allowed_hosts`: `Host` header values accepted on `/mcp` (default: `localhost`,
+  `127.0.0.1`, `::1`; an empty list also means loopback only). A remote client that
+  reaches the server by name or address needs that value here, e.g.
+  `allowed_hosts = ["localhost", "127.0.0.1", "::1", "binone.example.test:47610", "192.0.2.10:47610"]`.
+  A key is still required, and the Origin rule still applies.
 - `[scheduler] interval_secs`: periodic processing interval.
 - `[openspec] command, package_dir, args, data_dir`: run the pinned openspec-mcp as a
   child process (see `crates/binone-openspec/README.md`). Unset = not connected.
