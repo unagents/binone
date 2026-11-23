@@ -6,6 +6,12 @@
 //! - Endpoint configured but unreachable / dropped / not answering: the call
 //!   fails with `ExternalUnavailable { reason: ConnectionFailed }`. Nothing else
 //!   in binone is affected.
+//! - `new` changes state in openspec-mcp and cannot be redone. Once its request
+//!   may have been sent, a missing answer (connection lost, or time limit) is
+//!   `ExternalOutcomeUnknown`: it is never resent automatically. A failure
+//!   before sending (cannot connect) stays `ExternalUnavailable`. A failure
+//!   that cannot be placed before or after sending counts as "after" for `new`.
+//!   `list` and `status` only read, so they stay `ExternalUnavailable`.
 //! - A connection is made when a call needs it and dropped when a call shows it
 //!   is broken; the next call connects again. There is no reconnect loop.
 //! - Every connect and every call has a time limit.
@@ -96,9 +102,12 @@ impl Operation {
 /// Failures of a call, distinguishable by the caller.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum OpenspecError {
-    /// Could not connect, or the connection broke. Nothing is known to have been done.
+    /// Could not connect. Nothing was sent.
     #[error("openspec-mcp unavailable: {0}")]
     Unavailable(String),
+    /// The connection broke after the call began (the request may have been sent).
+    #[error("openspec-mcp connection lost during `{tool}`: {detail}")]
+    ConnectionLost { tool: &'static str, detail: String },
     /// No answer within the time limit.
     #[error("openspec-mcp did not answer `{tool}` within {limit:?}")]
     Timeout { tool: &'static str, limit: Duration },
@@ -114,7 +123,9 @@ impl OpenspecError {
     /// Stable kind string.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Unavailable(_) | Self::Timeout { .. } => "external_unavailable",
+            Self::Unavailable(_) | Self::ConnectionLost { .. } | Self::Timeout { .. } => {
+                "external_unavailable"
+            }
             Self::ToolFailed(_) => "external_tool_failed",
             Self::Unsupported(_) => "unsupported_by_openspec_mcp",
         }
@@ -126,17 +137,20 @@ impl From<OpenspecError> for CoreError {
         let service = ExternalService::OpenSpec;
         match &e {
             // `new` changes state: a lost answer may mean it was done.
-            OpenspecError::Timeout { tool: "new", .. } => CoreError::ExternalOutcomeUnknown {
-                service,
-                detail: e.to_string(),
-            },
-            OpenspecError::Unavailable(_) | OpenspecError::Timeout { .. } => {
-                CoreError::ExternalUnavailable {
+            OpenspecError::Timeout { tool: "new", .. }
+            | OpenspecError::ConnectionLost { tool: "new", .. } => {
+                CoreError::ExternalOutcomeUnknown {
                     service,
-                    reason: UnavailableReason::ConnectionFailed,
                     detail: e.to_string(),
                 }
             }
+            OpenspecError::Unavailable(_)
+            | OpenspecError::ConnectionLost { .. }
+            | OpenspecError::Timeout { .. } => CoreError::ExternalUnavailable {
+                service,
+                reason: UnavailableReason::ConnectionFailed,
+                detail: e.to_string(),
+            },
             OpenspecError::ToolFailed(_) | OpenspecError::Unsupported(_) => {
                 CoreError::ExternalUnavailable {
                     service,
@@ -262,7 +276,10 @@ impl OpenSpecRemote {
             Ok(Err(ServiceError::McpError(e))) => Err(OpenspecError::ToolFailed(e.to_string())),
             Ok(Err(e)) => {
                 self.forget(id).await;
-                Err(OpenspecError::Unavailable(e.to_string()))
+                Err(OpenspecError::ConnectionLost {
+                    tool,
+                    detail: e.to_string(),
+                })
             }
             Ok(Ok(res)) => {
                 let text = res

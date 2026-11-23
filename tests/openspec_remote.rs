@@ -46,13 +46,17 @@ impl Mock {
 
     #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)] // the tool is named `new`
     #[tool(description = "new change")]
-    fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
+    async fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
         let name = a
             .args
             .unwrap_or_default()
             .into_iter()
             .next()
             .ok_or("change name required")?;
+        if name == "hang" {
+            // request received, never answered
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         let mut c = self.changes.lock().unwrap();
         if c.contains(&name) {
             return Err(format!("change '{name}' already exists"));
@@ -377,6 +381,101 @@ async fn e_no_answer_is_a_timeout_and_the_next_call_works() {
     .into();
     assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
     assert!(text(r.list(&[]).await).starts_with("store="));
+}
+
+/// `new` whose request was received and whose answer never comes because the
+/// connection is cut: the outcome is unknown, not "unavailable".
+#[tokio::test(flavor = "multi_thread")]
+async fn e3_new_cut_after_the_request_is_outcome_unknown() {
+    let mut srv = Server::start(0);
+    let r = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
+    assert!(text(r.list(&[]).await).starts_with("store="));
+    let r2 = r.clone();
+    let pending = tokio::spawn(async move { r2.new_change(&["hang"]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.stop();
+    let started = Instant::now();
+    let err = pending.await.unwrap().unwrap_err();
+    // seen as a lost connection, or as the time limit when the dead socket is not noticed first
+    assert!(
+        matches!(
+            err,
+            OpenspecError::ConnectionLost { tool: "new", .. }
+                | OpenspecError::Timeout { tool: "new", .. }
+        ),
+        "{err:?}"
+    );
+    let e: CoreError = err.into();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+    assert!(matches!(
+        e,
+        CoreError::ExternalOutcomeUnknown {
+            service: ExternalService::OpenSpec,
+            ..
+        }
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// `new` that gets no answer within the time limit: outcome unknown too.
+#[tokio::test(flavor = "multi_thread")]
+async fn e4_new_without_answer_in_time_is_outcome_unknown() {
+    let srv = Server::start(0);
+    let mut c = cfg(&srv.url());
+    c.call_timeout = Duration::from_millis(500);
+    let r = OpenSpecRemote::new(c);
+    let err = r.new_change(&["hang"]).await.unwrap_err();
+    assert!(matches!(err, OpenspecError::Timeout { tool: "new", .. }));
+    let e: CoreError = err.into();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+}
+
+/// `new` that cannot reach the endpoint: nothing was sent, so "unavailable".
+#[tokio::test(flavor = "multi_thread")]
+async fn e5_new_that_cannot_connect_is_unavailable() {
+    let r = OpenSpecRemote::new(cfg(&format!("http://127.0.0.1:{}/mcp", dead_port())));
+    let e: CoreError = r.new_change(&["c1"]).await.unwrap_err().into();
+    assert_unavailable(e);
+    // a connection that died while idle: whether the request left before failing cannot be
+    // told, so for `new` it counts as "after sending" (outcome unknown); a read stays unavailable
+    let mut srv = Server::start(0);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    assert!(text(r.list(&[]).await).starts_with("store="));
+    srv.stop();
+    let e: CoreError = r.new_change(&["c2"]).await.unwrap_err().into();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+}
+
+/// `list` and `status` only read: a cut connection stays "unavailable".
+#[tokio::test(flavor = "multi_thread")]
+async fn e6_list_and_status_cut_are_unavailable() {
+    let mut srv = Server::start(0);
+    let r = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
+    assert!(text(r.list(&[]).await).starts_with("store="));
+    let r2 = r.clone();
+    let pending = tokio::spawn(async move { r2.status_of(&["hang"]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.stop();
+    let err = pending.await.unwrap().unwrap_err();
+    // seen as a lost connection, or as the time limit when the dead socket is not noticed first
+    assert!(
+        matches!(
+            err,
+            OpenspecError::ConnectionLost { tool: "status", .. }
+                | OpenspecError::Timeout { tool: "status", .. }
+        ),
+        "{err:?}"
+    );
+    assert_unavailable(err.into());
+    // list on the dead endpoint
+    assert_unavailable(r.list(&[]).await.unwrap_err().into());
+    // list that loses its connection mid-call
+    let mut srv2 = Server::start(0);
+    let r3 = OpenSpecRemote::new(cfg(&srv2.url()));
+    assert!(text(r3.list(&[]).await).starts_with("store="));
+    srv2.stop();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_unavailable(r3.list(&[]).await.unwrap_err().into());
 }
 
 #[tokio::test(flavor = "multi_thread")]
