@@ -27,19 +27,56 @@ struct CallArgs {
     args: Option<Vec<String>>,
 }
 
+/// Requests the mock has received (`tool:first-arg`), with a signal for each new one.
+#[derive(Clone, Default)]
+struct Received(Arc<(Mutex<Vec<String>>, tokio::sync::Notify)>);
+
+impl Received {
+    fn push(&self, tool: &str, args: &Option<Vec<String>>) {
+        let first = args.as_ref().and_then(|a| a.first()).cloned();
+        let tag = format!("{tool}:{}", first.unwrap_or_default());
+        self.0 .0.lock().unwrap().push(tag);
+        self.0 .1.notify_waiters();
+    }
+
+    fn has(&self, tag: &str) -> bool {
+        self.0 .0.lock().unwrap().iter().any(|t| t == tag)
+    }
+
+    /// Returns once the mock has received `tag` (bounded; panics if it never does).
+    async fn wait_for(&self, tag: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.0 .1.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.has(tag) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("mock never received {tag}"));
+    }
+}
+
 #[derive(Clone)]
 #[allow(dead_code)] // read by #[tool_handler]
 struct Mock {
     changes: Arc<Mutex<Vec<String>>>,
-    /// Count of `new` requests that reached the handler (set before it can answer).
-    new_received: Arc<std::sync::atomic::AtomicUsize>,
+    received: Received,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl Mock {
     #[tool(description = "list changes")]
-    fn list(&self, Parameters(a): Parameters<CallArgs>) -> String {
+    async fn list(&self, Parameters(a): Parameters<CallArgs>) -> String {
+        self.received.push("list", &a.args);
+        if a.args.as_ref().and_then(|v| v.first()).map(String::as_str) == Some("hang") {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         format!(
             "store={} changes={}",
             a.store,
@@ -50,14 +87,13 @@ impl Mock {
     #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)] // the tool is named `new`
     #[tool(description = "new change")]
     async fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
+        self.received.push("new", &a.args);
         let name = a
             .args
             .unwrap_or_default()
             .into_iter()
             .next()
             .ok_or("change name required")?;
-        self.new_received
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if name == "hang" {
             // request received, never answered
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -72,6 +108,7 @@ impl Mock {
 
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> String {
+        self.received.push("status", &a.args);
         let args = a.args.unwrap_or_default();
         if args.first().map(String::as_str) == Some("hang") {
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -96,8 +133,8 @@ struct Server {
     seen: Arc<Mutex<Vec<String>>>,
     /// TCP connections accepted so far.
     accepted: Arc<std::sync::atomic::AtomicUsize>,
-    /// `new` requests the mock has received.
-    new_received: Arc<std::sync::atomic::AtomicUsize>,
+    /// Requests received by the tools.
+    received: Received,
 }
 
 impl Server {
@@ -111,8 +148,8 @@ impl Server {
         let s2 = seen.clone();
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let a2 = accepted.clone();
-        let new_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n2 = new_received.clone();
+        let received = Received::default();
+        let rc = received.clone();
         // a stopped server's listener is released asynchronously: bounded retry on the same port
         let mut tries = 0;
         let listener = loop {
@@ -141,7 +178,7 @@ impl Server {
                     move || {
                         Ok(Mock {
                             changes: changes.clone(),
-                            new_received: n2.clone(),
+                            received: rc.clone(),
                             tool_router: Mock::tool_router(),
                         })
                     },
@@ -173,7 +210,7 @@ impl Server {
             rt: Some(rt),
             seen,
             accepted,
-            new_received,
+            received,
         }
     }
 
@@ -189,10 +226,6 @@ impl Server {
 
     fn accepted(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn new_received(&self) -> usize {
-        self.new_received.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn headers(&self) -> Vec<String> {
@@ -227,6 +260,10 @@ fn assert_unavailable(e: CoreError) {
         other => panic!("expected external unavailable (connection failed), got {other:?}"),
     }
 }
+
+/// Tests that connect to a port nobody listens on, and the test that counts
+/// connections on a port it gave up, hold this so one cannot hit the other's port.
+static PORT_USE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A port nobody listens on.
 fn dead_port() -> u16 {
@@ -293,6 +330,7 @@ fn b_no_endpoint_means_not_connected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
+    let _ports = PORT_USE.lock().await;
     // unreachable from the start
     let remote = Arc::new(OpenSpecRemote::new(cfg(&format!(
         "http://127.0.0.1:{}/mcp",
@@ -345,6 +383,7 @@ async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d_next_call_reconnects_when_the_server_is_back() {
+    let _ports = PORT_USE.lock().await;
     let mut srv = Server::start(0);
     let port = srv.port;
     let r = OpenSpecRemote::new(cfg(&srv.url()));
@@ -407,12 +446,7 @@ async fn e3_new_cut_after_the_request_is_outcome_unknown() {
     assert!(text(r.list(&[]).await).starts_with("store="));
     let r2 = r.clone();
     let pending = tokio::spawn(async move { r2.new_change(&["hang"]).await });
-    // stop only once the mock has the `new` request in hand (bounded wait, no fixed sleep)
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while srv.new_received() == 0 {
-        assert!(Instant::now() < deadline, "the mock never received `new`");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    srv.received.wait_for("new:hang").await; // the request has reached the server
     srv.stop();
     let started = Instant::now();
     let err = pending.await.unwrap().unwrap_err();
@@ -446,7 +480,12 @@ async fn e4_new_without_answer_in_time_is_outcome_unknown() {
     c.call_timeout = Duration::from_millis(500);
     let r = OpenSpecRemote::new(c);
     let err = r.new_change(&["hang"]).await.unwrap_err();
+    assert!(
+        srv.received.has("new:hang"),
+        "the request reached the server"
+    );
     assert!(matches!(err, OpenspecError::Timeout { tool: "new", .. }));
+    assert_eq!(err.kind(), "external_outcome_unknown");
     let e: CoreError = err.into();
     assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
 }
@@ -454,6 +493,7 @@ async fn e4_new_without_answer_in_time_is_outcome_unknown() {
 /// `new` that cannot reach the endpoint: nothing was sent, so "unavailable".
 #[tokio::test(flavor = "multi_thread")]
 async fn e5_new_that_cannot_connect_is_unavailable() {
+    let _ports = PORT_USE.lock().await;
     let r = OpenSpecRemote::new(cfg(&format!("http://127.0.0.1:{}/mcp", dead_port())));
     let e: CoreError = r.new_change(&["c1"]).await.unwrap_err().into();
     assert_unavailable(e);
@@ -475,7 +515,7 @@ async fn e6_list_and_status_cut_are_unavailable() {
     assert!(text(r.list(&[]).await).starts_with("store="));
     let r2 = r.clone();
     let pending = tokio::spawn(async move { r2.status_of(&["hang"]).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.received.wait_for("status:hang").await;
     srv.stop();
     let err = pending.await.unwrap().unwrap_err();
     // seen as a lost connection, or as the time limit when the dead socket is not noticed first
@@ -487,16 +527,21 @@ async fn e6_list_and_status_cut_are_unavailable() {
         ),
         "{err:?}"
     );
+    assert_eq!(err.kind(), "external_unavailable");
     assert_unavailable(err.into());
     // list on the dead endpoint
     assert_unavailable(r.list(&[]).await.unwrap_err().into());
-    // list that loses its connection mid-call
+    // list that loses its connection while waiting for the answer
     let mut srv2 = Server::start(0);
-    let r3 = OpenSpecRemote::new(cfg(&srv2.url()));
+    let r3 = Arc::new(OpenSpecRemote::new(cfg(&srv2.url())));
     assert!(text(r3.list(&[]).await).starts_with("store="));
+    let r4 = r3.clone();
+    let pending = tokio::spawn(async move { r4.list(&["hang"]).await });
+    srv2.received.wait_for("list:hang").await;
     srv2.stop();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_unavailable(r3.list(&[]).await.unwrap_err().into());
+    let err = pending.await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), "external_unavailable");
+    assert_unavailable(err.into());
 }
 
 #[tokio::test(flavor = "multi_thread")]

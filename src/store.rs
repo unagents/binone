@@ -382,26 +382,23 @@ impl Store {
     /// automatically) and note it once per request. Returns how many changed.
     pub fn recover_claimed_intakes(&self, now: i64) -> Result<usize> {
         const DETAIL: &str = "interrupted before the outcome was recorded";
+        // one transaction: a crash cannot leave an intake turned to `unknown` without its note
+        let mut c = self.c();
+        let tx = c.transaction()?;
         let rows: Vec<(String, String, i64)> = {
-            let c = self.c();
             let mut st =
-                c.prepare("SELECT request_id,step,run_no FROM intakes WHERE state='claimed'")?;
+                tx.prepare("SELECT request_id,step,run_no FROM intakes WHERE state='claimed'")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         for (rid, step, run_no) in &rows {
-            self.c().execute(
+            tx.execute(
                 "UPDATE intakes SET state='unknown', detail=?4, updated_ms=?5 WHERE request_id=?1 AND step=?2 AND run_no=?3 AND state='claimed'",
                 params![rid, step, run_no, DETAIL, now],
             )?;
-            self.note_external(
-                &RequestId(rid.clone()),
-                "bantou",
-                "outcome_unknown",
-                DETAIL,
-                now,
-            )?;
+            upsert_external_note(&tx, rid, "bantou", "outcome_unknown", DETAIL, now)?;
         }
+        tx.commit()?;
         Ok(rows.len())
     }
 
@@ -589,18 +586,9 @@ impl Store {
     ) -> Result<bool> {
         let mut c = self.c();
         let tx = c.transaction()?;
-        let n = tx.execute(
-            "INSERT OR IGNORE INTO external_notes(request_id,service,kind,detail,first_ms,last_ms,checks) VALUES(?1,?2,?3,?4,?5,?5,1)",
-            params![request.0, service, kind, detail, now],
-        )?;
-        if n == 0 {
-            tx.execute(
-                "UPDATE external_notes SET last_ms=?4, checks=checks+1, detail=?5 WHERE request_id=?1 AND service=?2 AND kind=?3",
-                params![request.0, service, kind, now, detail],
-            )?;
-        }
+        let new = upsert_external_note(&tx, &request.0, service, kind, detail, now)?;
         tx.commit()?;
-        Ok(n == 1)
+        Ok(new)
     }
 
     pub fn clear_external_note(
@@ -634,4 +622,26 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// Insert the note, or count one more check of it. True when it is new.
+fn upsert_external_note(
+    c: &Connection,
+    request: &str,
+    service: &str,
+    kind: &str,
+    detail: &str,
+    now: i64,
+) -> Result<bool> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO external_notes(request_id,service,kind,detail,first_ms,last_ms,checks) VALUES(?1,?2,?3,?4,?5,?5,1)",
+        params![request, service, kind, detail, now],
+    )?;
+    if n == 0 {
+        c.execute(
+            "UPDATE external_notes SET last_ms=?4, checks=checks+1, detail=?5 WHERE request_id=?1 AND service=?2 AND kind=?3",
+            params![request, service, kind, now, detail],
+        )?;
+    }
+    Ok(n == 1)
 }

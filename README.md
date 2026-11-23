@@ -35,6 +35,8 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
   came back (connection lost, or `call_timeout_ms` passed), the call fails as "external outcome unknown"
   (`EXTERNAL_OUTCOME_UNKNOWN`), not "unavailable"; it is never resent automatically. A failure before sending
   (cannot connect) stays "external service unavailable". `list` and `status` only read and stay "unavailable".
+  A `new` sent over a connection that died while idle cannot be told apart from one that was sent, so it is
+  also held as "outcome unknown" (the request may be left pending until it is checked).
 - A connection is made when a call needs it and dropped when a call shows it is broken; the next call connects again.
   There is no reconnect loop.
 - openspec-mcp has the tools `list`, `new` and `status` only. These work through the endpoint

@@ -121,13 +121,22 @@ pub enum OpenspecError {
 }
 
 impl OpenspecError {
-    /// Stable kind string. It agrees with the [`CoreError`] this converts to:
-    /// a lost or unanswered `new` is `external_outcome_unknown`.
+    /// The single rule for `new`: once its request may have been sent, a lost
+    /// answer (connection lost or time limit) means the outcome is unknown.
+    /// Everything else (cannot connect, reads, tool failures) is not.
+    pub fn outcome_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout { tool: "new", .. } | Self::ConnectionLost { tool: "new", .. }
+        )
+    }
+
+    /// Stable kind string.
     pub fn kind(&self) -> &'static str {
+        if self.outcome_unknown() {
+            return "external_outcome_unknown";
+        }
         match self {
-            Self::Timeout { tool: "new", .. } | Self::ConnectionLost { tool: "new", .. } => {
-                "external_outcome_unknown"
-            }
             Self::Unavailable(_) | Self::ConnectionLost { .. } | Self::Timeout { .. } => {
                 "external_unavailable"
             }
@@ -140,15 +149,14 @@ impl OpenspecError {
 impl From<OpenspecError> for CoreError {
     fn from(e: OpenspecError) -> Self {
         let service = ExternalService::OpenSpec;
-        match &e {
+        if e.outcome_unknown() {
             // `new` changes state: a lost answer may mean it was done.
-            OpenspecError::Timeout { tool: "new", .. }
-            | OpenspecError::ConnectionLost { tool: "new", .. } => {
-                CoreError::ExternalOutcomeUnknown {
-                    service,
-                    detail: e.to_string(),
-                }
-            }
+            return CoreError::ExternalOutcomeUnknown {
+                service,
+                detail: e.to_string(),
+            };
+        }
+        match &e {
             OpenspecError::Unavailable(_)
             | OpenspecError::ConnectionLost { .. }
             | OpenspecError::Timeout { .. } => CoreError::ExternalUnavailable {
