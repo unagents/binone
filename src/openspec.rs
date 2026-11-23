@@ -17,11 +17,15 @@
 //!   `status` only read, so they stay `ExternalUnavailable`.
 //! - openspec-mcp comes in two forms. The 1.0.0 form offers `list` (input
 //!   `store`, `args`), `new`, `status`. The newer form offers `list` (input
-//!   `store`, `artifact`, `filter`), `create`, `change`, `update`, `status`.
+//!   `store`, `artifact`, `filter`), `create`, `change`, `update`, `show`,
+//!   `status`.
 //!   Before a new operation is sent, the tool list (with each tool's input
-//!   schema) is read once per connection. An operation whose tool or input is
-//!   not offered is not sent: it fails with [`OpenspecError::NotSupported`]
-//!   (kind `unsupported_by_openspec_mcp`) that names what is missing.
+//!   schema) is read once per connection. An operation whose tool is not
+//!   offered, or that would send an item the tool's schema does not name
+//!   (a tool whose schema names no item is not judged), is not sent: it
+//!   fails with [`OpenspecError::NotSupported`] (kind `unsupported_by_openspec_mcp`) that names what is missing.
+//! - `show` (requirement, proposal, specs) is read the same way: not sent when
+//!   it is not offered.
 //! - A connection is made when a call needs it and dropped when a call shows it
 //!   is broken; the next call connects again. There is no reconnect loop.
 //! - Every connect and every call has a time limit.
@@ -248,6 +252,24 @@ impl ToolSet {
         self.tools.iter().map(|t| t.name.clone()).collect()
     }
 
+    /// The items among `sent` that the input schema of `tool` does not name.
+    /// A tool whose schema names no item at all is not judged (its inputs are
+    /// not known), so nothing is reported for it.
+    pub fn lacking_inputs<'a>(
+        &self,
+        tool: &str,
+        sent: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<String> {
+        match self.get(tool) {
+            Some(t) if !t.inputs.is_empty() => sent
+                .into_iter()
+                .filter(|k| !t.inputs.iter().any(|i| i == k))
+                .map(str::to_string)
+                .collect(),
+            _ => vec![],
+        }
+    }
+
     /// Form of `list`, read from its input schema; `None` when `list` is not offered.
     pub fn list_form(&self) -> Option<ListForm> {
         let list = self.get("list")?;
@@ -464,6 +486,75 @@ pub fn parse_requirement_list(text: &str) -> std::result::Result<Vec<Requirement
         })?;
     serde_json::from_value(items).map_err(|e| {
         format!("`list` (requirement) items do not fit binone's requirement (needs `id`): {e}")
+    })
+}
+
+/// One requirement as `show` (artifact `requirement`) reports it: the items of
+/// the list, and the body.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequirementDoc {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub change: Option<String>,
+    /// Milliseconds.
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// A `proposal` or one `specs` document as `show` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDoc {
+    pub id: String,
+    #[serde(default)]
+    pub change: Option<String>,
+    /// `specs` only.
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// Milliseconds.
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// Read the text of a requirement `show`: `{"requirements":[{id,..,body}]}`.
+pub fn parse_requirement_show(text: &str) -> std::result::Result<Vec<RequirementDoc>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| {
+        format!(
+            "`show` answered text that is not JSON ({e}): {}",
+            head(text)
+        )
+    })?;
+    let items = v
+        .as_object()
+        .and_then(|o| o.get("requirements"))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "`show` (requirement) answered JSON without the item `requirements`: {}",
+                head(text)
+            )
+        })?;
+    serde_json::from_value(items).map_err(|e| {
+        format!("`show` (requirement) items do not fit binone's requirement (needs `id`): {e}")
+    })
+}
+
+/// Read the text of a `show` of `proposal` or `specs`: one object.
+pub fn parse_artifact_show(text: &str) -> std::result::Result<ArtifactDoc, String> {
+    serde_json::from_str(text).map_err(|e| {
+        format!(
+            "`show` answer does not fit binone's artifact (needs `id`): {e}; answer: {}",
+            head(text)
+        )
     })
 }
 
@@ -812,6 +903,56 @@ impl OpenSpecRemote {
         self.state_call_in(store, "update", a).await
     }
 
+    /// `show` of the requirements of a change (with body). Fails with
+    /// [`OpenspecError::NotSupported`] when the endpoint offers no `show`
+    /// (or one whose input lacks an item this sends); nothing is sent then.
+    pub async fn show_requirements_in(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("change".into(), change.into());
+        a.insert("artifact".into(), "requirement".into());
+        let text = self.read_call_in(store, "show", a).await?;
+        parse_requirement_show(&text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "show",
+            detail,
+        })
+    }
+
+    /// `show` of the proposal of a change.
+    pub async fn show_proposal(
+        &self,
+        change: &str,
+    ) -> std::result::Result<ArtifactDoc, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("change".into(), change.into());
+        a.insert("artifact".into(), "proposal".into());
+        let text = self.read_call_in(&self.cfg.store, "show", a).await?;
+        parse_artifact_show(&text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "show",
+            detail,
+        })
+    }
+
+    /// `show` of one spec (`capability`) of a change.
+    pub async fn show_specs(
+        &self,
+        change: &str,
+        capability: &str,
+    ) -> std::result::Result<ArtifactDoc, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("change".into(), change.into());
+        a.insert("artifact".into(), "specs".into());
+        a.insert("capability".into(), capability.into());
+        let text = self.read_call_in(&self.cfg.store, "show", a).await?;
+        parse_artifact_show(&text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "show",
+            detail,
+        })
+    }
+
     /// Names of the tools the endpoint offers (MCP `tools/list`, every page).
     pub async fn list_tools(&self) -> std::result::Result<Vec<String>, OpenspecError> {
         let (peer, id) = self.peer().await?;
@@ -931,9 +1072,23 @@ impl OpenSpecRemote {
         }
     }
 
-    /// A state-changing tool of the newer form: check the tool is offered (its
-    /// input items are not checked; the input of `list` is, in `list_artifact`
-    /// and `requirement_missing`), send, read the id/name.
+    /// A reading tool of the newer form (`show`): check it is offered and
+    /// names the items sent, send, return the answer text.
+    async fn read_call_in(
+        &self,
+        store: &str,
+        tool: &'static str,
+        mut args: Args,
+    ) -> std::result::Result<String, OpenspecError> {
+        let (peer, id, set) = self.session().await?;
+        require_tool(&set, tool)?;
+        args.insert("store".into(), store.into());
+        require_inputs(&set, tool, &args)?;
+        Ok(self.call_on(&peer, id, tool, args).await?.text)
+    }
+
+    /// A state-changing tool of the newer form: check it is offered and names
+    /// the items sent (see [`require_inputs`]), send, read the id/name.
     async fn state_call_in(
         &self,
         store: &str,
@@ -943,6 +1098,7 @@ impl OpenSpecRemote {
         let (peer, id, set) = self.session().await?;
         require_tool(&set, tool)?;
         args.insert("store".into(), store.into());
+        require_inputs(&set, tool, &args)?;
         let out = self.call_on(&peer, id, tool, args).await?;
         read_text_answer(tool, &out.text)
     }
@@ -1084,6 +1240,23 @@ fn require_tool(set: &ToolSet, tool: &str) -> std::result::Result<(), OpenspecEr
     }
 }
 
+/// An item the tool's input schema does not name is not sent.
+fn require_inputs(
+    set: &ToolSet,
+    tool: &str,
+    args: &Args,
+) -> std::result::Result<(), OpenspecError> {
+    let lacking = set.lacking_inputs(tool, args.keys().map(String::as_str));
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = lacking
+        .iter()
+        .map(|i| format!("input `{i}` of `{tool}`"))
+        .collect();
+    Err(not_supported(&names.join(", "), set))
+}
+
 fn require_list(set: &ToolSet) -> std::result::Result<ListForm, OpenspecError> {
     set.list_form()
         .ok_or_else(|| not_supported("tool `list`", set))
@@ -1137,5 +1310,12 @@ impl crate::boundary::RequirementClient for OpenSpecRemote {
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError> {
         self.update_requirement_in(store, id, u).await
+    }
+    async fn show_requirements(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
+        self.show_requirements_in(store, change).await
     }
 }

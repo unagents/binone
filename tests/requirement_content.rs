@@ -21,18 +21,22 @@ use std::sync::{Arc, Mutex};
 
 #[path = "common/mock_openspec.rs"]
 mod mock_openspec;
-use mock_openspec::{Mock, MockV2, Received, Requirement, StateV2, UpdateHook};
+use mock_openspec::{Mock, MockMid, MockV2, Received, Requirement, StateV2, UpdateHook};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     V1,
     V2,
+    /// Has `create` and `update`, but their input does not name `status`.
+    Mid,
 }
 
 /// A mock openspec-mcp on a real port, in its own runtime.
 struct Mockd {
     url: String,
     state: Arc<Mutex<StateV2>>,
+    /// What the mock received (shared by every session).
+    received: Received,
     rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -45,6 +49,8 @@ impl Mockd {
             .unwrap();
         let state = Arc::new(Mutex::new(StateV2::default()));
         let st = state.clone();
+        let received = Received::default();
+        let rc = received.clone();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -56,7 +62,7 @@ impl Mockd {
                     axum::Router::new().nest_service(
                         "/mcp",
                         StreamableHttpService::<Mock, LocalSessionManager>::new(
-                            move || Ok(Mock::with_state(changes.clone(), Received::default())),
+                            move || Ok(Mock::with_state(changes.clone(), rc.clone())),
                             Default::default(),
                             StreamableHttpServerConfig::default(),
                         ),
@@ -65,7 +71,15 @@ impl Mockd {
                 Form::V2 => axum::Router::new().nest_service(
                     "/mcp",
                     StreamableHttpService::<MockV2, LocalSessionManager>::new(
-                        move || Ok(MockV2::with_state(st.clone(), Received::default())),
+                        move || Ok(MockV2::with_state(st.clone(), rc.clone())),
+                        Default::default(),
+                        StreamableHttpServerConfig::default(),
+                    ),
+                ),
+                Form::Mid => axum::Router::new().nest_service(
+                    "/mcp",
+                    StreamableHttpService::<MockMid, LocalSessionManager>::new(
+                        move || Ok(MockMid::new(rc.clone())),
                         Default::default(),
                         StreamableHttpServerConfig::default(),
                     ),
@@ -76,6 +90,7 @@ impl Mockd {
         Mockd {
             url: format!("http://127.0.0.1:{port}/mcp"),
             state,
+            received,
             rt: Some(rt),
         }
     }
@@ -628,6 +643,205 @@ async fn one_request_has_no_body_and_says_so() {
     assert_eq!(src.service, binone::error::ExternalService::OpenSpec);
 }
 
+// ---------------------------------------------------------------- show
+
+/// A request kept as a requirement whose change is `change` in the mock.
+async fn made_with_change(m: &Mockd, s: &Service, title: &str, change: &str) -> RequestId {
+    let r = made(s, title, "alpha").await;
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter_mut()
+        .find(|q| q.id == r.id.as_str())
+        .unwrap()
+        .change = Some(change.into());
+    r.id
+}
+
+fn body_source(d: &binone::service::RequestDetail) -> Option<&binone::service::MissingSource> {
+    d.missing_sources
+        .iter()
+        .find(|m| m.item.as_deref() == Some("body"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_body_is_read_with_show_when_the_requirement_has_a_change() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    let other = made(&s, "other", "alpha").await; // same store, no change
+    let d = s.get_request(&id).await.unwrap();
+    assert_eq!(d.request.body, "body of mine");
+    assert!(!d.request.body_missing);
+    assert!(body_source(&d).is_none(), "{:?}", d.missing_sources);
+    assert_eq!(d.request.title, "mine");
+    assert_eq!(d.request.change_ref.as_deref(), Some("add-auth"));
+    assert!(m.received.has("show:add-auth"));
+    // a requirement with no change is not read with show
+    let d = s.get_request(&other.id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(d.request.body, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_without_a_change_cannot_have_its_body_read_and_says_why() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "mine", "alpha").await;
+    let d = s.get_request(&r.id).await.unwrap();
+    assert!(d.request.body_missing);
+    let src = body_source(&d).unwrap();
+    assert_eq!(
+        src.reason,
+        Some(binone::service::MissingReason::ChangeUnset)
+    );
+    assert!(src
+        .detail
+        .contains("change が未記入のため、openspec-mcp から本文を読めません"));
+    assert!(
+        !m.received.any("show"),
+        "show reads by change: nothing sent"
+    );
+    // the kind is in the data a client reads
+    let v = serde_json::to_value(&d).unwrap();
+    let ms = v["missing_sources"].as_array().unwrap();
+    assert!(ms
+        .iter()
+        .any(|x| x["item"] == "body" && x["reason"] == "change_unset"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_show_is_reported_as_not_offering_it() {
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().hide_show = true;
+    let s = service(config_for(Some(&m.url)));
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    let d = s.get_request(&id).await.unwrap();
+    assert!(d.request.body_missing);
+    let src = body_source(&d).unwrap();
+    assert_eq!(
+        src.reason,
+        Some(binone::service::MissingReason::ShowUnsupported)
+    );
+    assert!(!m.received.any("show"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_show_does_not_return_is_reported_as_not_found() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    m.state
+        .lock()
+        .unwrap()
+        .show_omit
+        .push(id.as_str().to_string());
+    // `show` has other requirements of the change, only not this one
+    let d = s.get_request(&id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(
+        body_source(&d).unwrap().reason,
+        Some(binone::service::MissingReason::NotFound)
+    );
+    assert_eq!(body_source(&d).unwrap().kind, ErrorKind::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_does_not_answer_show_is_reported_as_unreachable() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_with_change(&m, &s, "mine", "add-auth").await;
+    m.state.lock().unwrap().show_hang = true;
+    let d = s.get_request(&id).await.unwrap();
+    assert!(d.request.body_missing);
+    assert_eq!(
+        body_source(&d).unwrap().reason,
+        Some(binone::service::MissingReason::Unreachable)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
+    use binone::openspec::{NewArtifact, NewChange};
+    let m = Mockd::start(Form::V2);
+    let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
+    remote
+        .create_change(&NewChange {
+            name: "add-auth".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let artifact = |a: &str, cap: Option<&str>, body: &str| NewArtifact {
+        artifact: a.into(),
+        change: "add-auth".into(),
+        body: body.into(),
+        capability: cap.map(str::to_string),
+    };
+    remote
+        .create_artifact(&artifact("proposal", None, "## Why"))
+        .await
+        .unwrap();
+    remote
+        .create_artifact(&artifact("specs", Some("user-auth"), "spec body"))
+        .await
+        .unwrap();
+    let p = remote.show_proposal("add-auth").await.unwrap();
+    assert_eq!(
+        (p.body.as_str(), p.change.as_deref()),
+        ("## Why", Some("add-auth"))
+    );
+    assert!(p.updated_at.is_some());
+    let sp = remote.show_specs("add-auth", "user-auth").await.unwrap();
+    assert_eq!(sp.body, "spec body");
+    assert_eq!(sp.capability.as_deref(), Some("user-auth"));
+    // what is not there is the peer's error
+    assert!(matches!(
+        remote.show_specs("add-auth", "nope").await,
+        Err(binone::openspec::OpenspecError::ToolFailed(_))
+    ));
+    assert!(matches!(
+        remote.show_proposal("no-such-change").await,
+        Err(binone::openspec::OpenspecError::ToolFailed(_))
+    ));
+    // the requirements of a change come with their bodies
+    let rs = remote.show_requirements_in("alpha", "add-auth").await;
+    assert!(rs.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn show_is_not_sent_to_a_peer_that_does_not_offer_it() {
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().hide_show = true;
+    let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
+    let e = remote.show_proposal("add-auth").await.unwrap_err();
+    assert!(
+        matches!(e, binone::openspec::OpenspecError::NotSupported { .. }),
+        "{e:?}"
+    );
+    assert!(!m.received.any("show"));
+}
+
+// ---------------------------------------------------------------- inputs
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_item_the_peer_does_not_name_is_not_sent() {
+    let m = Mockd::start(Form::Mid);
+    let s = service(config_for(Some(&m.url)));
+    // create sends `status`, which this peer's `create` does not name
+    let e = s.save_draft_routed(draft("t", "alpha")).await.unwrap_err();
+    match &e {
+        CoreError::ContentUnsupported { missing } => {
+            assert!(
+                missing
+                    .iter()
+                    .any(|x| x.contains("status") && x.contains("create")),
+                "{missing:?}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!m.received.any("create"), "nothing was sent");
+    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------- 1.0.0
 
 #[tokio::test(flavor = "multi_thread")]
@@ -886,7 +1100,7 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
     let g = gql(
         &h,
         &k,
-        "query($i:String!){ request(id:$i){ title body bodyMissing lane project change } requestDetail(id:$i) }",
+        "query($i:String!){ request(id:$i){ title body bodyMissing bodyMissingReason lane project change } requestDetail(id:$i) }",
         json!({"i": id}),
     )
     .await;
@@ -894,6 +1108,7 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
     assert_eq!(r["title"], "via gql");
     assert!(r["body"].is_null());
     assert_eq!(r["bodyMissing"], true);
+    assert_eq!(r["bodyMissingReason"], "change_unset");
     let (err, d) = mcp.call("get_request", json!({"id": id})).await;
     assert!(!err);
     assert_eq!(d["request"]["title"], r["title"]);
@@ -1291,4 +1506,31 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() 
     let (_, d) = mcp.call("get_request", json!({"id": id})).await;
     assert_eq!(d["request"]["title"], "T");
     assert_eq!(d["request"]["body"], "BODY");
+}
+
+// ------------------------------------------------ input items are checked
+
+#[test]
+fn an_item_the_tool_does_not_name_is_reported_and_an_unknown_schema_is_not_judged() {
+    use binone::openspec::{ToolInfo, ToolSet};
+    let tool = |name: &str, inputs: &[&str]| ToolInfo {
+        name: name.into(),
+        inputs: inputs.iter().map(|s| s.to_string()).collect(),
+    };
+    let set = ToolSet {
+        tools: vec![
+            tool("update", &["store", "artifact", "id", "status"]),
+            tool("create", &[]),
+        ],
+    };
+    assert_eq!(
+        set.lacking_inputs("update", ["store", "id", "status", "title", "body"]),
+        vec!["title".to_string(), "body".to_string()]
+    );
+    assert!(set.lacking_inputs("update", ["store", "status"]).is_empty());
+    assert!(
+        set.lacking_inputs("create", ["anything"]).is_empty(),
+        "a schema that names no item is not judged"
+    );
+    assert!(set.lacking_inputs("absent", ["x"]).is_empty());
 }

@@ -87,6 +87,14 @@ pub struct GqlRequest {
     /// true = the body lives in openspec-mcp and cannot be read; do not show
     /// an empty body and do not send an empty one back.
     pub body_missing: bool,
+    /// Why the body could not be read, when `bodyMissing` is true and the
+    /// answer is that of `request`; null otherwise. One of `change_unset` (the
+    /// requirement has no change, so openspec-mcp cannot be asked for the
+    /// body), `show_unsupported` (openspec-mcp offers no `show`), `not_found`
+    /// (`show` did not return it), `unreachable` (openspec-mcp did not answer).
+    /// The same value is `requestDetail.missing_sources[].reason` of the entry
+    /// whose `item` is `body`.
+    pub body_missing_reason: Option<String>,
     pub project: String,
     pub kind: String,
     pub tags: Vec<String>,
@@ -106,6 +114,7 @@ impl From<Request> for GqlRequest {
             title: r.title,
             body: if r.body_missing { None } else { Some(r.body) },
             body_missing: r.body_missing,
+            body_missing_reason: None,
             project: r.project,
             kind: r.kind,
             tags: r.tags,
@@ -313,7 +322,15 @@ impl Query {
             .get_request(&RequestId::new(id))
             .await
             .map_err(gql_err)?;
-        Ok(d.request.into())
+        let reason = d
+            .missing_sources
+            .iter()
+            .find(|m| m.item.as_deref() == Some(crate::content::BODY_ITEM))
+            .and_then(|m| m.reason)
+            .map(|r| r.as_str().to_string());
+        let mut r: GqlRequest = d.request.into();
+        r.body_missing_reason = reason;
+        Ok(r)
     }
 
     /// Full detail as JSON: steps, waits, intakes, allowed operations, merged

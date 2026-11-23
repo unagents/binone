@@ -8,7 +8,9 @@
 
 use crate::error::{CoreError, ExternalService, Result};
 use crate::model::{QuestionId, RequestId};
-use crate::openspec::{NewRequirement, OpenspecError, RequirementSummary, RequirementUpdate};
+use crate::openspec::{
+    NewRequirement, OpenspecError, RequirementDoc, RequirementSummary, RequirementUpdate,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -108,6 +110,13 @@ pub trait RequirementClient: Send + Sync {
         id: &str,
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError>;
+    /// The requirements of `change` in `store`, with their bodies (`show`).
+    /// [`OpenspecError::NotSupported`] when openspec-mcp does not offer `show`.
+    async fn show_requirements(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError>;
 }
 
 pub struct UnconnectedRequirements;
@@ -136,6 +145,13 @@ impl RequirementClient for UnconnectedRequirements {
         _: &str,
         _: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn show_requirements(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<Vec<RequirementDoc>, OpenspecError> {
         Err(OpenspecError::Unavailable("no endpoint is set".into()))
     }
 }

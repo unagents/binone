@@ -207,6 +207,35 @@ pub struct MissingSource {
     /// when the whole source could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// Why the item could not be read, as a kind a client can tell apart;
+    /// absent when the source gives no such distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<MissingReason>,
+}
+
+/// Why the body of a request kept in openspec-mcp could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingReason {
+    /// The requirement has no `change`, and `show` reads by change.
+    ChangeUnset,
+    /// openspec-mcp offers no `show` (or one that lacks an input item).
+    ShowUnsupported,
+    /// `show` did not return this requirement (or refused the change).
+    NotFound,
+    /// openspec-mcp could not be reached or did not answer.
+    Unreachable,
+}
+
+impl MissingReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissingReason::ChangeUnset => "change_unset",
+            MissingReason::ShowUnsupported => "show_unsupported",
+            MissingReason::NotFound => "not_found",
+            MissingReason::Unreachable => "unreachable",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,5 +975,6 @@ fn missing_source(service: ExternalService, e: &CoreError) -> MissingSource {
         kind: e.kind(),
         detail: e.to_string(),
         item: None,
+        reason: None,
     }
 }

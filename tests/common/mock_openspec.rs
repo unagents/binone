@@ -59,6 +59,17 @@ impl Received {
         self.0 .1.notify_waiters();
     }
 
+    /// Has the mock received any call of `tool` (whatever its first item)?
+    pub fn any(&self, tool: &str) -> bool {
+        let prefix = format!("{tool}:");
+        self.0
+             .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.starts_with(&prefix))
+    }
+
     pub fn has(&self, tag: &str) -> bool {
         self.0 .0.lock().unwrap().iter().any(|t| t == tag)
     }
@@ -237,6 +248,16 @@ pub struct CreateArgs {
     pub capability: Option<String>,
 }
 
+/// Input of `show`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ShowArgs {
+    pub store: Option<String>,
+    pub change: Option<String>,
+    /// `requirement`, `proposal` or `specs`.
+    pub artifact: Option<String>,
+    pub capability: Option<String>,
+}
+
 /// Input of `change`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ChangeArgs {
@@ -270,9 +291,30 @@ pub struct Requirement {
     pub updated_at: i64,
 }
 
+/// A `proposal` or `specs` document the newer mock keeps.
+#[derive(Debug, Clone)]
+pub struct Doc {
+    pub id: String,
+    pub store: String,
+    pub artifact: String,
+    pub change: String,
+    pub capability: Option<String>,
+    pub body: String,
+    pub updated_at: i64,
+}
+
 /// What the newer mock keeps.
 #[derive(Debug, Default)]
 pub struct StateV2 {
+    /// The documents of the schema artifacts created (what `show` returns).
+    pub docs: Vec<Doc>,
+    /// Do not offer `show` (an openspec-mcp from before `show`). Read when the
+    /// mock is made.
+    pub hide_show: bool,
+    /// Ids of requirements `show` leaves out of its answer.
+    pub show_omit: Vec<String>,
+    /// `show` is received and never answered.
+    pub show_hang: bool,
     /// (name, schema)
     pub changes: Vec<(String, String)>,
     pub requirements: Vec<Requirement>,
@@ -292,11 +334,12 @@ pub struct StateV2 {
     clock: i64,
 }
 
+/// The callback of [`UpdateHook`].
+pub type UpdateFn = Arc<dyn Fn(&UpdateCall) + Send + Sync>;
+
 /// A callback run when an `update` is received.
 #[derive(Clone, Default)]
 pub struct UpdateHook(pub Option<UpdateFn>);
-
-pub type UpdateFn = Arc<dyn Fn(&UpdateCall) + Send + Sync>;
 
 impl std::fmt::Debug for UpdateHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -379,10 +422,15 @@ pub struct MockV2 {
 
 impl MockV2 {
     pub fn with_state(state: Arc<Mutex<StateV2>>, received: Received) -> Self {
+        let mut tool_router = Self::tool_router();
+        let hide_show = state.lock().unwrap().hide_show;
+        if hide_show {
+            tool_router.remove_route("show");
+        }
         MockV2 {
             state,
             received,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 }
@@ -494,8 +542,20 @@ impl MockV2 {
         if artifact == "specs" && a.capability.as_deref().unwrap_or_default().is_empty() {
             return failed("capability is required for specs".into());
         }
+        st.clock += 1;
+        let id = uuid::Uuid::new_v4().to_string();
+        let doc = Doc {
+            id: id.clone(),
+            store: a.store.clone().unwrap_or_default(),
+            artifact: artifact.clone(),
+            change: change.clone(),
+            capability: a.capability.clone(),
+            body,
+            updated_at: 1_700_000_000_000 + st.clock,
+        };
+        st.docs.push(doc);
         st.artifacts.push((artifact, change, a.capability.clone()));
-        id_text(&uuid::Uuid::new_v4().to_string())
+        id_text(&id)
     }
 
     #[tool(description = "create a change")]
@@ -595,6 +655,79 @@ impl MockV2 {
         id_text(&id)
     }
 
+    #[tool(description = "show the requirement, proposal or specs of a change")]
+    async fn show(&self, Parameters(a): Parameters<ShowArgs>) -> CallToolResult {
+        self.received.push("show", a.change.as_deref());
+        let store = match need(&a.store, "store") {
+            Ok(x) => x.to_string(),
+            Err(e) => return e,
+        };
+        let change = match need(&a.change, "change") {
+            Ok(x) => x.to_string(),
+            Err(e) => return e,
+        };
+        let artifact = match need(&a.artifact, "artifact") {
+            Ok(x) => x.to_string(),
+            Err(e) => return e,
+        };
+        if self.state.lock().unwrap().show_hang {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let st = self.state.lock().unwrap();
+        match artifact.as_str() {
+            "requirement" => {
+                let mine: Vec<&Requirement> = st
+                    .requirements
+                    .iter()
+                    .filter(|r| r.store == store && r.change.as_deref() == Some(&change))
+                    .filter(|r| !st.show_omit.contains(&r.id))
+                    .collect();
+                if mine.is_empty() && !st.changes.iter().any(|(n, _)| *n == change) {
+                    return failed(format!("change {change:?} has no requirement"));
+                }
+                let items: Vec<serde_json::Value> = mine
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id, "title": r.title, "status": r.status,
+                            "change": change, "updatedAt": r.updated_at, "body": r.body
+                        })
+                    })
+                    .collect();
+                ok(serde_json::json!({ "requirements": items }).to_string(), "")
+            }
+            "proposal" | "specs" => {
+                let capability = if artifact == "specs" {
+                    match need(&a.capability, "capability (for specs)") {
+                        Ok(c) => Some(c.to_string()),
+                        Err(e) => return e,
+                    }
+                } else {
+                    None
+                };
+                let found = st.docs.iter().find(|d| {
+                    d.store == store
+                        && d.change == change
+                        && d.artifact == artifact
+                        && d.capability == capability
+                });
+                let Some(d) = found else {
+                    return failed(format!("no {artifact} of change {change:?}"));
+                };
+                let mut o = serde_json::json!({
+                    "id": d.id, "change": d.change, "updatedAt": d.updated_at, "body": d.body
+                });
+                if let Some(c) = &d.capability {
+                    o["capability"] = c.clone().into();
+                }
+                ok(o.to_string(), "")
+            }
+            other => failed(format!(
+                "artifact must be one of requirement, proposal, specs: {other:?}"
+            )),
+        }
+    }
+
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let names: Vec<String> = self
@@ -609,7 +742,7 @@ impl MockV2 {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for MockV2 {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -649,6 +782,80 @@ impl MockOdd {
 
 #[tool_handler]
 impl ServerHandler for MockOdd {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+// ------------------------------------------------- a form between the two
+
+/// `create` of an openspec-mcp whose input lacks `status` (it has the tools of
+/// the newer form but not every input item).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateMidArgs {
+    pub store: Option<String>,
+    pub artifact: Option<String>,
+    pub body: Option<String>,
+    pub title: Option<String>,
+    pub change: Option<String>,
+}
+
+/// `update` of the same: no `status`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct UpdateMidArgs {
+    pub store: Option<String>,
+    pub artifact: Option<String>,
+    pub id: Option<String>,
+    pub change: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+/// Tools `list` (newer form), `create`, `update` and `status`, where `create`
+/// and `update` do not name `status`. Every call it gets is recorded.
+#[derive(Clone)]
+pub struct MockMid {
+    pub received: Received,
+    pub tool_router: ToolRouter<Self>,
+}
+
+impl MockMid {
+    pub fn new(received: Received) -> Self {
+        MockMid {
+            received,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[tool_router]
+impl MockMid {
+    #[tool(description = "list changes or requirements")]
+    async fn list(&self, Parameters(a): Parameters<ListArgsV2>) -> CallToolResult {
+        self.received.push("list", a.artifact.as_deref());
+        ok(serde_json::json!({ "requirements": [] }).to_string(), "")
+    }
+
+    #[tool(description = "create (no status item)")]
+    async fn create(&self, Parameters(a): Parameters<CreateMidArgs>) -> CallToolResult {
+        self.received.push("create", a.artifact.as_deref());
+        id_text("00000000-0000-0000-0000-000000000001")
+    }
+
+    #[tool(description = "update (no status item)")]
+    async fn update(&self, Parameters(a): Parameters<UpdateMidArgs>) -> CallToolResult {
+        self.received.push("update", a.id.as_deref());
+        id_text(a.id.as_deref().unwrap_or_default())
+    }
+
+    #[tool(description = "status")]
+    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
+        status_result(&[], &self.received, a.args.unwrap_or_default()).await
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for MockMid {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }

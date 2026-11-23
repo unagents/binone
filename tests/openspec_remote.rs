@@ -1051,7 +1051,10 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
     );
     let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(names, ["change", "create", "list", "status", "update"]);
+    assert_eq!(
+        names,
+        ["change", "create", "list", "show", "status", "update"]
+    );
 }
 
 /// A request whose answer is lost after it was sent: the outcome is unknown

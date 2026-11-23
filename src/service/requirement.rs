@@ -775,46 +775,114 @@ impl Service {
         Ok(rows)
     }
 
-    /// What `get_request` adds for a request kept as a requirement: title,
-    /// change from openspec-mcp, and the body as a source that could not be
-    /// read (never an empty body).
+    /// What `get_request` adds for a request kept as a requirement: title and
+    /// change from `list`, and the body from `show` (artifact `requirement`)
+    /// when the requirement has a change and openspec-mcp offers `show`. When
+    /// the body cannot be read it is a source that could not be read, with a
+    /// [`MissingReason`]; an empty body is never made up.
     pub(super) async fn apply_requirement_content(&self, detail: &mut RequestDetail, store: &str) {
         detail.content = ContentBackend::Requirement;
         detail.request.body_missing = true;
         detail.request.body = String::new();
-        detail.missing_sources.push(MissingSource {
-            service: ExternalService::OpenSpec,
-            kind: ErrorKind::ExternalUnavailable,
-            detail: "openspec-mcp has no tool that reads the body of a requirement; binone keeps no copy"
-                .into(),
-            item: Some(BODY_ITEM.into()),
-        });
         let found = match self.requirement_index(&[store.to_string()]).await {
             Ok(index) => index.get(detail.request.id.as_str()).cloned(),
             Err(e) => {
+                detail.missing_sources.push(body_missing_source(
+                    ErrorKind::ExternalUnavailable,
+                    MissingReason::Unreachable,
+                    "the requirement could not be listed, so its change is not known".into(),
+                ));
                 detail.missing_sources.push(MissingSource {
                     service: ExternalService::OpenSpec,
                     kind: e.kind(),
                     detail: e.to_string(),
                     item: Some(LIST_ITEMS.into()),
+                    reason: None,
                 });
                 return;
             }
         };
-        match found {
-            Some(q) => {
-                detail.request.title = q.title.unwrap_or_default();
-                detail.request.change_ref = q.change;
-                if let Some(at) = q.updated_at {
-                    detail.request.updated_ms = detail.request.updated_ms.max(at);
-                }
-            }
-            None => detail.missing_sources.push(MissingSource {
+        let Some(q) = found else {
+            detail.missing_sources.push(body_missing_source(
+                ErrorKind::NotFound,
+                MissingReason::NotFound,
+                format!("requirement {} is not in store {store}", detail.request.id),
+            ));
+            detail.missing_sources.push(MissingSource {
                 service: ExternalService::OpenSpec,
                 kind: ErrorKind::NotFound,
                 detail: format!("requirement {} is not in store {store}", detail.request.id),
                 item: Some(LIST_ITEMS.into()),
-            }),
+                reason: None,
+            });
+            return;
+        };
+        detail.request.title = q.title.clone().unwrap_or_default();
+        detail.request.change_ref = q.change.clone();
+        if let Some(at) = q.updated_at {
+            detail.request.updated_ms = detail.request.updated_ms.max(at);
         }
+        let Some(change) = q.change.filter(|c| !c.is_empty()) else {
+            detail.missing_sources.push(body_missing_source(
+                ErrorKind::ExternalUnavailable,
+                MissingReason::ChangeUnset,
+                CHANGE_UNSET_DETAIL.into(),
+            ));
+            return;
+        };
+        let id = detail.request.id.as_str().to_string();
+        match self
+            .boundaries
+            .requirements
+            .show_requirements(store, &change)
+            .await
+        {
+            Ok(docs) => match docs.into_iter().find(|d| d.id == id) {
+                Some(d) => {
+                    detail.request.body = d.body;
+                    detail.request.body_missing = false;
+                }
+                None => detail.missing_sources.push(body_missing_source(
+                    ErrorKind::NotFound,
+                    MissingReason::NotFound,
+                    format!("`show` of change {change} did not return requirement {id}"),
+                )),
+            },
+            Err(OpenspecError::NotSupported { missing, .. }) => {
+                detail.missing_sources.push(body_missing_source(
+                    ErrorKind::ExternalUnavailable,
+                    MissingReason::ShowUnsupported,
+                    format!("openspec-mcp does not offer what reading a body needs: {missing}"),
+                ))
+            }
+            Err(OpenspecError::ToolFailed(text)) => {
+                detail.missing_sources.push(body_missing_source(
+                    ErrorKind::NotFound,
+                    MissingReason::NotFound,
+                    format!("`show` of change {change} was refused: {text}"),
+                ))
+            }
+            Err(e) => {
+                let e = CoreError::from(e);
+                detail.missing_sources.push(body_missing_source(
+                    e.kind(),
+                    MissingReason::Unreachable,
+                    e.to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Said when a requirement has no change: `show` reads by change.
+const CHANGE_UNSET_DETAIL: &str = "change が未記入のため、openspec-mcp から本文を読めません";
+
+fn body_missing_source(kind: ErrorKind, reason: MissingReason, detail: String) -> MissingSource {
+    MissingSource {
+        service: ExternalService::OpenSpec,
+        kind,
+        detail,
+        item: Some(BODY_ITEM.into()),
+        reason: Some(reason),
     }
 }
