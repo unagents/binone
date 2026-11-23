@@ -15,7 +15,7 @@ use tower::ServiceExt;
 
 fn service(store: Store) -> Arc<Service> {
     let mut cfg = Config::default();
-    cfg.keys.allowed_ranges = vec!["10.0.0.0/8".into()];
+    cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
     Arc::new(Service::new(Arc::new(store), Arc::new(cfg), Boundaries::unconnected()).unwrap())
 }
 
@@ -52,7 +52,7 @@ fn gql_req(key: Option<&str>, query: &str, vars: Value) -> Request<Body> {
 }
 
 async fn get_key(r: &Router) -> String {
-    let (s, v) = send(r, "10.1.2.3", key_req()).await;
+    let (s, v) = send(r, "203.0.113.3", key_req()).await;
     assert_eq!(s, StatusCode::OK);
     v["key"].as_str().unwrap().to_string()
 }
@@ -76,7 +76,7 @@ async fn graphql_without_key_is_401() {
     let r = router();
     let (s, _) = send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(None, "{ serverInfo { version } }", json!({})),
     )
     .await;
@@ -88,7 +88,7 @@ async fn graphql_with_invalid_key_is_401() {
     let r = router();
     let (s, _) = send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(Some("nope"), "{ serverInfo { version } }", json!({})),
     )
     .await;
@@ -102,14 +102,14 @@ async fn unauthorized_call_does_not_change_state() {
     let m = "mutation($i: SaveDraftInput!){ saveDraft(input:$i){ id } }";
     let (s, _) = send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(None, m, json!({"i": {"title": "x"}})),
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (_, v) = send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(Some(&k), "{ requests { id } }", json!({})),
     )
     .await;
@@ -122,7 +122,7 @@ async fn server_info_returns_version() {
     let k = get_key(&r).await;
     let (s, v) = send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(Some(&k), "query { serverInfo { version } }", json!({})),
     )
     .await;
@@ -137,7 +137,7 @@ const SAVE: &str =
 async fn draft_save_update_submit_list() {
     let r = router();
     let k = get_key(&r).await;
-    let p = "10.1.2.3";
+    let p = "203.0.113.3";
     let (_, v) = send(
         &r,
         p,
@@ -214,7 +214,7 @@ async fn draft_save_update_submit_list() {
 async fn list_filters_or_within_and_across() {
     let r = router();
     let k = get_key(&r).await;
-    let p = "10.1.2.3";
+    let p = "203.0.113.3";
     for (proj, kind, tags) in [
         ("p1", "feature", vec!["a"]),
         ("p1", "bug", vec!["b"]),
@@ -275,7 +275,7 @@ async fn data_and_keys_survive_reopen() {
     let k = get_key(&r).await;
     send(
         &r,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(Some(&k), SAVE, json!({"i": {"title": "keep"}})),
     )
     .await;
@@ -283,7 +283,7 @@ async fn data_and_keys_survive_reopen() {
     let r2 = binone::api::router(service(Store::open(&db).unwrap()));
     let (s, v) = send(
         &r2,
-        "10.1.2.3",
+        "203.0.113.3",
         gql_req(Some(&k), "{ requests { title } }", json!({})),
     )
     .await;

@@ -82,7 +82,7 @@ fn state_survives_restart() {
     {
         let store = Arc::new(Store::open(&path).unwrap());
         let mut cfg = Config::default();
-        cfg.keys.allowed_ranges = vec!["10.0.0.0/8".into()];
+        cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
         let s = svc_with(store.clone(), cfg, Boundaries::unconnected());
         let mut settings = s.settings().unwrap();
         settings.lanes.push(LaneDef {
@@ -99,10 +99,13 @@ fn state_survives_restart() {
         store
             .insert_wait(&rid, "proposal", 1, &WaitKind::Time { due_ms: 99 }, 3)
             .unwrap();
-        key = s.issue_key("10.1.1.1".parse().unwrap()).unwrap().unwrap();
+        key = s
+            .issue_key("203.0.113.1".parse().unwrap())
+            .unwrap()
+            .unwrap();
     }
     let mut cfg = Config::default();
-    cfg.keys.allowed_ranges = vec!["10.0.0.0/8".into()];
+    cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
     let store = Arc::new(Store::open(&path).unwrap());
     let s = svc_with(store.clone(), cfg, Boundaries::unconnected());
     let list = s.list_requests(&ListFilter::default()).unwrap();

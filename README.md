@@ -58,8 +58,8 @@ See `binone.example.toml`. Main settings:
   `allowed_hosts = ["localhost", "127.0.0.1", "::1", "binone.example.test:47610", "192.0.2.10:47610"]`.
   A key is still required, and the Origin rule still applies.
 - `[scheduler] interval_secs`: periodic processing interval.
-- `[openspec] command, package_dir, args, data_dir`: run the pinned openspec-mcp as a
-  child process (see `crates/binone-openspec/README.md`). Unset = not connected.
+- `[openspec] endpoint, connect_timeout_ms, call_timeout_ms, store`: connection to the stand-alone
+  openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected.
 
 HTTP interface (no TLS in this build):
 

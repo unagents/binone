@@ -291,14 +291,14 @@ mod tests {
     #[test]
     fn toml_overrides_and_ip_ranges() {
         let c = Config::from_toml(
-            "[server]\nport = 9999\n[keys]\nallowed_ranges = [\"10.0.0.0/8\", \"192.0.2.7\"]\n",
+            "[server]\nport = 9999\n[keys]\nallowed_ranges = [\"203.0.113.0/24\", \"192.0.2.7\"]\n",
         )
         .unwrap();
         assert_eq!(c.server.port, 9999);
-        assert!(c.ip_allowed("10.2.3.4".parse().unwrap()));
+        assert!(c.ip_allowed("203.0.113.4".parse().unwrap()));
         assert!(c.ip_allowed("192.0.2.7".parse().unwrap()));
         assert!(!c.ip_allowed("192.0.2.8".parse().unwrap()));
-        assert!(c.ip_allowed("::ffff:10.1.1.1".parse().unwrap()));
+        assert!(c.ip_allowed("::ffff:203.0.113.1".parse().unwrap()));
     }
 
     #[test]

@@ -85,6 +85,8 @@ struct Server {
     rt: Option<tokio::runtime::Runtime>,
     /// Request headers seen, as `name: value` lines.
     seen: Arc<Mutex<Vec<String>>>,
+    /// TCP connections accepted so far.
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Server {
@@ -96,11 +98,30 @@ impl Server {
             .unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = accepted.clone();
+        // a stopped server's listener is released asynchronously: bounded retry on the same port
+        let mut tries = 0;
+        let listener = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(e) if tries < 50 => {
+                    tries += 1;
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("bind {port}: {e}"),
+            }
+        };
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         rt.spawn(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            use axum::serve::ListenerExt;
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .unwrap()
+                .tap_io(move |_| {
+                    a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
             let changes = Arc::new(Mutex::new(Vec::new()));
             let service: StreamableHttpService<Mock, LocalSessionManager> =
                 StreamableHttpService::new(
@@ -137,6 +158,7 @@ impl Server {
             port,
             rt: Some(rt),
             seen,
+            accepted,
         }
     }
 
@@ -148,6 +170,10 @@ impl Server {
         if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
         }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn headers(&self) -> Vec<String> {
@@ -202,8 +228,26 @@ async fn a_list_new_status_go_through_the_endpoint() {
         Err(OpenspecError::ToolFailed(m)) => assert!(m.contains("already exists"), "{m}"),
         other => panic!("{other:?}"),
     }
-    // no header is sent unless a hook adds one
-    assert!(srv.headers().iter().all(|h| !h.starts_with("x-")));
+    // no header is sent unless a hook adds one: only standard HTTP / MCP transport headers appear
+    const STANDARD: [&str; 11] = [
+        "host",
+        "accept",
+        "accept-encoding",
+        "content-type",
+        "content-length",
+        "user-agent",
+        "connection",
+        "transfer-encoding",
+        "mcp-session-id",
+        "mcp-protocol-version",
+        "last-event-id",
+    ];
+    let seen = srv.headers();
+    assert!(!seen.is_empty());
+    for h in &seen {
+        let name = h.split(':').next().unwrap();
+        assert!(STANDARD.contains(&name), "unexpected header: {h}");
+    }
 }
 
 #[test]
@@ -292,6 +336,16 @@ async fn d_next_call_reconnects_when_the_server_is_back() {
     // still down: still unavailable (no background retry in between)
     let e: CoreError = r.list(&[]).await.unwrap_err().into();
     assert_unavailable(e);
+    // nothing connects in the background while no call is made
+    let srv_for_count = Server::start(port);
+    let before = srv_for_count.accepted();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        srv_for_count.accepted(),
+        before,
+        "background connection attempts"
+    );
+    drop(srv_for_count);
     // back on the same port: the very next call works
     let _srv2 = Server::start(port);
     assert!(text(r.list(&[]).await).starts_with("store="));
