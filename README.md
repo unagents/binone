@@ -21,3 +21,8 @@ Environment-specific information (hosts, addresses) is not stored here.
 
 - Client: Tauri, Nuxt 4, TypeScript, Tailwind CSS, Nuxt UI
 - Server: Rust (GraphQL endpoint for the client screens, MCP tools for agents)
+
+## openspec-mcp as a dependency
+
+The server takes in a pinned openspec-mcp as a child process of its own and talks to it with an rmcp client;
+see `crates/binone-openspec/README.md` (pinned commit, start/stop rules, unsupported operations).
