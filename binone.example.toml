@@ -1,0 +1,34 @@
+# Example configuration. Copy and edit; pass the path as the first argument
+# of `binone-server` or via the BINONE_CONFIG environment variable.
+
+[server]
+addr = "127.0.0.1"
+port = 47610            # default listening port
+
+[storage]
+db_path = "binone.db"   # one SQLite file
+
+[keys]
+# CIDR ranges (or single IPs) allowed to obtain a key. Empty = nobody.
+# This file is the source of truth for the ranges.
+allowed_ranges = []
+
+[http]
+allowed_origins = []
+
+[scheduler]
+interval_secs = 30
+
+# Lanes (extendable). `draft` must be first; todo/prepare/doing/done/archive are required.
+[[lanes]]
+name = "draft"
+[[lanes]]
+name = "todo"
+[[lanes]]
+name = "prepare"
+[[lanes]]
+name = "doing"
+[[lanes]]
+name = "done"
+[[lanes]]
+name = "archive"

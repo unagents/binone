@@ -1,0 +1,682 @@
+//! Service layer: every operation of the server spec (§4) as a function.
+//! GraphQL and MCP entry points only wrap these; the scheduler shares the same
+//! progression rules ([`crate::progression`]), so the same operation gives the
+//! same result whichever entry point it came through.
+
+use crate::boundary::{Artifact, Boundaries};
+use crate::config::{validate_lanes, Config};
+use crate::error::{CoreError, ErrorKind, ExternalService, Result};
+use crate::keys::ApiKey;
+use crate::model::*;
+use crate::progression::{allowed_operations, Operation};
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+const SETTINGS_KEY: &str = "settings";
+
+/// Settings editable at run time (persisted in the database; seeded from the
+/// config file on first start). The key-issuing IP ranges are NOT here: the
+/// config file is their source of truth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub lanes: Vec<LaneDef>,
+    pub kinds: Vec<String>,
+    pub scheduler_interval_secs: u64,
+    pub bantou_endpoint: Option<String>,
+    pub memory_endpoint: Option<String>,
+}
+
+impl Settings {
+    pub fn from_config(c: &Config) -> Self {
+        Settings {
+            lanes: c.lanes.clone(),
+            kinds: c.kinds.clone(),
+            scheduler_interval_secs: c.scheduler.interval_secs,
+            bantou_endpoint: c.bantou.endpoint.clone(),
+            memory_endpoint: c.memory.endpoint.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_lanes(&self.lanes)?;
+        if self.scheduler_interval_secs == 0 {
+            return Err(CoreError::InvalidInput(
+                "scheduler_interval_secs must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Settings plus read-only values that come from the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsView {
+    pub settings: Settings,
+    pub allowed_ranges: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub listen_port: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SaveDraft {
+    /// `None` = create. `Some` = update and `base_version` is required.
+    pub id: Option<RequestId>,
+    pub base_version: Option<Version>,
+    pub title: String,
+    pub project: String,
+    pub kind: String,
+    pub tags: Vec<String>,
+    pub protocol: Option<String>,
+    pub change_ref: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    ProjectAsc,
+    ProjectDesc,
+    #[default]
+    UpdatedDesc,
+    UpdatedAsc,
+}
+
+/// Within a field values are OR-ed; between fields AND-ed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub project: Option<String>,
+    pub kinds: Vec<String>,
+    pub tags: Vec<String>,
+    pub sort: SortOrder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestSummary {
+    pub id: RequestId,
+    pub title: String,
+    pub project: String,
+    pub kind: String,
+    pub tags: Vec<String>,
+    /// The real lane. Display-time folding of hidden lanes is the client's job.
+    pub lane: Lane,
+    pub current_step: Option<String>,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// `binone` (user operations), `bantou`, or `openspec`.
+    pub source: String,
+    pub at_ms: i64,
+    pub summary: String,
+}
+
+/// An information source that could not be read. Never read this as "empty".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingSource {
+    pub service: ExternalService,
+    pub kind: ErrorKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestDetail {
+    pub request: Request,
+    /// Common lane and schema-specific steps are returned separately.
+    pub lane: Lane,
+    pub steps: Vec<Step>,
+    pub waits: Vec<Wait>,
+    pub intakes: Vec<Intake>,
+    pub allowed_operations: Vec<Operation>,
+    /// Newest first.
+    pub history: Vec<HistoryEntry>,
+    pub missing_sources: Vec<MissingSource>,
+    pub external_notes: Vec<ExternalNote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    /// Revision instruction (must not be blank); a re-proposal is awaited.
+    Revise {
+        instruction: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecideApproval {
+    pub request_id: RequestId,
+    pub proposal_ref: String,
+    pub proposal_version: i64,
+    pub decision: Decision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerQuestion {
+    pub request_id: RequestId,
+    pub question_id: QuestionId,
+    pub choice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMcpConfig {
+    pub path: String,
+    pub transport: String,
+    pub port: u16,
+    pub auth: String,
+}
+
+pub struct Service {
+    store: Arc<Store>,
+    config: Arc<Config>,
+    boundaries: Boundaries,
+}
+
+impl Service {
+    /// Build the service; seeds persisted settings from the config on first start.
+    pub fn new(store: Arc<Store>, config: Arc<Config>, boundaries: Boundaries) -> Result<Service> {
+        config.validate()?;
+        let svc = Service {
+            store,
+            config,
+            boundaries,
+        };
+        if svc.store.get_setting(SETTINGS_KEY)?.is_none() {
+            svc.save_settings(&Settings::from_config(&svc.config))?;
+        }
+        Ok(svc)
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+    pub fn config(&self) -> &Arc<Config> {
+        &self.config
+    }
+    pub fn boundaries(&self) -> &Boundaries {
+        &self.boundaries
+    }
+
+    // ---- keys -----------------------------------------------------------
+
+    /// Issue a key if `peer` (the socket peer; never X-Forwarded-For) is in the
+    /// configured ranges. `None` = outside the range (reply 403).
+    pub fn issue_key(&self, peer: IpAddr) -> Result<Option<ApiKey>> {
+        if !self.config.ip_allowed(peer) {
+            return Ok(None);
+        }
+        let key = ApiKey::generate();
+        self.store.add_key(&key, now_ms())?;
+        Ok(Some(key))
+    }
+
+    pub fn verify_key(&self, presented: &ApiKey) -> Result<bool> {
+        self.store.key_is_valid(presented)
+    }
+
+    // ---- settings -------------------------------------------------------
+
+    fn save_settings(&self, s: &Settings) -> Result<()> {
+        self.store
+            .set_setting(SETTINGS_KEY, &serde_json::to_string(s)?)
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        match self.store.get_setting(SETTINGS_KEY)? {
+            Some(v) => Ok(serde_json::from_str(&v)?),
+            None => Ok(Settings::from_config(&self.config)),
+        }
+    }
+
+    pub fn get_settings(&self) -> Result<SettingsView> {
+        Ok(SettingsView {
+            settings: self.settings()?,
+            allowed_ranges: self.config.keys.allowed_ranges.clone(),
+            allowed_origins: self.config.http.allowed_origins.clone(),
+            listen_port: self.config.server.port,
+        })
+    }
+
+    pub fn update_settings(&self, new: Settings) -> Result<SettingsView> {
+        new.validate()?;
+        // A lane that still has requests cannot be removed.
+        for r in self.store.all_requests()? {
+            if !new.lanes.iter().any(|l| l.name == r.lane.0) {
+                return Err(CoreError::Conflict(format!(
+                    "lane {} is in use by request {}",
+                    r.lane, r.id
+                )));
+            }
+        }
+        self.save_settings(&new)?;
+        self.get_settings()
+    }
+
+    pub fn get_agent_mcp_config(&self) -> AgentMcpConfig {
+        AgentMcpConfig {
+            path: "/mcp".into(),
+            transport: "streamable_http".into(),
+            port: self.config.server.port,
+            auth: "bearer".into(),
+        }
+    }
+
+    // ---- projects -------------------------------------------------------
+
+    pub fn create_project(&self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::InvalidInput("project name is empty".into()));
+        }
+        self.store.add_project(name, now_ms())?;
+        Ok(name.to_string())
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<String>> {
+        self.store.projects()
+    }
+
+    // ---- requests -------------------------------------------------------
+
+    fn load(&self, id: &RequestId) -> Result<Request> {
+        self.store
+            .get_request(id)?
+            .ok_or_else(|| CoreError::NotFound(format!("request {id}")))
+    }
+
+    fn ensure_allowed(&self, req: &Request, op: Operation) -> Result<()> {
+        let waits = self.store.waits(&req.id)?;
+        if allowed_operations(req, &waits).contains(&op) {
+            Ok(())
+        } else {
+            Err(CoreError::Conflict(format!(
+                "operation {op:?} is not allowed for request {} in lane {}",
+                req.id, req.lane
+            )))
+        }
+    }
+
+    /// Save a new or edited draft. Incomplete fields are allowed. Updates
+    /// require the version read earlier; a stale version is a conflict.
+    pub fn save_draft(&self, input: SaveDraft) -> Result<Request> {
+        let settings = self.settings()?;
+        if !input.kind.is_empty()
+            && !settings.kinds.is_empty()
+            && !settings.kinds.contains(&input.kind)
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "unknown kind: {}",
+                input.kind
+            )));
+        }
+        let now = now_ms();
+        let tags = dedup(input.tags);
+        let saved = match input.id {
+            None => {
+                let r = Request {
+                    id: RequestId::generate(),
+                    title: input.title,
+                    project: input.project.trim().to_string(),
+                    kind: input.kind,
+                    tags,
+                    protocol: input.protocol.filter(|p| !p.is_empty()),
+                    change_ref: input.change_ref.filter(|p| !p.is_empty()),
+                    lane: Lane::new(Lane::DRAFT),
+                    body: input.body,
+                    version: Version(1),
+                    created_ms: now,
+                    updated_ms: now,
+                };
+                self.store.insert_request(&r)?;
+                r
+            }
+            Some(id) => {
+                let base = input.base_version.ok_or_else(|| {
+                    CoreError::InvalidInput("base_version is required to update a draft".into())
+                })?;
+                let cur = self.load(&id)?;
+                self.ensure_allowed(&cur, Operation::SaveDraft)?;
+                if cur.version != base {
+                    return Err(CoreError::Conflict(format!(
+                        "request {id} was changed (stored version {}, given {})",
+                        cur.version.0, base.0
+                    )));
+                }
+                let next = Request {
+                    title: input.title,
+                    project: input.project.trim().to_string(),
+                    kind: input.kind,
+                    tags,
+                    protocol: input.protocol.filter(|p| !p.is_empty()),
+                    change_ref: input.change_ref.filter(|p| !p.is_empty()),
+                    body: input.body,
+                    version: Version(cur.version.0 + 1),
+                    updated_ms: now.max(cur.updated_ms),
+                    ..cur
+                };
+                if !self.store.update_request_cas(&next, base, None)? {
+                    return Err(CoreError::Conflict(format!("request {id} was changed")));
+                }
+                next
+            }
+        };
+        if !saved.project.is_empty() {
+            self.store.add_project(&saved.project, now)?;
+        }
+        Ok(saved)
+    }
+
+    /// draft -> todo. Requires the version the caller looked at and a
+    /// confirmed protocol.
+    pub fn submit_request(&self, id: &RequestId, version: Version) -> Result<Request> {
+        let cur = self.load(id)?;
+        self.ensure_allowed(&cur, Operation::SubmitRequest)?;
+        if cur.version != version {
+            return Err(CoreError::Conflict(format!(
+                "request {id} was changed (stored version {}, given {})",
+                cur.version.0, version.0
+            )));
+        }
+        if cur.title.trim().is_empty() {
+            return Err(CoreError::InvalidInput("title is required".into()));
+        }
+        if cur.project.is_empty() {
+            return Err(CoreError::InvalidInput("project is required".into()));
+        }
+        if cur.protocol.as_deref().unwrap_or("").is_empty() {
+            return Err(CoreError::InvalidInput(
+                "protocol must be confirmed before todo".into(),
+            ));
+        }
+        let now = now_ms();
+        let next = Request {
+            lane: Lane::new(Lane::TODO),
+            version: Version(cur.version.0 + 1),
+            updated_ms: now.max(cur.updated_ms),
+            ..cur
+        };
+        if !self.store.update_request_cas(
+            &next,
+            version,
+            Some((ActionKind::Register, None, None)),
+        )? {
+            return Err(CoreError::Conflict(format!("request {id} was changed")));
+        }
+        Ok(next)
+    }
+
+    pub fn list_requests(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
+        let mut rows: Vec<Request> = self
+            .store
+            .all_requests()?
+            .into_iter()
+            .filter(|r| filter.project.as_ref().is_none_or(|p| &r.project == p))
+            .filter(|r| filter.kinds.is_empty() || filter.kinds.contains(&r.kind))
+            .filter(|r| filter.tags.is_empty() || r.tags.iter().any(|t| filter.tags.contains(t)))
+            .collect();
+        match filter.sort {
+            SortOrder::ProjectAsc => rows.sort_by(|a, b| {
+                a.project
+                    .cmp(&b.project)
+                    .then(b.updated_ms.cmp(&a.updated_ms))
+            }),
+            SortOrder::ProjectDesc => rows.sort_by(|a, b| {
+                b.project
+                    .cmp(&a.project)
+                    .then(b.updated_ms.cmp(&a.updated_ms))
+            }),
+            SortOrder::UpdatedDesc => rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
+            SortOrder::UpdatedAsc => rows.sort_by(|a, b| a.updated_ms.cmp(&b.updated_ms)),
+        }
+        rows.into_iter()
+            .map(|r| {
+                let current_step = self
+                    .store
+                    .steps(&r.id)?
+                    .into_iter()
+                    .find(|s| s.status == StepStatus::Active)
+                    .map(|s| s.key);
+                Ok(RequestSummary {
+                    id: r.id,
+                    title: r.title,
+                    project: r.project,
+                    kind: r.kind,
+                    tags: r.tags,
+                    lane: r.lane,
+                    current_step,
+                    updated_ms: r.updated_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Detail with merged history. External sources that cannot be read are
+    /// listed in `missing_sources`; their absence is never shown as "0 entries".
+    pub async fn get_request(&self, id: &RequestId) -> Result<RequestDetail> {
+        let request = self.load(id)?;
+        let waits = self.store.waits(id)?;
+        let mut history: Vec<HistoryEntry> = self
+            .store
+            .actions(id)?
+            .into_iter()
+            .map(|a| HistoryEntry {
+                source: "binone".into(),
+                at_ms: a.at_ms,
+                summary: match a.detail {
+                    Some(d) => format!("{}: {d}", a.kind.as_str()),
+                    None => a.kind.as_str().to_string(),
+                },
+            })
+            .collect();
+        let mut missing = Vec::new();
+        match self.boundaries.bantou.history(id).await {
+            Ok(v) => history.extend(v.into_iter().map(|e| HistoryEntry {
+                source: e.source,
+                at_ms: e.at_ms,
+                summary: e.summary,
+            })),
+            Err(e) => missing.push(missing_source(ExternalService::Bantou, &e)),
+        }
+        match self.boundaries.openspec.history(id).await {
+            Ok(v) => history.extend(v.into_iter().map(|e| HistoryEntry {
+                source: e.source,
+                at_ms: e.at_ms,
+                summary: e.summary,
+            })),
+            Err(e) => missing.push(missing_source(ExternalService::OpenSpec, &e)),
+        }
+        history.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+        Ok(RequestDetail {
+            lane: request.lane.clone(),
+            steps: self.store.steps(id)?,
+            allowed_operations: allowed_operations(&request, &waits),
+            waits,
+            intakes: self.store.intakes(id)?,
+            external_notes: self.store.external_notes(id)?,
+            history,
+            missing_sources: missing,
+            request,
+        })
+    }
+
+    pub async fn get_artifact(&self, id: &RequestId, artifact_ref: &str) -> Result<Artifact> {
+        self.load(id)?;
+        if artifact_ref.trim().is_empty() {
+            return Err(CoreError::InvalidInput("artifact_ref is empty".into()));
+        }
+        self.boundaries
+            .openspec
+            .get_artifact(id, artifact_ref)
+            .await
+    }
+
+    // ---- conversation id (kept by openspec-mcp, so external) -------------
+
+    pub async fn register_conversation(&self, id: &RequestId, conversation_id: &str) -> Result<()> {
+        self.load(id)?;
+        if conversation_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput("conversation id is empty".into()));
+        }
+        self.boundaries
+            .openspec
+            .register_conversation(id, conversation_id)
+            .await
+    }
+
+    pub async fn get_conversation(&self, id: &RequestId) -> Result<Option<String>> {
+        self.load(id)?;
+        self.boundaries.openspec.get_conversation(id).await
+    }
+
+    // ---- approval / question --------------------------------------------
+
+    /// Apply an approval or revision instruction exactly once, against the
+    /// current wait target and version. A stale or already decided target is a
+    /// conflict.
+    pub fn decide_approval(&self, input: DecideApproval) -> Result<Vec<Wait>> {
+        let req = self.load(&input.request_id)?;
+        self.ensure_allowed(&req, Operation::DecideApproval)?;
+        let waits = self.store.waits(&req.id)?;
+        let wait = waits
+            .iter()
+            .find(|w| {
+                w.state == WaitState::Open
+                    && matches!(&w.kind, WaitKind::Approval { proposal_ref, .. } if *proposal_ref == input.proposal_ref)
+            })
+            .ok_or_else(|| {
+                CoreError::Conflict(format!(
+                    "no pending approval for {} on request {}",
+                    input.proposal_ref, req.id
+                ))
+            })?;
+        if let WaitKind::Approval {
+            proposal_version, ..
+        } = &wait.kind
+        {
+            if *proposal_version != input.proposal_version {
+                return Err(CoreError::Conflict(format!(
+                    "proposal version {} is not the current one ({})",
+                    input.proposal_version, proposal_version
+                )));
+            }
+        }
+        let (to, kind, note) = match &input.decision {
+            Decision::Approve => (WaitState::Approved, ActionKind::Approve, None),
+            Decision::Revise { instruction } => {
+                if instruction.trim().is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "a revision needs an instruction".into(),
+                    ));
+                }
+                (
+                    WaitState::RevisionRequested,
+                    ActionKind::Revise,
+                    Some(instruction.clone()),
+                )
+            }
+        };
+        let applied = self.store.resolve_wait(
+            wait.id,
+            to,
+            note.as_deref(),
+            Some((
+                &req.id,
+                kind,
+                Some(wait.step.clone()),
+                note.clone().or_else(|| Some(input.proposal_ref.clone())),
+            )),
+            now_ms(),
+        )?;
+        if !applied {
+            return Err(CoreError::Conflict(
+                "the approval was already decided".into(),
+            ));
+        }
+        self.store.waits(&req.id)
+    }
+
+    /// Return the answer to the asking session. When the receipt is unknown or
+    /// the service is unavailable the question stays unanswered.
+    pub async fn answer_question(&self, input: AnswerQuestion) -> Result<()> {
+        let req = self.load(&input.request_id)?;
+        let q = self
+            .store
+            .get_question(&input.question_id)?
+            .filter(|q| q.request_id == req.id)
+            .ok_or_else(|| CoreError::NotFound(format!("question {}", input.question_id)))?;
+        if q.answer.is_some() {
+            return Err(CoreError::Conflict("question already answered".into()));
+        }
+        if !q.choices.is_empty() && !q.choices.contains(&input.choice) {
+            return Err(CoreError::InvalidInput(format!(
+                "not an offered choice: {}",
+                input.choice
+            )));
+        }
+        if input.choice.trim().is_empty() {
+            return Err(CoreError::InvalidInput("choice is empty".into()));
+        }
+        self.boundaries
+            .bantou
+            .reply(&req.id, &q.id, &input.choice)
+            .await?;
+        if !self.store.mark_answered(&q.id, &input.choice)? {
+            return Err(CoreError::Conflict("question already answered".into()));
+        }
+        let now = now_ms();
+        for w in self.store.waits(&req.id)? {
+            if matches!(&w.kind, WaitKind::Answer { question_id } if *question_id == q.id) {
+                self.store.resolve_wait(
+                    w.id,
+                    WaitState::Satisfied,
+                    None,
+                    Some((
+                        &req.id,
+                        ActionKind::Answer,
+                        Some(q.step.clone()),
+                        Some(input.choice.clone()),
+                    )),
+                    now,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- notifications ---------------------------------------------------
+
+    pub fn list_notifications(&self, limit: Option<u32>) -> Result<Vec<Notification>> {
+        self.store.notifications(limit.unwrap_or(100).min(1000))
+    }
+
+    // ---- relay -------------------------------------------------------------
+
+    /// Relay a memory-MCP call (not connected in this build).
+    pub async fn relay_memory(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if tool.trim().is_empty() {
+            return Err(CoreError::InvalidInput("tool name is empty".into()));
+        }
+        self.boundaries.memory.call(tool, arguments).await
+    }
+}
+
+fn dedup(mut tags: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.retain(|t| !t.is_empty() && seen.insert(t.clone()));
+    tags
+}
+
+fn missing_source(service: ExternalService, e: &CoreError) -> MissingSource {
+    MissingSource {
+        service,
+        kind: e.kind(),
+        detail: e.to_string(),
+    }
+}

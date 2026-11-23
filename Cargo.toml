@@ -1,0 +1,32 @@
+[package]
+name = "binone"
+version = "0.1.0"
+edition = "2021"
+description = "binone server core: storage, progression rules, service layer, scheduler"
+license = "MIT"
+
+[lib]
+name = "binone"
+path = "src/lib.rs"
+
+[[bin]]
+name = "binone-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+hex = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
