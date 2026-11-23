@@ -1,0 +1,296 @@
+//! The batch / dry-run operations through both entries (GraphQL and MCP)
+//! give the same result, and without a key nothing changes.
+
+use binone::boundary::Boundaries;
+use binone::config::Config;
+use binone::service::{ListFilter, Service};
+use binone::store::Store;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+struct Server {
+    base: String,
+    svc: Arc<Service>,
+}
+
+async fn start() -> Server {
+    let mut cfg = Config::default();
+    cfg.keys.allowed_ranges = vec!["127.0.0.1/32".into()];
+    let svc = Arc::new(
+        Service::new(
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(cfg),
+            Boundaries::unconnected(),
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = binone::api::router(svc.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    Server {
+        base: format!("http://{addr}"),
+        svc,
+    }
+}
+
+async fn get_key(s: &Server) -> String {
+    let v: Value = reqwest::Client::new()
+        .post(format!("{}/key", s.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["key"].as_str().unwrap().to_string()
+}
+
+async fn gql(s: &Server, key: &str, query: &str, vars: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("{}/graphql", s.base))
+        .bearer_auth(key)
+        .json(&json!({ "query": query, "variables": vars }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+struct Mcp {
+    url: String,
+    key: String,
+    session: Option<String>,
+    next_id: u64,
+}
+
+fn rpc_body(text: &str) -> Value {
+    for line in text.lines().filter_map(|l| l.strip_prefix("data:")) {
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            return v;
+        }
+    }
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+impl Mcp {
+    async fn open(s: &Server, key: &str) -> Mcp {
+        let mut m = Mcp {
+            url: format!("{}/mcp", s.base),
+            key: key.to_string(),
+            session: None,
+            next_id: 1,
+        };
+        m.send(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"test","version":"0"}}}),
+        )
+        .await;
+        m.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await;
+        m
+    }
+    async fn send(&mut self, body: Value) -> Value {
+        let mut rb = reqwest::Client::new()
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(sid) = &self.session {
+            rb = rb.header("mcp-session-id", sid);
+        }
+        let r = rb.send().await.unwrap();
+        assert!(r.status().is_success(), "status {}", r.status());
+        if let Some(sid) = r.headers().get("mcp-session-id") {
+            self.session = Some(sid.to_str().unwrap().to_string());
+        }
+        rpc_body(&r.text().await.unwrap())
+    }
+    async fn call(&mut self, tool: &str, args: Value) -> (bool, Value) {
+        self.next_id += 1;
+        let v = self
+            .send(
+                json!({"jsonrpc":"2.0","id":self.next_id,"method":"tools/call",
+                "params":{"name":tool,"arguments":args}}),
+            )
+            .await;
+        let res = &v["result"];
+        let text = res["content"][0]["text"].as_str().unwrap_or("null");
+        (
+            res["isError"].as_bool().unwrap_or(false),
+            serde_json::from_str(text).unwrap_or(Value::String(text.into())),
+        )
+    }
+}
+
+const SAVE: &str = "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version lane } }";
+const BATCH: &str = "mutation($items:[SubmitItemInput!]!){ submitRequests(items:$items){ ok results{ id ok code missing message } requests{ id lane version } } }";
+const CHECK: &str = "query($id:String!,$v:Int!){ checkSubmitRequest(id:$id, version:$v){ id ok code missing message } }";
+
+async fn mk(s: &Server, key: &str, title: &str, protocol: Option<&str>) -> (String, i64) {
+    let v = gql(
+        s,
+        key,
+        SAVE,
+        json!({"i":{"title":title,"project":"p","kind":"task","protocol":protocol}}),
+    )
+    .await;
+    let d = &v["data"]["saveDraft"];
+    (
+        d["id"].as_str().unwrap().into(),
+        d["version"].as_i64().unwrap(),
+    )
+}
+
+fn lanes(s: &Server) -> Vec<(String, i64)> {
+    let mut v: Vec<_> = s
+        .svc
+        .list_requests(&ListFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.lane.0, r.version.0))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let mut m = Mcp::open(&s, &key).await;
+    let (a, av) = mk(&s, &key, "a", Some("spec-driven")).await;
+    let (b, bv) = mk(&s, &key, "b", None).await;
+    let before = lanes(&s);
+
+    let items = json!([{"id":a,"version":av},{"id":b,"version":bv}]);
+    let g = gql(&s, &key, BATCH, json!({"items": items})).await;
+    let (err, mj) = m.call("submit_requests", json!({"items": items})).await;
+    assert!(!err, "{mj}");
+    let gd = &g["data"]["submitRequests"];
+    assert_eq!(gd["ok"], false, "{g}");
+    assert_eq!(gd["results"], mj["results"], "{g} vs {mj}");
+    assert_eq!(gd["results"][0]["ok"], true);
+    assert_eq!(gd["results"][1]["code"], "incomplete");
+    assert_eq!(gd["results"][1]["missing"], json!(["protocol"]));
+    assert_eq!(gd["requests"], json!([]));
+    assert_eq!(mj["requests"], json!([]));
+    assert_eq!(lanes(&s), before);
+
+    // dry run: same result from both entries, and no change
+    let gc = gql(&s, &key, CHECK, json!({"id": b, "v": bv})).await;
+    let (_, mc) = m
+        .call("check_submit_request", json!({"id": b, "version": bv}))
+        .await;
+    assert_eq!(gc["data"]["checkSubmitRequest"], mc, "{gc} vs {mc}");
+    assert_eq!(mc["code"], "incomplete");
+    let gc = gql(&s, &key, CHECK, json!({"id": a, "v": av + 1})).await;
+    assert_eq!(gc["data"]["checkSubmitRequest"]["code"], "version_conflict");
+    assert_eq!(lanes(&s), before);
+
+    // the single submit error carries the same code and missing list
+    let one = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane } }";
+    let g = gql(&s, &key, one, json!({"id": b, "v": bv})).await;
+    let ext = &g["errors"][0]["extensions"];
+    assert_eq!(ext["code"], "INVALID_INPUT");
+    assert_eq!(ext["reason"], "incomplete");
+    assert_eq!(ext["missing"], json!(["protocol"]));
+    let (err, e) = m
+        .call("submit_request", json!({"id": b, "version": bv}))
+        .await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "invalid_input");
+    assert_eq!(e["error"]["reason"], "incomplete");
+    assert_eq!(e["error"]["missing"], json!(["protocol"]));
+    assert_eq!(lanes(&s), before);
+}
+
+#[tokio::test]
+async fn both_entries_turn_all_drafts_into_todos() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let mut m = Mcp::open(&s, &key).await;
+    let (a, av) = mk(&s, &key, "a", Some("x")).await;
+    let (b, bv) = mk(&s, &key, "b", Some("x")).await;
+    let g = gql(
+        &s,
+        &key,
+        BATCH,
+        json!({"items":[{"id":a,"version":av},{"id":b,"version":bv}]}),
+    )
+    .await;
+    let gd = &g["data"]["submitRequests"];
+    assert_eq!(gd["ok"], true, "{g}");
+    assert_eq!(gd["requests"][0]["lane"], "todo");
+    assert_eq!(gd["requests"][1]["version"], bv + 1);
+    assert_eq!(
+        lanes(&s),
+        vec![("todo".into(), av + 1), ("todo".into(), bv + 1)]
+    );
+
+    // MCP, fresh drafts
+    let (c, cv) = mk(&s, &key, "c", Some("x")).await;
+    let (_, r) = m
+        .call("submit_requests", json!({"items":[{"id":c,"version":cv}]}))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["requests"][0]["lane"], "todo");
+
+    // list carries the version
+    let l = gql(&s, &key, "{ requests { id version lane } }", json!({})).await;
+    assert!(l["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["version"].as_i64().unwrap() >= 2));
+    let (_, ml) = m.call("list_requests", json!({})).await;
+    assert!(ml[0]["version"].is_i64(), "{ml}");
+
+    // a repeated id / empty list: INVALID_INPUT / invalid_input
+    let g = gql(&s, &key, BATCH, json!({"items":[]})).await;
+    assert_eq!(g["errors"][0]["extensions"]["code"], "INVALID_INPUT");
+    let (err, e) = m.call("submit_requests", json!({"items":[]})).await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "invalid_input");
+}
+
+#[tokio::test]
+async fn without_a_valid_key_nothing_changes() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let (a, av) = mk(&s, &key, "a", Some("x")).await;
+    let before = lanes(&s);
+    let c = reqwest::Client::new();
+    for k in [None, Some("bk_nope")] {
+        let mut r = c
+            .post(format!("{}/graphql", s.base))
+            .json(&json!({"query": BATCH, "variables": {"items":[{"id":a,"version":av}]}}));
+        if let Some(k) = k {
+            r = r.bearer_auth(k);
+        }
+        assert_eq!(r.send().await.unwrap().status(), 401);
+        let mut r = c
+            .post(format!("{}/mcp", s.base))
+            .header("accept", "application/json, text/event-stream")
+            .json(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"submit_requests","arguments":{"items":[{"id":a,"version":av}]}}}),
+            );
+        if let Some(k) = k {
+            r = r.bearer_auth(k);
+        }
+        assert_eq!(r.send().await.unwrap().status(), 401);
+    }
+    assert_eq!(lanes(&s), before);
+}

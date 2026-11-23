@@ -5,7 +5,7 @@
 
 use crate::boundary::{Artifact, Boundaries};
 use crate::config::{validate_lanes, Config};
-use crate::error::{CoreError, ErrorKind, ExternalService, Result};
+use crate::error::{CoreError, ErrorKind, ExternalService, RefusalCode, Result, SubmitRefusal};
 use crate::keys::ApiKey;
 use crate::model::*;
 use crate::progression::{allowed_operations, Operation};
@@ -95,6 +95,8 @@ pub struct ListFilter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestSummary {
     pub id: RequestId,
+    /// Optimistic-lock version at the time of the read.
+    pub version: Version,
     pub title: String,
     pub project: String,
     pub kind: String,
@@ -103,6 +105,65 @@ pub struct RequestSummary {
     pub lane: Lane,
     pub current_step: Option<String>,
     pub updated_ms: i64,
+}
+
+/// Result of the judgment "may this draft become a todo?" for one request.
+/// `code` / `missing` / `message` are only meaningful when `ok` is false.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitCheck {
+    pub id: String,
+    pub ok: bool,
+    pub code: Option<RefusalCode>,
+    pub missing: Vec<String>,
+    pub message: String,
+}
+
+impl SubmitCheck {
+    fn from_judgment(id: &RequestId, j: std::result::Result<(), SubmitRefusal>) -> Self {
+        match j {
+            Ok(()) => SubmitCheck {
+                id: id.as_str().to_string(),
+                ok: true,
+                code: None,
+                missing: vec![],
+                message: String::new(),
+            },
+            Err(r) => SubmitCheck {
+                id: id.as_str().to_string(),
+                ok: false,
+                code: Some(r.code),
+                missing: r.missing,
+                message: r.message,
+            },
+        }
+    }
+}
+
+/// Outcome of a batch submit. `ok` = every request became a todo (and
+/// `requests` holds their new state, in input order); otherwise nothing
+/// changed, `requests` is empty and `results` says why, per item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubmitBatch {
+    pub ok: bool,
+    pub results: Vec<SubmitCheck>,
+    pub requests: Vec<Request>,
+}
+
+impl SubmitBatch {
+    fn refused(
+        items: &[(RequestId, Version)],
+        judged: Vec<std::result::Result<Request, SubmitRefusal>>,
+    ) -> Self {
+        SubmitBatch {
+            ok: false,
+            results: items
+                .iter()
+                .zip(judged)
+                .map(|((id, _), j)| SubmitCheck::from_judgment(id, j.map(|_| ())))
+                .collect(),
+            requests: vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,35 +433,95 @@ impl Service {
         Ok(saved)
     }
 
-    /// draft -> todo. Requires the version the caller looked at and a
-    /// confirmed protocol.
-    pub fn submit_request(&self, id: &RequestId, version: Version) -> Result<Request> {
-        let cur = self.load(id)?;
-        self.ensure_allowed(&cur, Operation::SubmitRequest)?;
-        if cur.version != version {
-            return Err(CoreError::Conflict(format!(
-                "request {id} was changed (stored version {}, given {})",
-                cur.version.0, version.0
-            )));
+    /// The one judgment of "may this draft become a todo now?", shared by the
+    /// dry-run check, the batch and the single submit. Order: exists, is a
+    /// draft, version matches, fields complete (all missing fields are
+    /// listed). Reads only. `Err` is a storage failure; a refusal is `Ok(Err(..))`.
+    fn judge_submit(
+        &self,
+        id: &RequestId,
+        version: Version,
+    ) -> Result<std::result::Result<Request, SubmitRefusal>> {
+        let refuse = |code, missing: Vec<String>, message: String| {
+            Ok(Err(SubmitRefusal {
+                code,
+                missing,
+                message,
+            }))
+        };
+        let Some(cur) = self.store.get_request(id)? else {
+            return refuse(
+                RefusalCode::NotFound,
+                vec![],
+                format!("not found: request {id}"),
+            );
+        };
+        let waits = self.store.waits(&cur.id)?;
+        if !allowed_operations(&cur, &waits).contains(&Operation::SubmitRequest) {
+            return refuse(
+                RefusalCode::NotDraft,
+                vec![],
+                format!(
+                    "operation SubmitRequest is not allowed for request {} in lane {}",
+                    cur.id, cur.lane
+                ),
+            );
         }
+        if cur.version != version {
+            return refuse(
+                RefusalCode::VersionConflict,
+                vec![],
+                format!(
+                    "request {id} was changed (stored version {}, given {})",
+                    cur.version.0, version.0
+                ),
+            );
+        }
+        let mut missing = Vec::new();
         if cur.title.trim().is_empty() {
-            return Err(CoreError::InvalidInput("title is required".into()));
+            missing.push("title".to_string());
         }
         if cur.project.is_empty() {
-            return Err(CoreError::InvalidInput("project is required".into()));
+            missing.push("project".to_string());
         }
         if cur.protocol.as_deref().unwrap_or("").is_empty() {
-            return Err(CoreError::InvalidInput(
-                "protocol must be confirmed before todo".into(),
-            ));
+            missing.push("protocol".to_string());
         }
-        let now = now_ms();
-        let next = Request {
+        if !missing.is_empty() {
+            let msg = format!(
+                "request {id} cannot become a todo yet: missing {}",
+                missing.join(", ")
+            );
+            return refuse(RefusalCode::Incomplete, missing, msg);
+        }
+        Ok(Ok(cur))
+    }
+
+    fn todo_of(cur: &Request, now: i64) -> Request {
+        Request {
             lane: Lane::new(Lane::TODO),
             version: Version(cur.version.0 + 1),
             updated_ms: now.max(cur.updated_ms),
-            ..cur
+            ..cur.clone()
+        }
+    }
+
+    /// Dry run of `submit_request`: changes nothing.
+    pub fn check_submit(&self, id: &RequestId, version: Version) -> Result<SubmitCheck> {
+        Ok(SubmitCheck::from_judgment(
+            id,
+            self.judge_submit(id, version)?.map(|_| ()),
+        ))
+    }
+
+    /// draft -> todo. Requires the version the caller looked at and a
+    /// confirmed protocol.
+    pub fn submit_request(&self, id: &RequestId, version: Version) -> Result<Request> {
+        let cur = match self.judge_submit(id, version)? {
+            Ok(cur) => cur,
+            Err(refusal) => return Err(CoreError::SubmitRefused(refusal)),
         };
+        let next = Self::todo_of(&cur, now_ms());
         if !self.store.update_request_cas(
             &next,
             version,
@@ -409,6 +530,67 @@ impl Service {
             return Err(CoreError::Conflict(format!("request {id} was changed")));
         }
         Ok(next)
+    }
+
+    /// Turn several drafts into todos all together or not at all. Only when
+    /// every item passes the same judgment as `submit_request` are they
+    /// written, in one transaction (one `register` action per request). If any
+    /// item is refused, nothing changes and the per-item results come back.
+    /// Empty input and repeated ids are invalid input.
+    pub fn submit_requests(&self, items: &[(RequestId, Version)]) -> Result<SubmitBatch> {
+        if items.is_empty() {
+            return Err(CoreError::InvalidInput("items must not be empty".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (id, _) in items {
+            if !seen.insert(id.as_str()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "request {id} is listed more than once"
+                )));
+            }
+        }
+        let judge_all = || -> Result<Vec<std::result::Result<Request, SubmitRefusal>>> {
+            items
+                .iter()
+                .map(|(id, v)| self.judge_submit(id, *v))
+                .collect()
+        };
+        let judged = judge_all()?;
+        if judged.iter().any(|j| j.is_err()) {
+            return Ok(SubmitBatch::refused(items, judged));
+        }
+        let now = now_ms();
+        let writes: Vec<_> = judged
+            .iter()
+            .zip(items)
+            .map(|(j, (_, v))| {
+                let cur = j.as_ref().expect("checked above");
+                (
+                    Self::todo_of(cur, now),
+                    *v,
+                    (ActionKind::Register, None, None),
+                )
+            })
+            .collect();
+        if self.store.update_requests_cas_all(&writes)? {
+            return Ok(SubmitBatch {
+                ok: true,
+                results: items
+                    .iter()
+                    .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
+                    .collect(),
+                requests: writes.into_iter().map(|(r, _, _)| r).collect(),
+            });
+        }
+        // Something changed between the judgment and the write; nothing was
+        // written. Report why, per item.
+        let again = judge_all()?;
+        if again.iter().any(|j| j.is_err()) {
+            return Ok(SubmitBatch::refused(items, again));
+        }
+        Err(CoreError::Conflict(
+            "requests were changed while submitting; nothing was changed".into(),
+        ))
     }
 
     pub fn list_requests(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
@@ -444,6 +626,7 @@ impl Service {
                     .map(|s| s.key);
                 Ok(RequestSummary {
                     id: r.id,
+                    version: r.version,
                     title: r.title,
                     project: r.project,
                     kind: r.kind,

@@ -9,7 +9,7 @@ use crate::model::{Notification, Wait};
 use crate::model::{QuestionId, Request, RequestId, Version};
 use crate::service::{
     AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestDetail, RequestSummary,
-    SaveDraft, Service, SettingsView, SortOrder,
+    SaveDraft, Service, SettingsView, SortOrder, SubmitBatch, SubmitCheck,
 };
 use async_graphql::{
     Context, EmptySubscription, ErrorExtensions, InputObject, Json, Object, Result, Schema,
@@ -40,7 +40,13 @@ fn gql_err(e: CoreError) -> async_graphql::Error {
     } else {
         e.to_string()
     };
-    async_graphql::Error::new(msg).extend_with(|_, ext| ext.set("code", code))
+    async_graphql::Error::new(msg).extend_with(|_, ext| {
+        ext.set("code", code);
+        if let CoreError::SubmitRefused(r) = &e {
+            ext.set("reason", r.code.as_str());
+            ext.set("missing", r.missing.clone());
+        }
+    })
 }
 
 fn svc<'a>(ctx: &Context<'a>) -> Result<&'a Arc<Service>> {
@@ -91,6 +97,8 @@ impl From<Request> for GqlRequest {
 #[derive(SimpleObject)]
 pub struct GqlSummary {
     pub id: String,
+    /// Optimistic-lock version at read time; send it back to `submitRequest(s)`.
+    pub version: i64,
     pub title: String,
     pub project: String,
     pub kind: String,
@@ -105,6 +113,7 @@ impl From<RequestSummary> for GqlSummary {
     fn from(r: RequestSummary) -> Self {
         Self {
             id: r.id.as_str().to_string(),
+            version: r.version.0,
             title: r.title,
             project: r.project,
             kind: r.kind,
@@ -133,6 +142,59 @@ pub struct SaveDraftInput {
     pub tags: Vec<String>,
     pub protocol: Option<String>,
     pub change: Option<String>,
+}
+
+/// Verdict "may this draft become a todo now?" for one request.
+#[derive(SimpleObject)]
+pub struct GqlSubmitCheck {
+    pub id: String,
+    pub ok: bool,
+    /// null when `ok`; else `not_found` | `not_draft` | `version_conflict` | `incomplete`.
+    pub code: Option<String>,
+    /// Names of missing fields (`title`, `project`, `protocol`) when `code` is `incomplete`.
+    pub missing: Vec<String>,
+    /// Human-readable sentence; empty when `ok`.
+    pub message: String,
+}
+
+impl From<SubmitCheck> for GqlSubmitCheck {
+    fn from(c: SubmitCheck) -> Self {
+        Self {
+            id: c.id,
+            ok: c.ok,
+            code: c.code.map(|c| c.as_str().to_string()),
+            missing: c.missing,
+            message: c.message,
+        }
+    }
+}
+
+/// Outcome of `submitRequests`: refusal is data, not a GraphQL error.
+#[derive(SimpleObject)]
+pub struct GqlSubmitBatch {
+    /// true = every request became a todo; false = nothing changed.
+    pub ok: bool,
+    /// One entry per input item, in input order.
+    pub results: Vec<GqlSubmitCheck>,
+    /// New state of the requests (input order) when `ok`; empty otherwise.
+    pub requests: Vec<GqlRequest>,
+}
+
+impl From<SubmitBatch> for GqlSubmitBatch {
+    fn from(b: SubmitBatch) -> Self {
+        Self {
+            ok: b.ok,
+            results: b.results.into_iter().map(Into::into).collect(),
+            requests: b.requests.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(InputObject)]
+pub struct SubmitItemInput {
+    pub id: String,
+    /// The version read with the request.
+    pub version: i64,
 }
 
 #[derive(InputObject, Default)]
@@ -187,6 +249,20 @@ impl Query {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    /// Dry run of `submitRequest`: can this draft become a todo now? Changes
+    /// nothing. A refusal is returned as data (`ok: false`, `code`, `missing`).
+    async fn check_submit_request(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        version: i64,
+    ) -> Result<GqlSubmitCheck> {
+        svc(ctx)?
+            .check_submit(&RequestId::new(id), Version(version))
+            .map(Into::into)
+            .map_err(gql_err)
     }
 
     /// One request. Information from unreachable sources is omitted, not
@@ -286,6 +362,24 @@ impl Mutation {
     ) -> Result<GqlRequest> {
         svc(ctx)?
             .submit_request(&RequestId::new(id), Version(version))
+            .map(Into::into)
+            .map_err(gql_err)
+    }
+
+    /// Turn several drafts into todos all together or not at all (one
+    /// transaction). If any item is refused nothing changes and `results`
+    /// tells why per item. Empty list / repeated id = INVALID_INPUT.
+    async fn submit_requests(
+        &self,
+        ctx: &Context<'_>,
+        items: Vec<SubmitItemInput>,
+    ) -> Result<GqlSubmitBatch> {
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|i| (RequestId::new(i.id), Version(i.version)))
+            .collect();
+        svc(ctx)?
+            .submit_requests(&items)
             .map(Into::into)
             .map_err(gql_err)
     }

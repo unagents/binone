@@ -66,8 +66,58 @@ pub enum ErrorKind {
     Internal,
 }
 
+/// Why a draft cannot become a todo. One vocabulary for the dry-run check, the
+/// batch result and the error of a single submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCode {
+    NotFound,
+    /// The request is not in the draft lane.
+    NotDraft,
+    /// The given version is not the stored one.
+    VersionConflict,
+    /// Required fields are missing (see `missing`).
+    Incomplete,
+}
+
+impl RefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefusalCode::NotFound => "not_found",
+            RefusalCode::NotDraft => "not_draft",
+            RefusalCode::VersionConflict => "version_conflict",
+            RefusalCode::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// A refusal to turn a draft into a todo: machine part (`code`, `missing`)
+/// and human part (`message`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitRefusal {
+    pub code: RefusalCode,
+    /// Names of the missing fields (`title`, `project`, `protocol`); empty
+    /// unless `code` is `incomplete`.
+    pub missing: Vec<String>,
+    pub message: String,
+}
+
+impl SubmitRefusal {
+    /// The coarse kind this refusal maps to (so existing error codes stay).
+    pub fn kind(&self) -> ErrorKind {
+        match self.code {
+            RefusalCode::NotFound => ErrorKind::NotFound,
+            RefusalCode::NotDraft | RefusalCode::VersionConflict => ErrorKind::Conflict,
+            RefusalCode::Incomplete => ErrorKind::InvalidInput,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
+    /// A draft cannot become a todo; carries the machine-readable reason.
+    #[error("{}", .0.message)]
+    SubmitRefused(SubmitRefusal),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("not found: {0}")]
@@ -93,6 +143,7 @@ pub enum CoreError {
 impl CoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
+            CoreError::SubmitRefused(r) => r.kind(),
             CoreError::InvalidInput(_) => ErrorKind::InvalidInput,
             CoreError::NotFound(_) => ErrorKind::NotFound,
             CoreError::Conflict(_) => ErrorKind::Conflict,

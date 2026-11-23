@@ -125,6 +125,14 @@ fn question_from_row(r: &Row<'_>) -> rusqlite::Result<Question> {
     })
 }
 
+/// One update of a batch: the new row, the version it must still have in the
+/// store, and the user action (kind, step, detail) recorded with it.
+pub type CasWrite = (
+    Request,
+    Version,
+    (ActionKind, Option<String>, Option<String>),
+);
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
@@ -234,6 +242,43 @@ impl Store {
         }
         tx.commit()?;
         Ok(n == 1)
+    }
+
+    /// Apply several compare-and-set updates (`CasWrite`), each with its own user action,
+    /// in ONE transaction. If any row no longer has its expected version,
+    /// nothing is written and `false` is returned.
+    pub fn update_requests_cas_all(&self, items: &[CasWrite]) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for (next, expected, (kind, step, detail)) in items {
+            let n = tx.execute(
+                "UPDATE requests SET title=?2,project=?3,kind=?4,tags=?5,protocol=?6,change_ref=?7,
+                 lane=?8,body=?9,version=?10,updated_ms=?11 WHERE id=?1 AND version=?12",
+                params![
+                    next.id.0,
+                    next.title,
+                    next.project,
+                    next.kind,
+                    serde_json::to_string(&next.tags)?,
+                    next.protocol,
+                    next.change_ref,
+                    next.lane.0,
+                    next.body,
+                    next.version.0,
+                    next.updated_ms,
+                    expected.0
+                ],
+            )?;
+            if n != 1 {
+                return Ok(false); // dropping `tx` rolls everything back
+            }
+            tx.execute(
+                "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
+                params![next.id.0, step, kind.as_str(), detail, next.updated_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     // ---- steps ----------------------------------------------------------

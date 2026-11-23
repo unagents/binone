@@ -71,7 +71,12 @@ fn fail(e: CoreError) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "internal".into());
-    err_text(&code, &message)
+    let mut v = serde_json::json!({ "error": { "code": code, "message": message } });
+    if let CoreError::SubmitRefused(r) = &e {
+        v["error"]["reason"] = r.code.as_str().into();
+        v["error"]["missing"] = serde_json::json!(r.missing);
+    }
+    v.to_string()
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -97,6 +102,18 @@ pub struct SaveDraftArgs {
 pub struct IdVersionArgs {
     pub id: String,
     pub version: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitItemArgs {
+    pub id: String,
+    /// The version read with the request.
+    pub version: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitManyArgs {
+    pub items: Vec<SubmitItemArgs>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -208,6 +225,34 @@ impl BinoneMcp {
             .submit_request(&RequestId::new(a.id), Version(a.version))
             .map_err(fail)?;
         ok(&r)
+    }
+
+    #[tool(
+        description = "Dry run of submit_request: can this draft become a todo now? Changes nothing. Returns {id, ok, code, missing, message}; code is null | not_found | not_draft | version_conflict | incomplete."
+    )]
+    async fn check_submit_request(
+        &self,
+        Parameters(a): Parameters<IdVersionArgs>,
+    ) -> Result<String, String> {
+        ok(&self
+            .svc
+            .check_submit(&RequestId::new(a.id), Version(a.version))
+            .map_err(fail)?)
+    }
+
+    #[tool(
+        description = "Turn several drafts into todos all together or not at all (one transaction). If any item is refused nothing changes; the result {ok, results, requests} says why per item. Empty items or a repeated id is invalid_input."
+    )]
+    async fn submit_requests(
+        &self,
+        Parameters(a): Parameters<SubmitManyArgs>,
+    ) -> Result<String, String> {
+        let items: Vec<_> = a
+            .items
+            .into_iter()
+            .map(|i| (RequestId::new(i.id), Version(i.version)))
+            .collect();
+        ok(&self.svc.submit_requests(&items).map_err(fail)?)
     }
 
     #[tool(
