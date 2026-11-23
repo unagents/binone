@@ -10,16 +10,33 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
-use crate::config::{Launch, OpenspecConfig, PIN_MARKER, PINNED_COMMIT, PINNED_NODE_MIN};
+use crate::config::{Launch, OpenspecConfig, PINNED_COMMIT, PINNED_NODE_MIN, PIN_MARKER};
 use crate::error::{OpenspecError, UnavailableReason};
 
 /// The only variables of binone's own environment the child gets (no secrets: nothing like API keys).
 pub const PASS_ENV: [&str; 22] = [
-    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ",
-    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
 ];
 
 pub struct ChildProcess {
@@ -39,7 +56,10 @@ impl ChildProcess {
                 let script = package_dir.join("bin").join("openspec-mcp.mjs");
                 (
                     node.clone(),
-                    vec![script.display().to_string(), format!("--data-dir={}", cfg.data_dir.display())],
+                    vec![
+                        script.display().to_string(),
+                        format!("--data-dir={}", cfg.data_dir.display()),
+                    ],
                     Some(package_dir.clone()),
                 )
             }
@@ -49,9 +69,12 @@ impl ChildProcess {
             Some(p) => p,
             None => free_port(&cfg.host).await?,
         };
-        let addr: SocketAddr = format!("{}:{}", cfg.host, port)
-            .parse()
-            .map_err(|e| OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("bad host/port: {e}")))?;
+        let addr: SocketAddr = format!("{}:{}", cfg.host, port).parse().map_err(|e| {
+            OpenspecError::unavailable(
+                UnavailableReason::SpawnFailed,
+                format!("bad host/port: {e}"),
+            )
+        })?;
 
         let reaper = match &cfg.reaper {
             Some(p) => p.clone(),
@@ -88,13 +111,21 @@ impl ChildProcess {
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| {
-            OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("{}: {e}", reaper.display()))
+            OpenspecError::unavailable(
+                UnavailableReason::SpawnFailed,
+                format!("{}: {e}", reaper.display()),
+            )
         })?;
         let pid = child.id().unwrap_or(0);
         forward_output(&mut child);
 
         let stdin = child.stdin.take();
-        let mut this = Self { child, stdin, pid, addr };
+        let mut this = Self {
+            child,
+            stdin,
+            pid,
+            addr,
+        };
         if let Err(e) = this.wait_ready(cfg.ready_timeout).await {
             this.stop().await;
             return Err(e);
@@ -141,7 +172,10 @@ impl ChildProcess {
     /// Falls back to killing the sidecar's group if it does not exit. Always reaps.
     pub async fn stop(&mut self) {
         self.stdin.take();
-        if tokio::time::timeout(Duration::from_secs(6), self.child.wait()).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(6), self.child.wait())
+            .await
+            .is_err()
+        {
             signal_group(self.pid, libc::SIGKILL);
             let _ = self.child.kill().await;
         }
@@ -179,24 +213,42 @@ fn forward_output(child: &mut Child) {
 async fn free_port(host: &str) -> Result<u16, OpenspecError> {
     let l = tokio::net::TcpListener::bind((host, 0))
         .await
-        .map_err(|e| OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("no free port: {e}")))?;
-    l.local_addr()
-        .map(|a| a.port())
-        .map_err(|e| OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("no free port: {e}")))
+        .map_err(|e| {
+            OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("no free port: {e}"))
+        })?;
+    l.local_addr().map(|a| a.port()).map_err(|e| {
+        OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("no free port: {e}"))
+    })
 }
 
-async fn preflight(node: &std::path::Path, package_dir: &std::path::Path) -> Result<(), OpenspecError> {
-    let out = Command::new(node).arg("--version").output().await.map_err(|e| {
-        OpenspecError::unavailable(UnavailableReason::NodeMissing, format!("{}: {e}", node.display()))
-    })?;
+async fn preflight(
+    node: &std::path::Path,
+    package_dir: &std::path::Path,
+) -> Result<(), OpenspecError> {
+    let out = Command::new(node)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|e| {
+            OpenspecError::unavailable(
+                UnavailableReason::NodeMissing,
+                format!("{}: {e}", node.display()),
+            )
+        })?;
     let text = String::from_utf8_lossy(&out.stdout);
     let major = parse_node_major(&text).ok_or_else(|| {
-        OpenspecError::unavailable(UnavailableReason::NodeMissing, format!("unreadable node version: {text:?}"))
+        OpenspecError::unavailable(
+            UnavailableReason::NodeMissing,
+            format!("unreadable node version: {text:?}"),
+        )
     })?;
     if major < PINNED_NODE_MIN {
         return Err(OpenspecError::unavailable(
             UnavailableReason::NodeTooOld,
-            format!("node {} found, openspec-mcp needs >= {PINNED_NODE_MIN}", text.trim()),
+            format!(
+                "node {} found, openspec-mcp needs >= {PINNED_NODE_MIN}",
+                text.trim()
+            ),
         ));
     }
     let marker = package_dir.join(PIN_MARKER);
@@ -204,11 +256,18 @@ async fn preflight(node: &std::path::Path, package_dir: &std::path::Path) -> Res
         Ok(c) if c.trim() == PINNED_COMMIT => verify_checkout(package_dir),
         Ok(c) => Err(OpenspecError::unavailable(
             UnavailableReason::PinMismatch,
-            format!("{} is {}, binone pins {PINNED_COMMIT}", package_dir.display(), c.trim()),
+            format!(
+                "{} is {}, binone pins {PINNED_COMMIT}",
+                package_dir.display(),
+                c.trim()
+            ),
         )),
         Err(e) => Err(OpenspecError::unavailable(
             UnavailableReason::PinMismatch,
-            format!("{}: {e} (run scripts/fetch-openspec-mcp.sh)", marker.display()),
+            format!(
+                "{}: {e} (run scripts/fetch-openspec-mcp.sh)",
+                marker.display()
+            ),
         )),
     }
 }
@@ -223,14 +282,23 @@ fn verify_checkout(package_dir: &std::path::Path) -> Result<(), OpenspecError> {
         .arg(package_dir)
         .args(["rev-parse", "HEAD"])
         .output()
-        .map_err(|e| OpenspecError::unavailable(UnavailableReason::PinMismatch, format!("git rev-parse: {e}")))?;
+        .map_err(|e| {
+            OpenspecError::unavailable(
+                UnavailableReason::PinMismatch,
+                format!("git rev-parse: {e}"),
+            )
+        })?;
     let head = String::from_utf8_lossy(&out.stdout);
     if out.status.success() && head.trim() == PINNED_COMMIT {
         Ok(())
     } else {
         Err(OpenspecError::unavailable(
             UnavailableReason::PinMismatch,
-            format!("{} HEAD is {:?}, binone pins {PINNED_COMMIT}", package_dir.display(), head.trim()),
+            format!(
+                "{} HEAD is {:?}, binone pins {PINNED_COMMIT}",
+                package_dir.display(),
+                head.trim()
+            ),
         ))
     }
 }

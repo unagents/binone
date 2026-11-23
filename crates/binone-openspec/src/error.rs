@@ -29,18 +29,27 @@ pub enum UnavailableReason {
 pub enum OpenspecError {
     /// The child could not be started, or it is gone. The rest of binone keeps working.
     #[error("openspec-mcp unavailable ({reason:?}): {detail}")]
-    Unavailable { reason: UnavailableReason, detail: String },
+    Unavailable {
+        reason: UnavailableReason,
+        detail: String,
+    },
     /// The child answered, and the tool reported a failure (the openspec CLI failed).
     #[error("openspec-mcp tool failed: {0}")]
     ToolFailed(String),
     /// The operation needs something openspec-mcp does not have (yet).
     #[error("openspec-mcp does not support `{operation}`: missing {missing}")]
-    Unsupported { operation: &'static str, missing: &'static str },
+    Unsupported {
+        operation: &'static str,
+        missing: &'static str,
+    },
 }
 
 impl OpenspecError {
     pub(crate) fn unavailable(reason: UnavailableReason, detail: impl Into<String>) -> Self {
-        Self::Unavailable { reason, detail: detail.into() }
+        Self::Unavailable {
+            reason,
+            detail: detail.into(),
+        }
     }
 
     /// Stable kind string for the callers (GraphQL / MCP error codes).

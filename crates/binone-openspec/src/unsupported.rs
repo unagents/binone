@@ -56,7 +56,10 @@ impl Operation {
     }
 
     pub fn error(self) -> OpenspecError {
-        OpenspecError::Unsupported { operation: self.name(), missing: self.missing() }
+        OpenspecError::Unsupported {
+            operation: self.name(),
+            missing: self.missing(),
+        }
     }
 }
 

@@ -8,17 +8,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use binone_openspec::{
-    OpenspecConfig, OpenspecError, OpenspecService, ServiceStatus, UnavailableReason, UNSUPPORTED_OPERATIONS,
+    OpenspecConfig, OpenspecError, OpenspecService, ServiceStatus, UnavailableReason,
+    UNSUPPORTED_OPERATIONS,
 };
 
 /// Examples are built by `cargo test` into target/<profile>/examples.
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().join("examples").join(name)
+    exe.parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join(name)
 }
 
 fn cfg(args: &[&str]) -> OpenspecConfig {
-    let mut c = OpenspecConfig::custom(example("mock-openspec"), args.iter().map(|s| s.to_string()).collect(), std::env::temp_dir());
+    let mut c = OpenspecConfig::custom(
+        example("mock-openspec"),
+        args.iter().map(|s| s.to_string()).collect(),
+        std::env::temp_dir(),
+    );
     c.reaper = Some(PathBuf::from(env!("CARGO_BIN_EXE_openspec-reaper")));
     c.ready_timeout = Duration::from_secs(10);
     c.restart_backoff = Duration::from_secs(3600); // tests that want a restart set ZERO
@@ -71,13 +81,31 @@ async fn h_child_starts_and_tools_work() {
     svc.start().await.unwrap();
     assert!(alive(pid_of(svc.status().await)));
 
-    assert_eq!(svc.new_change(&["add-login", "--description", "x"]).await.unwrap().text, "created add-login");
-    assert_eq!(svc.list(&["--json"]).await.unwrap().text, "store=default changes=add-login");
-    assert_eq!(svc.status_of(&["--change", "add-login"]).await.unwrap().text, "status args=[\"--change\", \"add-login\"]");
+    assert_eq!(
+        svc.new_change(&["add-login", "--description", "x"])
+            .await
+            .unwrap()
+            .text,
+        "created add-login"
+    );
+    assert_eq!(
+        svc.list(&["--json"]).await.unwrap().text,
+        "store=default changes=add-login"
+    );
+    assert_eq!(
+        svc.status_of(&["--change", "add-login"])
+            .await
+            .unwrap()
+            .text,
+        "status args=[\"--change\", \"add-login\"]"
+    );
 
     // A CLI failure is ToolFailed, not an empty success.
     let err = svc.new_change(&["add-login"]).await.unwrap_err();
-    assert!(matches!(err, OpenspecError::ToolFailed(ref m) if m.contains("already exists")), "{err:?}");
+    assert!(
+        matches!(err, OpenspecError::ToolFailed(ref m) if m.contains("already exists")),
+        "{err:?}"
+    );
     svc.shutdown().await;
 }
 
@@ -115,7 +143,10 @@ async fn i_cannot_start_is_distinguishable() {
     assert_eq!(err.kind(), "external_unavailable");
     assert!(matches!(svc.status().await, ServiceStatus::Failed(_)));
     // Within the backoff the recorded error is returned without another start.
-    assert_eq!(reason(&svc.list(&[]).await.unwrap_err()), UnavailableReason::ExitedEarly);
+    assert_eq!(
+        reason(&svc.list(&[]).await.unwrap_err()),
+        UnavailableReason::ExitedEarly
+    );
 
     // Alive but never listens.
     let mut c = cfg(&["--never-listen"]);
@@ -139,7 +170,15 @@ async fn i_cannot_start_is_distinguishable() {
     // The real launch on this host: node 22 < 24 (or a missing build) is reported, not hidden.
     let c = OpenspecConfig::pinned("node", "/nonexistent/openspec-mcp", std::env::temp_dir());
     let err = OpenspecService::new(c).start().await.unwrap_err();
-    assert!(matches!(reason(&err), UnavailableReason::NodeTooOld | UnavailableReason::NodeMissing | UnavailableReason::PinMismatch), "{err:?}");
+    assert!(
+        matches!(
+            reason(&err),
+            UnavailableReason::NodeTooOld
+                | UnavailableReason::NodeMissing
+                | UnavailableReason::PinMismatch
+        ),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -154,7 +193,10 @@ async fn i_crash_mid_call_is_crashed_and_restarts_after_backoff() {
     assert_eq!(reason(&err), UnavailableReason::Crashed, "{err:?}");
     assert!(gone(pid).await);
     // Within the backoff: the same error, no restart.
-    assert_eq!(reason(&svc.list(&[]).await.unwrap_err()), UnavailableReason::Crashed);
+    assert_eq!(
+        reason(&svc.list(&[]).await.unwrap_err()),
+        UnavailableReason::Crashed
+    );
     assert!(matches!(svc.status().await, ServiceStatus::Failed(_)));
 
     let mut c = cfg(&[]);
@@ -162,7 +204,10 @@ async fn i_crash_mid_call_is_crashed_and_restarts_after_backoff() {
     let svc = OpenspecService::new(c);
     svc.start().await.unwrap();
     let pid = pid_of(svc.status().await);
-    assert_eq!(reason(&svc.new_change(&["die"]).await.unwrap_err()), UnavailableReason::Crashed);
+    assert_eq!(
+        reason(&svc.new_change(&["die"]).await.unwrap_err()),
+        UnavailableReason::Crashed
+    );
     // No backoff: the next call starts a new child.
     assert_eq!(svc.list(&[]).await.unwrap().text, "store=default changes=");
     assert_ne!(pid_of(svc.status().await), pid);
@@ -209,10 +254,20 @@ async fn m2_status_and_other_calls_are_not_stuck_while_starting() {
     assert_eq!(svc.status().await, ServiceStatus::Starting);
     let err = svc.list(&[]).await.unwrap_err();
     assert_eq!(reason(&err), UnavailableReason::Starting, "{err:?}");
-    assert_eq!(reason(&svc.start().await.unwrap_err()), UnavailableReason::Starting);
-    assert!(t.elapsed() < Duration::from_millis(1000), "blocked by the start: {:?}", t.elapsed());
+    assert_eq!(
+        reason(&svc.start().await.unwrap_err()),
+        UnavailableReason::Starting
+    );
+    assert!(
+        t.elapsed() < Duration::from_millis(1000),
+        "blocked by the start: {:?}",
+        t.elapsed()
+    );
     // The first call finishes normally.
-    assert_eq!(starter.await.unwrap().unwrap().text, "store=default changes=");
+    assert_eq!(
+        starter.await.unwrap().unwrap().text,
+        "store=default changes="
+    );
     svc.shutdown().await;
 }
 
@@ -262,7 +317,11 @@ async fn h1_cancelled_start_does_not_leave_the_service_in_starting() {
 #[tokio::test]
 async fn h1_cancelled_start_call_via_timeout_and_start_api() {
     let svc = OpenspecService::new(cfg(&["--listen-after-ms=1500"]));
-    assert!(tokio::time::timeout(Duration::from_millis(300), svc.start()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), svc.start())
+            .await
+            .is_err()
+    );
     assert_eq!(svc.status().await, ServiceStatus::NotStarted);
     svc.start().await.unwrap();
     assert!(matches!(svc.status().await, ServiceStatus::Running { .. }));
@@ -287,8 +346,13 @@ async fn l_a_proxy_and_cert_variables_are_passed_but_secrets_are_not() {
     let svc = OpenspecService::new(cfg(&[]));
     svc.start().await.unwrap();
     let pid = pid_of(svc.status().await);
-    let env = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/environ")).unwrap()).into_owned();
-    assert!(env.contains("HTTPS_PROXY=http://proxy.invalid:3128") && env.contains("NODE_EXTRA_CA_CERTS=/etc/ssl/ca.pem"), "{env}");
+    let env = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/environ")).unwrap())
+        .into_owned();
+    assert!(
+        env.contains("HTTPS_PROXY=http://proxy.invalid:3128")
+            && env.contains("NODE_EXTRA_CA_CERTS=/etc/ssl/ca.pem"),
+        "{env}"
+    );
     assert!(!env.contains("BINONE_API_KEY"), "{env}");
     svc.shutdown().await;
 }
@@ -309,7 +373,9 @@ async fn unsupported_operations_are_distinct_errors() {
     for op in UNSUPPORTED_OPERATIONS {
         let err = svc.unsupported(op).unwrap_err();
         assert_eq!(err.kind(), "unsupported_by_openspec_mcp");
-        assert!(matches!(err, OpenspecError::Unsupported { operation, .. } if operation == op.name()));
+        assert!(
+            matches!(err, OpenspecError::Unsupported { operation, .. } if operation == op.name())
+        );
         assert!(!op.missing().is_empty());
     }
     // It does not even need the child.
@@ -351,8 +417,13 @@ async fn j_host_killed_leaves_no_child_and_no_grandchild() {
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(host.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let pids: Vec<u32> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
+    BufReader::new(host.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pids: Vec<u32> = line
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
     let (child, g) = (pids[0], pids[1]);
     assert!(alive(child) && alive(g));
     host.kill().unwrap(); // SIGKILL: no cleanup code runs in the host
@@ -363,7 +434,12 @@ async fn j_host_killed_leaves_no_child_and_no_grandchild() {
 
 #[test]
 fn pin_file_matches_the_constant() {
-    let pin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openspec-mcp.pin")).unwrap();
-    assert!(pin.lines().any(|l| l == format!("commit={}", binone_openspec::PINNED_COMMIT)));
-    assert!(pin.lines().any(|l| l == format!("node_min={}", binone_openspec::PINNED_NODE_MIN)));
+    let pin =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openspec-mcp.pin")).unwrap();
+    assert!(pin
+        .lines()
+        .any(|l| l == format!("commit={}", binone_openspec::PINNED_COMMIT)));
+    assert!(pin
+        .lines()
+        .any(|l| l == format!("node_min={}", binone_openspec::PINNED_NODE_MIN)));
 }

@@ -38,14 +38,23 @@ impl Mock {
         format!("store={} changes={}", a.store, c.join(","))
     }
 
+    #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)] // the MCP tool is named `new`
     #[tool(description = "new change")]
     fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
-        let name = a.args.unwrap_or_default().into_iter().next().ok_or("change name required")?;
+        let name = a
+            .args
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .ok_or("change name required")?;
         if name == "die" {
             std::process::exit(9);
         }
         if name == "spawn-grandchild" {
-            let g = std::process::Command::new("sleep").arg("600").spawn().map_err(|e| e.to_string())?;
+            let g = std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .map_err(|e| e.to_string())?;
             return Ok(format!("grandchild={}", g.id()));
         }
         let mut c = self.changes.lock().unwrap();
@@ -82,18 +91,28 @@ async fn main() {
     if args.iter().any(|a| a == "--never-listen") {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
-    if let Some(ms) = args.iter().find_map(|a| a.strip_prefix("--listen-after-ms=")) {
+    if let Some(ms) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--listen-after-ms="))
+    {
         tokio::time::sleep(Duration::from_millis(ms.parse().expect("ms"))).await;
     }
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port = std::env::var("PORT").expect("PORT");
     let changes = Arc::new(Mutex::new(Vec::new()));
     let service: StreamableHttpService<Mock, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(Mock { changes: changes.clone(), tool_router: Mock::tool_router() }),
+        move || {
+            Ok(Mock {
+                changes: changes.clone(),
+                tool_router: Mock::tool_router(),
+            })
+        },
         Default::default(),
         StreamableHttpServerConfig::default(),
     );
     let router = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await.expect("bind");
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
+        .await
+        .expect("bind");
     axum::serve(listener, router).await.expect("serve");
 }

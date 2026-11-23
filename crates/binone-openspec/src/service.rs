@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, ClientConfig, InitializeRequestParams, ProtocolVersion};
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
-use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
@@ -26,7 +28,9 @@ pub struct ToolOutput {
 pub enum ServiceStatus {
     NotStarted,
     Starting,
-    Running { pid: u32 },
+    Running {
+        pid: u32,
+    },
     Failed(OpenspecError),
     /// `shutdown()` was called.
     Stopped,
@@ -40,12 +44,16 @@ struct Running {
     client: Client,
 }
 
+#[allow(clippy::large_enum_variant)] // one value per service; boxing buys nothing
 enum State {
     NotStarted,
     /// A start is running outside the lock; other callers get `Starting` at once.
     Starting,
     Running(Running),
-    Failed { error: OpenspecError, at: Instant },
+    Failed {
+        error: OpenspecError,
+        at: Instant,
+    },
     Stopped,
 }
 
@@ -66,7 +74,11 @@ fn shut_down() -> OpenspecError {
 
 impl OpenspecService {
     pub fn new(cfg: OpenspecConfig) -> Self {
-        Self { cfg, state: Mutex::new(State::NotStarted), next_gen: 1.into() }
+        Self {
+            cfg,
+            state: Mutex::new(State::NotStarted),
+            next_gen: 1.into(),
+        }
     }
 
     /// Start the child and connect. A failure is recorded (see `status`) and returned;
@@ -131,7 +143,9 @@ impl OpenspecService {
     async fn call(&self, tool: &'static str, args: &[&str]) -> Result<ToolOutput, OpenspecError> {
         let (peer, gen) = self.acquire().await?;
         let arguments = json!({ "store": self.cfg.store, "args": args });
-        let Value::Object(arguments) = arguments else { unreachable!() };
+        let Value::Object(arguments) = arguments else {
+            unreachable!()
+        };
         let request = peer.call_tool(CallToolRequestParams::new(tool).with_arguments(arguments));
 
         // The transport can keep a call waiting after the child is gone (it retries the
@@ -142,7 +156,10 @@ impl OpenspecService {
         };
         match outcome {
             Err(_) => {
-                let detail = format!("`{tool}` did not answer within {:?}; child killed", self.cfg.call_timeout);
+                let detail = format!(
+                    "`{tool}` did not answer within {:?}; child killed",
+                    self.cfg.call_timeout
+                );
                 Err(self.fail(gen, UnavailableReason::Timeout, detail).await)
             }
             Ok(Err(e)) => Err(self.after_call_error(gen, e.to_string()).await),
@@ -171,7 +188,9 @@ impl OpenspecService {
                 State::Running(r) => return Ok((r.client.peer().clone(), r.gen)),
                 State::Starting => return Err(starting()),
                 State::Stopped => return Err(shut_down()),
-                State::Failed { error, at } if at.elapsed() < self.cfg.restart_backoff => return Err(error.clone()),
+                State::Failed { error, at } if at.elapsed() < self.cfg.restart_backoff => {
+                    return Err(error.clone())
+                }
                 State::NotStarted | State::Failed { .. } => *st = State::Starting,
             }
         }
@@ -183,9 +202,13 @@ impl OpenspecService {
         // If this future is dropped while connecting (the caller was cancelled), the guard puts
         // the state back so the next call can start; what was spawned is torn down by the
         // sidecar when its pipe is dropped with the future.
-        let mut guard = StartGuard { svc: self, armed: true };
+        let mut guard = StartGuard {
+            svc: self,
+            armed: true,
+        };
         let started = self.connect().await;
         guard.armed = false;
+        #[allow(clippy::large_enum_variant)] // short-lived local value
         enum Outcome {
             Done(Result<(Peer<RoleClient>, u64), OpenspecError>),
             Cancelled(Option<Running>),
@@ -204,7 +227,10 @@ impl OpenspecService {
                     }
                     Err(error) => {
                         tracing::warn!("openspec-mcp start failed: {error}");
-                        *st = State::Failed { error: error.clone(), at: Instant::now() };
+                        *st = State::Failed {
+                            error: error.clone(),
+                            at: Instant::now(),
+                        };
                         Outcome::Done(Err(error))
                     }
                 }
@@ -224,22 +250,34 @@ impl OpenspecService {
 
     async fn connect(&self) -> Result<Running, OpenspecError> {
         let mut child = ChildProcess::start(&self.cfg).await?;
-        let transport = StreamableHttpClientTransport::from_config(StreamableHttpClientTransportConfig::with_uri(child.url()));
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(child.url()),
+        );
         let connected = tokio::time::timeout(
             self.cfg.ready_timeout,
-            ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE).serve(transport),
+            ClientConfig::default()
+                .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+                .serve(transport),
         )
         .await;
-        let gen = self.next_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gen = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match connected {
             Ok(Ok(client)) => Ok(Running { gen, child, client }),
             Ok(Err(e)) => {
                 child.stop().await;
-                Err(OpenspecError::unavailable(UnavailableReason::ConnectFailed, e.to_string()))
+                Err(OpenspecError::unavailable(
+                    UnavailableReason::ConnectFailed,
+                    e.to_string(),
+                ))
             }
             Err(_) => {
                 child.stop().await;
-                Err(OpenspecError::unavailable(UnavailableReason::ConnectFailed, "MCP initialize timed out"))
+                Err(OpenspecError::unavailable(
+                    UnavailableReason::ConnectFailed,
+                    "MCP initialize timed out",
+                ))
             }
         }
     }
@@ -250,9 +288,13 @@ impl OpenspecService {
         let dead = {
             let mut st = self.state.lock().unwrap();
             match &*st {
-                State::Running(r) if r.gen == gen => {
-                    std::mem::replace(&mut *st, State::Failed { error: error.clone(), at: Instant::now() })
-                }
+                State::Running(r) if r.gen == gen => std::mem::replace(
+                    &mut *st,
+                    State::Failed {
+                        error: error.clone(),
+                        at: Instant::now(),
+                    },
+                ),
                 _ => return error,
             }
         };
@@ -273,7 +315,12 @@ impl OpenspecService {
                     State::Running(r) if r.gen == gen => {}
                     State::Failed { error, .. } => return error.clone(),
                     State::Stopped => return shut_down(),
-                    _ => return OpenspecError::unavailable(UnavailableReason::CallFailed, "child was replaced during the call"),
+                    _ => {
+                        return OpenspecError::unavailable(
+                            UnavailableReason::CallFailed,
+                            "child was replaced during the call",
+                        )
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -327,8 +374,14 @@ impl Drop for StartGuard<'_> {
 fn reap(st: &mut State) {
     let State::Running(r) = st else { return };
     if let Some(status) = r.child.exited() {
-        let error = OpenspecError::unavailable(UnavailableReason::Crashed, format!("child exited: {status}"));
+        let error = OpenspecError::unavailable(
+            UnavailableReason::Crashed,
+            format!("child exited: {status}"),
+        );
         tracing::warn!("openspec-mcp: {error}");
-        *st = State::Failed { error, at: Instant::now() };
+        *st = State::Failed {
+            error,
+            at: Instant::now(),
+        };
     }
 }

@@ -38,7 +38,9 @@ fn main() {
         eprintln!("usage: openspec-reaper -- <program> [args...]");
         std::process::exit(2);
     }
-    let Some(program) = args.next() else { std::process::exit(2) };
+    let Some(program) = args.next() else {
+        std::process::exit(2)
+    };
 
     unsafe {
         libc::signal(libc::SIGALRM, on_alarm as *const () as usize);

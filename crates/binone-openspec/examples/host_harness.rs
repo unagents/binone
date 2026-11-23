@@ -12,8 +12,13 @@ async fn main() {
     cfg.reaper = Some(reaper.into());
     let svc = OpenspecService::new(cfg);
     svc.start().await.expect("start");
-    let ServiceStatus::Running { pid } = svc.status().await else { panic!("not running") };
-    let out = svc.new_change(&["spawn-grandchild"]).await.expect("grandchild");
+    let ServiceStatus::Running { pid } = svc.status().await else {
+        panic!("not running")
+    };
+    let out = svc
+        .new_change(&["spawn-grandchild"])
+        .await
+        .expect("grandchild");
     let g = out.text.strip_prefix("grandchild=").expect("pid");
     println!("{pid} {g}");
     tokio::time::sleep(std::time::Duration::from_secs(3600)).await;

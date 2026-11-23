@@ -16,7 +16,11 @@ pub enum Launch {
     /// node >= 24 and that `package_dir` is the pinned commit.
     Pinned { node: PathBuf, package_dir: PathBuf },
     /// Any command with the same contract (tests use a small mock MCP server).
-    Custom { program: PathBuf, args: Vec<String>, cwd: Option<PathBuf> },
+    Custom {
+        program: PathBuf,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -42,12 +46,33 @@ pub struct OpenspecConfig {
 }
 
 impl OpenspecConfig {
-    pub fn pinned(node: impl Into<PathBuf>, package_dir: impl Into<PathBuf>, data_dir: impl Into<PathBuf>) -> Self {
-        Self::with_launch(Launch::Pinned { node: node.into(), package_dir: package_dir.into() }, data_dir)
+    pub fn pinned(
+        node: impl Into<PathBuf>,
+        package_dir: impl Into<PathBuf>,
+        data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::with_launch(
+            Launch::Pinned {
+                node: node.into(),
+                package_dir: package_dir.into(),
+            },
+            data_dir,
+        )
     }
 
-    pub fn custom(program: impl Into<PathBuf>, args: Vec<String>, data_dir: impl Into<PathBuf>) -> Self {
-        Self::with_launch(Launch::Custom { program: program.into(), args, cwd: None }, data_dir)
+    pub fn custom(
+        program: impl Into<PathBuf>,
+        args: Vec<String>,
+        data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::with_launch(
+            Launch::Custom {
+                program: program.into(),
+                args,
+                cwd: None,
+            },
+            data_dir,
+        )
     }
 
     fn with_launch(launch: Launch, data_dir: impl Into<PathBuf>) -> Self {
