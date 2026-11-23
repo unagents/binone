@@ -810,14 +810,14 @@ async fn k_v2_every_method_works_and_filter_matches() {
             .list_requirements(Some(&f("status", "draft")))
             .await
             .unwrap()),
-        [id1.clone()]
+        std::slice::from_ref(&id1)
     );
     assert_eq!(
         ids(r
             .list_requirements(Some(&f("status", "open")))
             .await
             .unwrap()),
-        [id2.clone()]
+        std::slice::from_ref(&id2)
     );
     assert!(r
         .list_requirements(Some(&f("status", "done")))
@@ -834,7 +834,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
             .list_requirements(Some(&f("change", "add-auth")))
             .await
             .unwrap()),
-        [id2.clone()]
+        std::slice::from_ref(&id2)
     );
 
     // schema artifacts
@@ -898,7 +898,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
         .list_requirements(Some(&f("title", "Sign in")))
         .await
         .unwrap();
-    assert_eq!(ids(now), [id1.clone()]);
+    assert_eq!(ids(now), std::slice::from_ref(&id1));
     // an id without a document is an error; nothing is created by it
     let e = r
         .update_requirement(
