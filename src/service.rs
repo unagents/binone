@@ -75,12 +75,11 @@ pub struct SaveDraft {
     pub protocol: Option<String>,
     pub change_ref: Option<String>,
     pub body: String,
-    /// The caller did not send a title (it is unchanged). Only matters for a
-    /// request kept as a requirement: an unsent title is not sent to
-    /// openspec-mcp. A blank title is never sent there.
+    /// The caller did not send a title (it is unchanged): the stored one is
+    /// kept; for a request kept as a requirement it is not sent to
+    /// openspec-mcp (a blank title is never sent there).
     pub title_unchanged: bool,
-    /// The caller did not send a body (it is unchanged); same as above. binone
-    /// cannot read a saved body, so "unchanged" is the caller's word.
+    /// The caller did not send a body (it is unchanged); same as above.
     pub body_unchanged: bool,
     /// Same meaning for the other fields: not sent = unchanged, sent (even
     /// empty) = set. Only matters for an update; a new draft starts empty.

@@ -287,7 +287,25 @@ pub struct StateV2 {
     pub updates: Vec<UpdateCall>,
     /// Every `create` of a requirement that passed the input checks.
     pub creates: Vec<(String, String)>,
+    /// Called (outside the state lock) after each `update` that passed the input checks.
+    pub on_update: UpdateHook,
     clock: i64,
+}
+
+/// A callback run when an `update` is received.
+#[derive(Clone, Default)]
+pub struct UpdateHook(pub Option<UpdateFn>);
+
+pub type UpdateFn = Arc<dyn Fn(&UpdateCall) + Send + Sync>;
+
+impl std::fmt::Debug for UpdateHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "UpdateHook(set)"
+        } else {
+            "UpdateHook(none)"
+        })
+    }
 }
 
 /// One `update` the mock took in: the items it carried.
@@ -540,6 +558,17 @@ impl MockV2 {
             let key = (id.clone(), a.status.clone().unwrap_or_default());
             (st.hang_status.contains(&key), st.fail_status.contains(&key))
         };
+        let hook = self.state.lock().unwrap().on_update.0.clone();
+        if let Some(h) = hook {
+            h(&UpdateCall {
+                store: store.clone(),
+                id: id.clone(),
+                status: a.status.clone(),
+                change: a.change.clone(),
+                title: a.title.clone(),
+                body: a.body.clone(),
+            });
+        }
         if fail {
             return failed("update refused".into());
         }

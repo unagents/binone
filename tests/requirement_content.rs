@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 #[path = "common/mock_openspec.rs"]
 mod mock_openspec;
-use mock_openspec::{Mock, MockV2, Received, Requirement, StateV2};
+use mock_openspec::{Mock, MockV2, Received, Requirement, StateV2, UpdateHook};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
@@ -1096,4 +1096,199 @@ async fn server_info_names_sqlite_without_an_endpoint() {
     let mut mcp = Mcp::open(&h, &k).await;
     let (_, t) = mcp.call("server_info", json!({})).await;
     assert_eq!(t["content_backend"], "sqlite");
+}
+
+// ---------------------------------------------------------------- review fixes
+
+/// When openspec-mcp receives `status: open` for `target`'s requirement, change
+/// `victim`'s version in SQLite, so that binone's own write then loses.
+fn bump_on_open(m: &Mockd, s: &Arc<Service>, target: &RequestId, victim: &RequestId) {
+    let (svc, target, victim) = (s.clone(), target.to_string(), victim.clone());
+    m.state.lock().unwrap().on_update = UpdateHook(Some(Arc::new(move |u| {
+        if u.id == target && u.status.as_deref() == Some("open") {
+            let cur = svc.store().get_request(&victim).unwrap().unwrap();
+            let next = binone::model::Request {
+                version: Version(cur.version.0 + 1),
+                ..cur.clone()
+            };
+            assert!(svc
+                .store()
+                .update_request_cas(&next, cur.version, None)
+                .unwrap());
+        }
+    })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sqlite_write_after_a_single_submit_puts_the_status_back() {
+    let (m, s) = with_mock(Form::V2);
+    let a = submit_ready(&s, "a").await;
+    bump_on_open(&m, &s, &a.id, &a.id);
+    let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert!(!e.to_string().contains("still `open`"), "{e}");
+    assert_eq!(m.requirement(a.id.as_str()).status, "draft");
+    assert_eq!(
+        s.store().get_request(&a.id).unwrap().unwrap().lane.as_str(),
+        Lane::DRAFT
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_submit_says_when_the_status_could_not_be_put_back() {
+    let (m, s) = with_mock(Form::V2);
+    let a = submit_ready(&s, "a").await;
+    bump_on_open(&m, &s, &a.id, &a.id);
+    m.state
+        .lock()
+        .unwrap()
+        .fail_status
+        .push((a.id.to_string(), "draft".into()));
+    let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert!(
+        e.to_string().contains("still `open` in openspec-mcp"),
+        "{e}"
+    );
+    assert_eq!(m.requirement(a.id.as_str()).status, "open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_of_a_single_submit_tries_to_put_the_status_back() {
+    let (m, s) = with_mock(Form::V2);
+    let a = submit_ready(&s, "a").await;
+    m.state
+        .lock()
+        .unwrap()
+        .hang_status
+        .push((a.id.to_string(), "open".into()));
+    let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
+    match &e {
+        CoreError::ContentOutcomeUnknown { attempted, detail } => {
+            assert_eq!(attempted["returned_to_draft"], true);
+            assert!(detail.contains("returned to draft"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(m.requirement(a.id.as_str()).status, "draft");
+    assert_eq!(
+        s.store().get_request(&a.id).unwrap().unwrap().lane.as_str(),
+        Lane::DRAFT
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sqlite_write_after_a_batch_reports_what_stayed_open() {
+    let (m, s) = with_mock(Form::V2);
+    let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
+    // when b is set to open, a's version moves: the single write then loses
+    bump_on_open(&m, &s, &b.id, &a.id);
+    m.state
+        .lock()
+        .unwrap()
+        .fail_status
+        .push((a.id.to_string(), "draft".into()));
+    let out = s.submit_requests_routed(&pairs(&[&a, &b])).await.unwrap();
+    assert!(!out.ok);
+    assert_eq!(out.unreverted, vec![a.id.to_string()]);
+    assert_eq!(out.results[0].code, Some(RefusalCode::RollbackFailed));
+    assert_eq!(out.results[1].code, Some(RefusalCode::RolledBack));
+    assert_eq!(m.requirement(a.id.as_str()).status, "open");
+    assert_eq!(m.requirement(b.id.as_str()).status, "draft");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_a_conflict() {
+    let (m, s) = with_mock(Form::V2);
+    let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
+    bump_on_open(&m, &s, &b.id, &a.id);
+    let e = s
+        .submit_requests_routed(&pairs(&[&a, &b]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict);
+    for r in [&a, &b] {
+        assert_eq!(m.requirement(r.id.as_str()).status, "draft");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_omitted_title_and_body_keep_the_stored_ones_in_sqlite_too() {
+    let s = service(config_for(None));
+    let r = s.save_draft_routed(draft("T", "alpha")).await.unwrap();
+    let r2 = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body_unchanged: true,
+            project: "alpha".into(),
+            kind: "task".into(),
+            tags: vec!["only-tags".into()],
+            protocol: Some("spec-driven".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((r2.title.as_str(), r2.body.as_str()), ("T", "body of T"));
+    let row = s.store().get_request(&r.id).unwrap().unwrap();
+    assert_eq!((row.title.as_str(), row.body.as_str()), ("T", "body of T"));
+    assert_eq!(row.tags, vec!["only-tags".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() {
+    let s = service(config_for(None));
+    let h = serve(s).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    let g = gql(
+        &h,
+        &k,
+        "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version } }",
+        json!({"i":{"title":"T","body":"BODY","project":"p","kind":"task"}}),
+    )
+    .await;
+    let (id, v) = (
+        g["data"]["saveDraft"]["id"].as_str().unwrap().to_string(),
+        g["data"]["saveDraft"]["version"].as_i64().unwrap(),
+    );
+    // GraphQL: tags only
+    let g = gql(
+        &h,
+        &k,
+        "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version title body } }",
+        json!({"i":{"id":id,"version":v,"project":"p","kind":"task","tags":["x"]}}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    assert_eq!(g["data"]["saveDraft"]["title"], "T");
+    assert_eq!(g["data"]["saveDraft"]["body"], "BODY");
+    let v2 = g["data"]["saveDraft"]["version"].as_i64().unwrap();
+    // MCP: tags only again
+    let (err, r) = mcp
+        .call(
+            "save_draft",
+            json!({"id":id,"version":v2,"project":"p","kind":"task","tags":["y"]}),
+        )
+        .await;
+    assert!(!err, "{r}");
+    assert_eq!(
+        (r["title"].as_str(), r["body"].as_str()),
+        (Some("T"), Some("BODY"))
+    );
+    // what is stored
+    let g = gql(
+        &h,
+        &k,
+        "query($i:String!){ request(id:$i){ title body tags } }",
+        json!({"i": id}),
+    )
+    .await;
+    assert_eq!(g["data"]["request"]["title"], "T");
+    assert_eq!(g["data"]["request"]["body"], "BODY");
+    assert_eq!(g["data"]["request"]["tags"], json!(["y"]));
+    let (_, d) = mcp.call("get_request", json!({"id": id})).await;
+    assert_eq!(d["request"]["title"], "T");
+    assert_eq!(d["request"]["body"], "BODY");
 }

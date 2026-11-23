@@ -931,7 +931,9 @@ impl OpenSpecRemote {
         }
     }
 
-    /// A state-changing tool of the newer form: check it is offered, send, read the id/name.
+    /// A state-changing tool of the newer form: check the tool is offered (its
+    /// input items are not checked; the input of `list` is, in `list_artifact`
+    /// and `requirement_missing`), send, read the id/name.
     async fn state_call_in(
         &self,
         store: &str,

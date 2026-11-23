@@ -384,18 +384,42 @@ impl Service {
             status: Some(status_for_lane(Lane::TODO).into()),
             ..Default::default()
         };
-        let attempted = serde_json::json!({ "id": id.as_str(), "status": STATUS_OPEN });
-        self.boundaries
+        let mut attempted = serde_json::json!({ "id": id.as_str(), "status": STATUS_OPEN });
+        if let Err(e) = self
+            .boundaries
             .requirements
             .update(&store, id.as_str(), &open)
             .await
-            .map_err(|e| content_err(e, attempted))?;
+        {
+            if e.outcome_unknown() {
+                // It may have been applied: try to return it to draft, as in a batch.
+                let back = self.put_back_to_draft(&store, id.as_str()).await;
+                attempted["returned_to_draft"] = back.into();
+                let mut err = content_err(e, attempted);
+                if let CoreError::ContentOutcomeUnknown { detail, .. } = &mut err {
+                    detail.push_str(if back {
+                        "; it was returned to draft"
+                    } else {
+                        "; it could not be returned to draft and may be `open` in openspec-mcp"
+                    });
+                }
+                return Err(err);
+            }
+            return Err(content_err(e, attempted));
+        }
         let next = Self::todo_of(&cur, now_ms());
         let written =
             self.store
                 .update_request_cas(&next, version, Some((ActionKind::Register, None, None)));
         if !matches!(written, Ok(true)) {
-            self.put_back_to_draft(&store, id.as_str()).await;
+            let back = self.put_back_to_draft(&store, id.as_str()).await;
+            if !back {
+                // say so: the requirement is `open` in openspec-mcp, the request a draft here
+                return Err(CoreError::Conflict(format!(
+                    "request {id} could not be recorded as a todo in binone and could not be \
+                     returned to draft: it is still `open` in openspec-mcp"
+                )));
+            }
             return match written {
                 Ok(_) => Err(CoreError::Conflict(format!("request {id} was changed"))),
                 Err(e) => Err(e),
@@ -516,16 +540,53 @@ impl Service {
                 }
             }
         }
+        if !stuck.is_empty() {
+            // The ids that stayed `open` must reach the caller, also when the
+            // write failed for a storage reason: say it in the result.
+            let why = match &written {
+                Err(_) => "binone could not record the todos",
+                Ok(_) => "the requests were changed while submitting",
+            };
+            let results = (0..items.len())
+                .map(|i| {
+                    let id = items[i].0.as_str();
+                    let (code, message) = if stuck.iter().any(|x| x == id) {
+                        (
+                            RefusalCode::RollbackFailed,
+                            format!("{why}; it could not be returned to draft in openspec-mcp"),
+                        )
+                    } else if done.contains(&i) {
+                        (
+                            RefusalCode::RolledBack,
+                            format!("{why}; updated to `open` and returned to draft"),
+                        )
+                    } else {
+                        (
+                            RefusalCode::NotAttempted,
+                            "nothing was sent for this item".to_string(),
+                        )
+                    };
+                    SubmitCheck {
+                        id: id.to_string(),
+                        ok: false,
+                        code: Some(code),
+                        missing: vec![],
+                        message,
+                    }
+                })
+                .collect();
+            return Ok(SubmitBatch {
+                ok: false,
+                results,
+                requests: vec![],
+                unreverted: stuck,
+            });
+        }
         match written {
             Err(e) => Err(e),
-            Ok(_) => Err(CoreError::Conflict(format!(
-                "requests were changed while submitting; nothing was changed{}",
-                if stuck.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (still `open` in openspec-mcp: {})", stuck.join(", "))
-                }
-            ))),
+            Ok(_) => Err(CoreError::Conflict(
+                "requests were changed while submitting; nothing was changed".into(),
+            )),
         }
     }
 
