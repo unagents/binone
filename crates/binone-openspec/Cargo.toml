@@ -6,19 +6,29 @@ description = "Runs the pinned openspec-mcp as a child process of binone and tal
 publish = false
 
 [dependencies]
-rmcp = { version = "3.11.0", default-features = false, features = ["client", "server", "macros", "schemars", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "time", "sync", "io-util", "signal"] }
+rmcp = { version = "3.11.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "net", "time", "sync", "io-util"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 libc = "0.2"
+
+[dev-dependencies]
+# Only the test doubles (examples) use these.
+rmcp = { version = "3.11.0", default-features = false, features = ["client", "server", "macros", "schemars", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["macros"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 
+# Sidecar that tears the child's whole process group down when binone goes away.
 [[bin]]
-name = "mock-openspec"
-path = "src/bin/mock_openspec.rs"
+name = "openspec-reaper"
+path = "src/bin/openspec_reaper.rs"
 
-[[bin]]
+[[example]]
+name = "mock-openspec"
+path = "examples/mock_openspec.rs"
+
+[[example]]
 name = "host-harness"
-path = "src/bin/host_harness.rs"
+path = "examples/host_harness.rs"

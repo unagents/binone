@@ -20,21 +20,41 @@ a mismatch is an error (`PinMismatch` / `NodeTooOld`), not a start.
 
 ## Child process
 
-- Command: `node <dest>/bin/openspec-mcp.mjs --data-dir=<data_dir>` (cwd `<dest>`), env `HOST`/`PORT`
-  (and `NITRO_HOST`/`NITRO_PORT`). Default `127.0.0.1` and a free port picked at start; `/mcp` is the MCP path.
+- The program runs under the `openspec-reaper` sidecar (bin of this crate; it is looked up next to the
+  running executable, or set `OpenspecConfig::reaper`; ship both binaries together).
+  Command: `openspec-reaper -- node <dest>/bin/openspec-mcp.mjs --data-dir=<data_dir>` (cwd `<dest>`).
+- Environment: cleared. Only `PATH HOME TMPDIR LANG LC_ALL TZ`, `HOST`/`PORT` (and `NITRO_HOST`/`NITRO_PORT`),
+  and `OpenspecConfig::extra_env` are passed. Default host `127.0.0.1`, a free port picked at start; `/mcp` is the path.
   `data_dir` belongs to binone (openspec-mcp's own store; binone's requests stay in SQLite).
 - Ready = the port accepts a connection and the MCP `initialize` succeeds, within `ready_timeout`.
   stdout/stderr of the child go to `tracing` (target `openspec-mcp`).
-- Start failure (node missing/old, pin mismatch, spawn failed, exited before listening, not ready,
-  initialize failed) -> `OpenspecError::Unavailable { reason, detail }`. It is recorded; `status()` shows it.
-  The next tool call retries the start once `restart_backoff` (5 s) has passed; within it the recorded error is
-  returned at once. No restart loop runs in the background.
-- Abnormal exit: detected on the next call or `status()`; reported as `Unavailable { Crashed }`, then restarted as above.
-- Calls are plain async calls; a failed or down child never blocks or panics other work in binone.
-- Stop: `shutdown()` sends SIGTERM to the child's process group, SIGKILL after 3 s, and reaps it.
-  Dropping the service also kills it (`kill_on_drop`). On Linux the child is also given `PR_SET_PDEATHSIG=SIGKILL`,
-  so it dies when binone itself is killed with SIGKILL. (macOS has no equivalent: there, only `shutdown`/drop/SIGTERM
-  paths clean up; a `kill -9` of binone can leave the child.)
+- The state lock is never held across a start, a stop or a call. While a start runs, `status()` returns
+  `Starting`, other calls and `start()` fail at once with `Unavailable{Starting}`, and `shutdown()` returns at
+  once (what the start brings up is stopped when it is ready).
+- Start failure (node missing/old, pin mismatch, sidecar missing, exited before listening, not ready,
+  initialize failed) -> `Unavailable{reason, detail}`, recorded in `status()`. The next call retries once
+  `restart_backoff` (5 s) has passed; within it the recorded error is returned at once. No background restart loop.
+- A call that gets no answer within `call_timeout` (60 s) -> `Unavailable{Timeout}`; the child is killed and
+  restarted by a later call. A child that exits during a call -> `Unavailable{Crashed}` (the call does not wait for
+  the transport's own retries). After `shutdown()` calls return `Unavailable{ShutDown}`, never `Crashed`.
+- Stop and no leftovers: `shutdown()`, drop, and the death of binone (even SIGKILL) all close the pipe the sidecar
+  holds; the sidecar then sends SIGTERM to the program's process group, SIGKILL after 2 s, and exits. When the program
+  exits on its own, the sidecar kills what it left in the group. So grandchildren do not outlive binone.
+  Tested with a mock that starts a grandchild (shutdown, drop, host SIGKILL). Limits: this relies on the sidecar
+  surviving; if the sidecar itself is SIGKILLed from outside, only the program leader is killed (Linux
+  `PDEATHSIG`) and grandchildren of it can stay; on non-Linux the leader is not killed either. Drop does
+  not wait for the teardown (it finishes within ~2 s). Unix only.
+- Pin check: the marker `.binone-pinned-commit` is a statement written by the fetch script. If `<dest>/.git`
+  exists, `git rev-parse HEAD` must also equal the pinned commit. An installed copy without `.git` is checked by the
+  marker alone (self-declared).
+
+## Known limits
+
+- The free port is chosen by binding and releasing it; another process could take it before the child binds
+  (shows up as `ExitedEarly`/`NotReady`; the next call retries).
+- The child's HTTP port has no authentication and listens on loopback: any local process of the host can call it.
+- Calls to one child are not queued or limited by binone.
+- The real openspec-mcp is not exercised here (node >= 24 needed); only the launch contract is tested, with a mock.
 
 ## Errors (`OpenspecError::kind()`)
 
@@ -64,9 +84,9 @@ Unsupported by openspec-mcp at the pinned commit (`OpenspecError::Unsupported`; 
 
 ## Tests
 
-`cargo test` (no node needed). The child is `mock-openspec` (`src/bin/mock_openspec.rs`), a small rmcp
-server with the same launch contract (HOST/PORT, `/mcp`, tools list/new/status). `host-harness` stands in for
-binone to test a SIGKILLed host. The real openspec-mcp has **not** been run (node here is v22).
+`cargo test` (no node needed). The child is the `mock-openspec` example (`examples/`), a small rmcp
+server with the same launch contract (HOST/PORT, `/mcp`, tools list/new/status); its dependencies are
+dev-dependencies. The `host-harness` example stands in for binone to test a SIGKILLed host. The real openspec-mcp has **not** been run (node here is v22).
 
 ## Wiring
 

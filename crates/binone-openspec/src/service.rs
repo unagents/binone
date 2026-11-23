@@ -1,10 +1,12 @@
 //! Owns the child and the rmcp client. Every failure comes back as an
-//! `OpenspecError`; nothing here panics or blocks the rest of binone.
+//! `OpenspecError`; nothing here panics. The state lock is only held for short,
+//! non-blocking steps (never across a start, a stop or a tool call), so
+//! `status()`, `shutdown()` and other calls are never stuck behind a slow start.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, ClientConfig, InitializeRequestParams, ProtocolVersion};
-use rmcp::service::{RoleClient, RunningService, ServiceExt};
+use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -23,20 +25,25 @@ pub struct ToolOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStatus {
     NotStarted,
+    Starting,
     Running { pid: u32 },
     Failed(OpenspecError),
+    /// `shutdown()` was called.
     Stopped,
 }
 
 type Client = RunningService<RoleClient, InitializeRequestParams>;
 
 struct Running {
+    gen: u64,
     child: ChildProcess,
     client: Client,
 }
 
 enum State {
     NotStarted,
+    /// A start is running outside the lock; other callers get `Starting` at once.
+    Starting,
     Running(Running),
     Failed { error: OpenspecError, at: Instant },
     Stopped,
@@ -45,39 +52,58 @@ enum State {
 pub struct OpenspecService {
     cfg: OpenspecConfig,
     state: Mutex<State>,
+    next_gen: std::sync::atomic::AtomicU64,
+}
+
+fn starting() -> OpenspecError {
+    OpenspecError::unavailable(UnavailableReason::Starting, "openspec-mcp is starting")
+}
+
+fn shut_down() -> OpenspecError {
+    OpenspecError::unavailable(UnavailableReason::ShutDown, "openspec-mcp was shut down")
 }
 
 impl OpenspecService {
     pub fn new(cfg: OpenspecConfig) -> Self {
-        Self { cfg, state: Mutex::new(State::NotStarted) }
+        Self { cfg, state: Mutex::new(State::NotStarted), next_gen: 1.into() }
     }
 
     /// Start the child and connect. A failure is recorded (see `status`) and returned;
     /// the next tool call retries once `restart_backoff` has passed.
+    /// If another caller is already starting it, this returns `Starting` at once.
     pub async fn start(&self) -> Result<(), OpenspecError> {
-        let mut st = self.state.lock().await;
-        self.start_locked(&mut st).await
+        {
+            let mut st = self.state.lock().await;
+            reap(&mut st);
+            match &*st {
+                State::Running(_) => return Ok(()),
+                State::Starting => return Err(starting()),
+                _ => *st = State::Starting,
+            }
+        }
+        self.do_start().await.map(|_| ())
     }
 
     pub async fn status(&self) -> ServiceStatus {
         let mut st = self.state.lock().await;
-        self.reap_if_dead(&mut st).await;
+        reap(&mut st);
         match &*st {
             State::NotStarted => ServiceStatus::NotStarted,
+            State::Starting => ServiceStatus::Starting,
             State::Running(r) => ServiceStatus::Running { pid: r.child.pid() },
             State::Failed { error, .. } => ServiceStatus::Failed(error.clone()),
             State::Stopped => ServiceStatus::Stopped,
         }
     }
 
-    /// Stop the child (and its process group). Idempotent. Dropping the service also kills it.
+    /// Stop the child and everything it started. Idempotent. A start in progress is
+    /// cancelled: what it brings up is stopped as soon as it is ready.
     pub async fn shutdown(&self) {
-        let mut st = self.state.lock().await;
-        if let State::Running(mut r) = std::mem::replace(&mut *st, State::Stopped) {
+        let old = std::mem::replace(&mut *self.state.lock().await, State::Stopped);
+        if let State::Running(mut r) = old {
             let _ = r.client.close().await;
             r.child.stop().await;
         }
-        *st = State::Stopped;
     }
 
     /// `openspec list <args>` through the child.
@@ -101,34 +127,24 @@ impl OpenspecService {
     }
 
     async fn call(&self, tool: &'static str, args: &[&str]) -> Result<ToolOutput, OpenspecError> {
-        let peer = {
-            let mut st = self.state.lock().await;
-            self.reap_if_dead(&mut st).await;
-            match &*st {
-                State::Running(_) => {}
-                State::Stopped => {
-                    return Err(OpenspecError::unavailable(UnavailableReason::Crashed, "service was shut down"))
-                }
-                State::NotStarted => self.start_locked(&mut st).await?,
-                State::Failed { error, at } => {
-                    if at.elapsed() < self.cfg.restart_backoff {
-                        return Err(error.clone());
-                    }
-                    self.start_locked(&mut st).await?;
-                }
-            }
-            match &*st {
-                State::Running(r) => r.client.peer().clone(),
-                _ => unreachable!("start_locked leaves Running or returns Err"),
-            }
-        };
-
+        let (peer, gen) = self.acquire().await?;
         let arguments = json!({ "store": self.cfg.store, "args": args });
         let Value::Object(arguments) = arguments else { unreachable!() };
-        let result = peer.call_tool(CallToolRequestParams::new(tool).with_arguments(arguments)).await;
+        let request = peer.call_tool(CallToolRequestParams::new(tool).with_arguments(arguments));
 
-        match result {
-            Ok(res) => {
+        // The transport can keep a call waiting after the child is gone (it retries the
+        // connection), so also watch the child itself.
+        let outcome = tokio::select! {
+            r = tokio::time::timeout(self.cfg.call_timeout, request) => r,
+            gone = self.watch_gone(gen) => return Err(gone),
+        };
+        match outcome {
+            Err(_) => {
+                let detail = format!("`{tool}` did not answer within {:?}; child killed", self.cfg.call_timeout);
+                Err(self.fail(gen, UnavailableReason::Timeout, detail).await)
+            }
+            Ok(Err(e)) => Err(self.after_call_error(gen, e.to_string()).await),
+            Ok(Ok(res)) => {
                 let text = res
                     .content
                     .iter()
@@ -141,23 +157,43 @@ impl OpenspecService {
                     Ok(ToolOutput { text })
                 }
             }
-            Err(e) => {
-                // Transport / protocol failure: find out whether the child is gone.
-                let mut st = self.state.lock().await;
-                self.reap_if_dead(&mut st).await;
-                match &*st {
-                    State::Failed { error, .. } => Err(error.clone()),
-                    _ => Err(OpenspecError::unavailable(UnavailableReason::CallFailed, e.to_string())),
-                }
-            }
         }
     }
 
-    async fn start_locked(&self, st: &mut State) -> Result<(), OpenspecError> {
-        match self.connect().await {
-            Ok(running) => {
-                *st = State::Running(running);
-                Ok(())
+    /// A usable client, starting the child if the state allows it.
+    async fn acquire(&self) -> Result<(Peer<RoleClient>, u64), OpenspecError> {
+        {
+            let mut st = self.state.lock().await;
+            reap(&mut st);
+            match &*st {
+                State::Running(r) => return Ok((r.client.peer().clone(), r.gen)),
+                State::Starting => return Err(starting()),
+                State::Stopped => return Err(shut_down()),
+                State::Failed { error, at } if at.elapsed() < self.cfg.restart_backoff => return Err(error.clone()),
+                State::NotStarted | State::Failed { .. } => *st = State::Starting,
+            }
+        }
+        self.do_start().await
+    }
+
+    /// Runs with the state already set to `Starting`; the lock is not held while starting.
+    async fn do_start(&self) -> Result<(Peer<RoleClient>, u64), OpenspecError> {
+        let started = self.connect().await;
+        let mut st = self.state.lock().await;
+        if !matches!(&*st, State::Starting) {
+            // shutdown() ran meanwhile: do not keep what was just brought up.
+            drop(st);
+            if let Ok(mut r) = started {
+                let _ = r.client.close().await;
+                r.child.stop().await;
+            }
+            return Err(shut_down());
+        }
+        match started {
+            Ok(run) => {
+                let out = (run.client.peer().clone(), run.gen);
+                *st = State::Running(run);
+                Ok(out)
             }
             Err(error) => {
                 tracing::warn!("openspec-mcp start failed: {error}");
@@ -175,8 +211,9 @@ impl OpenspecService {
             ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE).serve(transport),
         )
         .await;
+        let gen = self.next_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match connected {
-            Ok(Ok(client)) => Ok(Running { child, client }),
+            Ok(Ok(client)) => Ok(Running { gen, child, client }),
             Ok(Err(e)) => {
                 child.stop().await;
                 Err(OpenspecError::unavailable(UnavailableReason::ConnectFailed, e.to_string()))
@@ -188,15 +225,73 @@ impl OpenspecService {
         }
     }
 
-    /// If the child exited behind our back, record it and clean up.
-    async fn reap_if_dead(&self, st: &mut State) {
-        let State::Running(r) = st else { return };
-        if let Some(status) = r.child.exited() {
-            let error = OpenspecError::unavailable(UnavailableReason::Crashed, format!("child exited: {status}"));
-            tracing::warn!("openspec-mcp: {error}");
-            if let State::Running(mut dead) = std::mem::replace(st, State::Failed { error, at: Instant::now() }) {
-                dead.child.stop().await; // kills leftovers in the group
+    /// Mark generation `gen` failed and stop it (outside the lock). A newer generation is left alone.
+    async fn fail(&self, gen: u64, reason: UnavailableReason, detail: String) -> OpenspecError {
+        let error = OpenspecError::unavailable(reason, detail);
+        let dead = {
+            let mut st = self.state.lock().await;
+            match &*st {
+                State::Running(r) if r.gen == gen => {
+                    std::mem::replace(&mut *st, State::Failed { error: error.clone(), at: Instant::now() })
+                }
+                _ => return error,
             }
+        };
+        if let State::Running(mut r) = dead {
+            let _ = r.client.close().await;
+            r.child.stop().await;
         }
+        error
+    }
+
+    /// Resolves with the recorded error once generation `gen` is no longer running.
+    async fn watch_gone(&self, gen: u64) -> OpenspecError {
+        loop {
+            {
+                let mut st = self.state.lock().await;
+                reap(&mut st);
+                match &*st {
+                    State::Running(r) if r.gen == gen => {}
+                    State::Failed { error, .. } => return error.clone(),
+                    State::Stopped => return shut_down(),
+                    _ => return OpenspecError::unavailable(UnavailableReason::CallFailed, "child was replaced during the call"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The call failed below the tool level. If the child is on its way out, report that
+    /// (`Crashed`, or `ShutDown`); otherwise the call itself failed.
+    async fn after_call_error(&self, gen: u64, detail: String) -> OpenspecError {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let mut st = self.state.lock().await;
+                reap(&mut st);
+                match &*st {
+                    State::Running(r) if r.gen == gen => {}
+                    State::Failed { error, .. } => return error.clone(),
+                    State::Stopped => return shut_down(),
+                    _ => break,
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        OpenspecError::unavailable(UnavailableReason::CallFailed, detail)
+    }
+}
+
+/// If the child exited behind our back, record it. Never blocks. (The sidecar already
+/// killed whatever the program left in its group when the program exited.)
+fn reap(st: &mut State) {
+    let State::Running(r) = st else { return };
+    if let Some(status) = r.child.exited() {
+        let error = OpenspecError::unavailable(UnavailableReason::Crashed, format!("child exited: {status}"));
+        tracing::warn!("openspec-mcp: {error}");
+        *st = State::Failed { error, at: Instant::now() };
     }
 }

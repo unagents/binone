@@ -32,6 +32,13 @@ pub struct OpenspecConfig {
     pub ready_timeout: Duration,
     /// After a failure, the next start is tried no sooner than this.
     pub restart_backoff: Duration,
+    /// A tool call that takes longer is treated as a hung child: it is killed and restarted later.
+    pub call_timeout: Duration,
+    /// The `openspec-reaper` sidecar; `None`: next to the running executable.
+    pub reaper: Option<PathBuf>,
+    /// Extra environment for the child. Nothing else of binone's environment is passed
+    /// except PATH, HOME, TMPDIR, LANG, LC_ALL, TZ.
+    pub extra_env: Vec<(String, String)>,
 }
 
 impl OpenspecConfig {
@@ -52,6 +59,9 @@ impl OpenspecConfig {
             store: "default".into(),
             ready_timeout: Duration::from_secs(30),
             restart_backoff: Duration::from_secs(5),
+            call_timeout: Duration::from_secs(60),
+            reaper: None,
+            extra_env: Vec::new(),
         }
     }
 }

@@ -15,6 +15,12 @@ pub enum UnavailableReason {
     ConnectFailed,
     Crashed,
     CallFailed,
+    /// The child did not answer within `call_timeout`; it was killed.
+    Timeout,
+    /// A start is in progress (started by another caller).
+    Starting,
+    /// `shutdown()` was called; this is not a crash.
+    ShutDown,
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]

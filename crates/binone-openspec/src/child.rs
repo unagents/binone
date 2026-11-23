@@ -1,18 +1,22 @@
 //! The openspec-mcp child process: start, wait until it listens, stop.
-//! The child leads its own process group, so stopping kills anything it spawned.
+//! The program runs under the `openspec-reaper` sidecar (own process group). The sidecar holds a pipe
+//! to binone: when binone stops, drops or dies (even SIGKILL) the pipe closes and the sidecar kills the
+//! program's whole group, grandchildren included.
 
 use std::net::SocketAddr;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::{Launch, OpenspecConfig, PIN_MARKER, PINNED_COMMIT, PINNED_NODE_MIN};
 use crate::error::{OpenspecError, UnavailableReason};
 
 pub struct ChildProcess {
     child: Child,
+    /// Our end of the sidecar's lifeline. Dropping it tears the program down.
+    stdin: Option<ChildStdin>,
     pid: u32,
     addr: SocketAddr,
 }
@@ -40,39 +44,42 @@ impl ChildProcess {
             .parse()
             .map_err(|e| OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("bad host/port: {e}")))?;
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .env("HOST", &cfg.host)
+        let reaper = match &cfg.reaper {
+            Some(p) => p.clone(),
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("openspec-reaper")))
+                .unwrap_or_else(|| "openspec-reaper".into()),
+        };
+        let mut cmd = Command::new(&reaper);
+        cmd.arg("--").arg(&program).args(&args).env_clear();
+        for k in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("HOST", &cfg.host)
             .env("PORT", port.to_string())
             .env("NITRO_HOST", &cfg.host)
             .env("NITRO_PORT", port.to_string())
-            .stdin(Stdio::null())
+            .envs(cfg.extra_env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(false); // the sidecar tears the group down when it sees the pipe close
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
         #[cfg(unix)]
-        {
-            cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            // SAFETY: only async-signal-safe prctl between fork and exec. If binone dies
-            // without running any cleanup (SIGKILL), the kernel kills the child.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
-                    Ok(())
-                });
-            }
-        }
+        cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| {
-            OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("{}: {e}", program.display()))
+            OpenspecError::unavailable(UnavailableReason::SpawnFailed, format!("{}: {e}", reaper.display()))
         })?;
         let pid = child.id().unwrap_or(0);
         forward_output(&mut child);
 
-        let mut this = Self { child, pid, addr };
+        let stdin = child.stdin.take();
+        let mut this = Self { child, stdin, pid, addr };
         if let Err(e) = this.wait_ready(cfg.ready_timeout).await {
             this.stop().await;
             return Err(e);
@@ -115,17 +122,14 @@ impl ChildProcess {
         }
     }
 
-    /// SIGTERM the whole group, then SIGKILL after a grace period; always reaps.
+    /// Close the lifeline: the sidecar TERMs the program's group (KILL after 2 s) and exits.
+    /// Falls back to killing the sidecar's group if it does not exit. Always reaps.
     pub async fn stop(&mut self) {
-        if self.exited().is_none() {
-            signal_group(self.pid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await.is_err() {
-                signal_group(self.pid, libc::SIGKILL);
-                let _ = self.child.kill().await;
-            }
+        self.stdin.take();
+        if tokio::time::timeout(Duration::from_secs(6), self.child.wait()).await.is_err() {
+            signal_group(self.pid, libc::SIGKILL);
+            let _ = self.child.kill().await;
         }
-        // Anything left in the group (the leader is gone or reaped).
-        signal_group(self.pid, libc::SIGKILL);
     }
 }
 
@@ -182,7 +186,7 @@ async fn preflight(node: &std::path::Path, package_dir: &std::path::Path) -> Res
     }
     let marker = package_dir.join(PIN_MARKER);
     match std::fs::read_to_string(&marker) {
-        Ok(c) if c.trim() == PINNED_COMMIT => Ok(()),
+        Ok(c) if c.trim() == PINNED_COMMIT => verify_checkout(package_dir),
         Ok(c) => Err(OpenspecError::unavailable(
             UnavailableReason::PinMismatch,
             format!("{} is {}, binone pins {PINNED_COMMIT}", package_dir.display(), c.trim()),
@@ -191,6 +195,28 @@ async fn preflight(node: &std::path::Path, package_dir: &std::path::Path) -> Res
             UnavailableReason::PinMismatch,
             format!("{}: {e} (run scripts/fetch-openspec-mcp.sh)", marker.display()),
         )),
+    }
+}
+
+/// The marker is only a statement; when the package is a git checkout, also compare the real HEAD.
+fn verify_checkout(package_dir: &std::path::Path) -> Result<(), OpenspecError> {
+    if !package_dir.join(".git").exists() {
+        return Ok(()); // an installed copy: only the marker (self-declared) can be checked
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(package_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| OpenspecError::unavailable(UnavailableReason::PinMismatch, format!("git rev-parse: {e}")))?;
+    let head = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && head.trim() == PINNED_COMMIT {
+        Ok(())
+    } else {
+        Err(OpenspecError::unavailable(
+            UnavailableReason::PinMismatch,
+            format!("{} HEAD is {:?}, binone pins {PINNED_COMMIT}", package_dir.display(), head.trim()),
+        ))
     }
 }
 

@@ -1,23 +1,28 @@
 //! (h) the child starts and binone can call its tools, (i) a child that cannot
-//! start or dies gives a distinguishable error while everything else keeps
-//! running, (j) no child outlives binone. The child is the mock MCP server.
+//! start, hangs or dies gives a distinguishable error while the rest keeps running,
+//! (j) no child, grandchild included, outlives binone. The child is the mock MCP server.
+//! Waits poll with generous deadlines (no fixed sleeps that decide a result).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use binone_openspec::{
-    Launch, Operation, OpenspecConfig, OpenspecError, OpenspecService, ServiceStatus, UnavailableReason,
-    UNSUPPORTED_OPERATIONS,
+    OpenspecConfig, OpenspecError, OpenspecService, ServiceStatus, UnavailableReason, UNSUPPORTED_OPERATIONS,
 };
 
-fn mock() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_mock-openspec"))
+/// Examples are built by `cargo test` into target/<profile>/examples.
+fn example(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.parent().unwrap().parent().unwrap().join("examples").join(name)
 }
 
 fn cfg(args: &[&str]) -> OpenspecConfig {
-    let mut c = OpenspecConfig::custom(mock(), args.iter().map(|s| s.to_string()).collect(), std::env::temp_dir());
-    c.ready_timeout = Duration::from_secs(5);
-    c.restart_backoff = Duration::from_millis(300);
+    let mut c = OpenspecConfig::custom(example("mock-openspec"), args.iter().map(|s| s.to_string()).collect(), std::env::temp_dir());
+    c.reaper = Some(PathBuf::from(env!("CARGO_BIN_EXE_openspec-reaper")));
+    c.ready_timeout = Duration::from_secs(10);
+    c.restart_backoff = Duration::from_secs(3600); // tests that want a restart set ZERO
+    c.call_timeout = Duration::from_secs(30);
     c
 }
 
@@ -31,12 +36,13 @@ fn alive(pid: u32) -> bool {
             .unwrap_or(false)
 }
 
-async fn gone_within(pid: u32, secs: u64) -> bool {
-    for _ in 0..secs * 20 {
+async fn gone(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
         if !alive(pid) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     false
 }
@@ -48,12 +54,22 @@ fn pid_of(s: ServiceStatus) -> u32 {
     }
 }
 
+fn reason(e: &OpenspecError) -> UnavailableReason {
+    match e {
+        OpenspecError::Unavailable { reason, .. } => *reason,
+        other => panic!("not Unavailable: {other:?}"),
+    }
+}
+
+fn grandchild(text: &str) -> u32 {
+    text.strip_prefix("grandchild=").unwrap().parse().unwrap()
+}
+
 #[tokio::test]
 async fn h_child_starts_and_tools_work() {
     let svc = OpenspecService::new(cfg(&[]));
     svc.start().await.unwrap();
-    let pid = pid_of(svc.status().await);
-    assert!(alive(pid));
+    assert!(alive(pid_of(svc.status().await)));
 
     assert_eq!(svc.new_change(&["add-login", "--description", "x"]).await.unwrap().text, "created add-login");
     assert_eq!(svc.list(&["--json"]).await.unwrap().text, "store=default changes=add-login");
@@ -75,59 +91,156 @@ async fn h_lazy_start_on_first_call() {
 }
 
 #[tokio::test]
-async fn i_cannot_start_is_distinguishable_and_others_keep_running() {
+async fn h_child_gets_a_cleared_environment() {
+    std::env::set_var("BINONE_SECRET_FOR_TEST", "leak");
+    let mut c = cfg(&[]);
+    c.extra_env.push(("OPENSPEC_EXTRA".into(), "1".into()));
+    let svc = OpenspecService::new(c);
+    svc.start().await.unwrap();
+    let pid = pid_of(svc.status().await);
+    // The sidecar's environment is what the program inherits.
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    let env = String::from_utf8_lossy(&env);
+    assert!(!env.contains("BINONE_SECRET_FOR_TEST"), "{env}");
+    assert!(env.contains("OPENSPEC_EXTRA=1") && env.contains("PORT="));
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn i_cannot_start_is_distinguishable() {
     // Exits before listening.
     let svc = OpenspecService::new(cfg(&["--exit-immediately"]));
     let err = svc.start().await.unwrap_err();
-    assert!(matches!(err, OpenspecError::Unavailable { reason: UnavailableReason::ExitedEarly, .. }), "{err:?}");
+    assert_eq!(reason(&err), UnavailableReason::ExitedEarly, "{err:?}");
     assert_eq!(err.kind(), "external_unavailable");
     assert!(matches!(svc.status().await, ServiceStatus::Failed(_)));
+    // Within the backoff the recorded error is returned without another start.
+    assert_eq!(reason(&svc.list(&[]).await.unwrap_err()), UnavailableReason::ExitedEarly);
 
     // Alive but never listens.
     let mut c = cfg(&["--never-listen"]);
-    c.ready_timeout = Duration::from_millis(400);
+    c.ready_timeout = Duration::from_millis(500);
     let err = OpenspecService::new(c).start().await.unwrap_err();
-    assert!(matches!(err, OpenspecError::Unavailable { reason: UnavailableReason::NotReady, .. }), "{err:?}");
+    assert_eq!(reason(&err), UnavailableReason::NotReady, "{err:?}");
 
-    // Program missing.
-    let c = OpenspecConfig::custom("/nonexistent/openspec-mcp", vec![], std::env::temp_dir());
+    // Program missing (the sidecar reports it as an exit before listening).
+    let mut c = OpenspecConfig::custom("/nonexistent/openspec-mcp", vec![], std::env::temp_dir());
+    c.reaper = Some(PathBuf::from(env!("CARGO_BIN_EXE_openspec-reaper")));
     let err = OpenspecService::new(c).start().await.unwrap_err();
-    assert!(matches!(err, OpenspecError::Unavailable { reason: UnavailableReason::SpawnFailed, .. }), "{err:?}");
+    assert_eq!(reason(&err), UnavailableReason::ExitedEarly, "{err:?}");
+
+    // Sidecar missing.
+    let mut c = cfg(&[]);
+    c.reaper = Some("/nonexistent/openspec-reaper".into());
+    let err = OpenspecService::new(c).start().await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::SpawnFailed, "{err:?}");
 
     // The real launch on this host: node 22 < 24 (or a missing build) is reported, not hidden.
     let c = OpenspecConfig::pinned("node", "/nonexistent/openspec-mcp", std::env::temp_dir());
     let err = OpenspecService::new(c).start().await.unwrap_err();
-    assert!(matches!(err, OpenspecError::Unavailable { .. }), "{err:?}");
-
-    // Other work in the same runtime is unaffected while the child is down:
-    // calls fail fast with the error, and an unrelated task completes.
-    let other = tokio::spawn(async { 40 + 2 });
-    let call = svc.list(&[]).await.unwrap_err();
-    assert!(matches!(call, OpenspecError::Unavailable { .. }));
-    assert_eq!(other.await.unwrap(), 42);
+    assert!(matches!(reason(&err), UnavailableReason::NodeTooOld | UnavailableReason::NodeMissing | UnavailableReason::PinMismatch), "{err:?}");
 }
 
 #[tokio::test]
-async fn i_crash_is_reported_then_recovers_after_backoff() {
-    let svc = OpenspecService::new(cfg(&["--crash-after-ms=700"]));
+async fn i_crash_mid_call_is_crashed_and_restarts_after_backoff() {
+    let mut c = cfg(&[]);
+    c.restart_backoff = Duration::from_secs(3600);
+    let svc = OpenspecService::new(c);
     svc.start().await.unwrap();
     let pid = pid_of(svc.status().await);
-    svc.list(&[]).await.unwrap();
 
-    assert!(gone_within(pid, 5).await, "mock should have crashed");
-    let err = svc.list(&[]).await.unwrap_err();
-    assert!(matches!(err, OpenspecError::Unavailable { reason: UnavailableReason::Crashed, .. }), "{err:?}");
-    // Within the backoff the same error comes back without a restart.
-    let err2 = svc.list(&[]).await.unwrap_err();
-    assert!(matches!(err2, OpenspecError::Unavailable { reason: UnavailableReason::Crashed, .. }), "{err2:?}");
+    let err = svc.new_change(&["die"]).await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::Crashed, "{err:?}");
+    assert!(gone(pid).await);
+    // Within the backoff: the same error, no restart.
+    assert_eq!(reason(&svc.list(&[]).await.unwrap_err()), UnavailableReason::Crashed);
+    assert!(matches!(svc.status().await, ServiceStatus::Failed(_)));
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    // After the backoff the next call restarts the child (it will crash again later; not awaited).
-    let out = svc.list(&[]).await.unwrap();
-    assert_eq!(out.text, "store=default changes=");
-    let new_pid = pid_of(svc.status().await);
-    assert_ne!(new_pid, pid);
+    let mut c = cfg(&[]);
+    c.restart_backoff = Duration::ZERO;
+    let svc = OpenspecService::new(c);
+    svc.start().await.unwrap();
+    let pid = pid_of(svc.status().await);
+    assert_eq!(reason(&svc.new_change(&["die"]).await.unwrap_err()), UnavailableReason::Crashed);
+    // No backoff: the next call starts a new child.
+    assert_eq!(svc.list(&[]).await.unwrap().text, "store=default changes=");
+    assert_ne!(pid_of(svc.status().await), pid);
     svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn m1_hung_call_times_out_kills_the_child_and_is_restartable() {
+    let mut c = cfg(&[]);
+    c.call_timeout = Duration::from_millis(500);
+    c.restart_backoff = Duration::ZERO;
+    let svc = OpenspecService::new(c);
+    svc.start().await.unwrap();
+    let pid = pid_of(svc.status().await);
+
+    let err = svc.status_of(&["hang"]).await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::Timeout, "{err:?}");
+    assert_eq!(err.kind(), "external_unavailable");
+    assert!(gone(pid).await, "hung child still alive");
+    assert!(matches!(svc.status().await, ServiceStatus::Failed(_)));
+
+    // Restartable: the next call brings up a new child.
+    assert_eq!(svc.list(&[]).await.unwrap().text, "store=default changes=");
+    assert_ne!(pid_of(svc.status().await), pid);
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn m2_status_and_other_calls_are_not_stuck_while_starting() {
+    // The child takes 1.5 s to start listening.
+    let svc = Arc::new(OpenspecService::new(cfg(&["--listen-after-ms=1500"])));
+    let starter = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.list(&[]).await }
+    });
+    // Wait (polling) until the start is in progress.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while svc.status().await != ServiceStatus::Starting {
+        assert!(Instant::now() < deadline, "never saw Starting");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // While it starts: status() answers, another call fails at once with `Starting`.
+    let t = Instant::now();
+    assert_eq!(svc.status().await, ServiceStatus::Starting);
+    let err = svc.list(&[]).await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::Starting, "{err:?}");
+    assert_eq!(reason(&svc.start().await.unwrap_err()), UnavailableReason::Starting);
+    assert!(t.elapsed() < Duration::from_millis(1000), "blocked by the start: {:?}", t.elapsed());
+    // The first call finishes normally.
+    assert_eq!(starter.await.unwrap().unwrap().text, "store=default changes=");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn m2_shutdown_during_start_leaves_nothing_running() {
+    let svc = Arc::new(OpenspecService::new(cfg(&["--listen-after-ms=1500"])));
+    let starter = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.list(&[]).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while svc.status().await != ServiceStatus::Starting {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    svc.shutdown().await; // returns at once, not after the start
+    let err = starter.await.unwrap().unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::ShutDown, "{err:?}");
+    assert_eq!(svc.status().await, ServiceStatus::Stopped);
+}
+
+#[tokio::test]
+async fn l3_after_shutdown_the_reason_is_not_crashed() {
+    let svc = OpenspecService::new(cfg(&[]));
+    svc.start().await.unwrap();
+    svc.shutdown().await;
+    let err = svc.list(&[]).await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::ShutDown, "{err:?}");
+    assert_eq!(svc.status().await, ServiceStatus::Stopped);
 }
 
 #[tokio::test]
@@ -141,42 +254,51 @@ async fn unsupported_operations_are_distinct_errors() {
     }
     // It does not even need the child.
     assert_eq!(svc.status().await, ServiceStatus::NotStarted);
-    assert!(matches!(Operation::InstructionGet.error(), OpenspecError::Unsupported { .. }));
 }
 
 #[tokio::test]
-async fn j_shutdown_and_drop_leave_no_child() {
+async fn j_shutdown_leaves_no_child_and_no_grandchild() {
     let svc = OpenspecService::new(cfg(&[]));
     svc.start().await.unwrap();
     let pid = pid_of(svc.status().await);
+    let g = grandchild(&svc.new_change(&["spawn-grandchild"]).await.unwrap().text);
+    assert!(alive(pid) && alive(g));
     svc.shutdown().await;
-    assert!(gone_within(pid, 5).await, "child alive after shutdown");
-    assert_eq!(svc.status().await, ServiceStatus::Stopped);
+    assert!(gone(pid).await, "child alive after shutdown");
+    assert!(gone(g).await, "grandchild alive after shutdown");
     svc.shutdown().await; // idempotent
-
-    let svc = OpenspecService::new(cfg(&[]));
-    svc.start().await.unwrap();
-    let pid = pid_of(svc.status().await);
-    drop(svc);
-    assert!(gone_within(pid, 5).await, "child alive after drop");
 }
 
 #[tokio::test]
-async fn j_child_dies_when_the_host_is_killed() {
+async fn j_drop_leaves_no_child_and_no_grandchild() {
+    let svc = OpenspecService::new(cfg(&[]));
+    svc.start().await.unwrap();
+    let pid = pid_of(svc.status().await);
+    let g = grandchild(&svc.new_change(&["spawn-grandchild"]).await.unwrap().text);
+    drop(svc);
+    assert!(gone(pid).await, "child alive after drop");
+    assert!(gone(g).await, "grandchild alive after drop");
+}
+
+#[tokio::test]
+async fn j_host_killed_leaves_no_child_and_no_grandchild() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    let mut host = Command::new(env!("CARGO_BIN_EXE_host-harness"))
-        .arg(mock())
+    let mut host = Command::new(example("host-harness"))
+        .arg(example("mock-openspec"))
+        .arg(env!("CARGO_BIN_EXE_openspec-reaper"))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut line = String::new();
     BufReader::new(host.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let pid: u32 = line.trim().parse().unwrap();
-    assert!(alive(pid));
+    let pids: Vec<u32> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let (child, g) = (pids[0], pids[1]);
+    assert!(alive(child) && alive(g));
     host.kill().unwrap(); // SIGKILL: no cleanup code runs in the host
     host.wait().unwrap();
-    assert!(gone_within(pid, 5).await, "child outlived a killed host");
+    assert!(gone(child).await, "child outlived a killed host");
+    assert!(gone(g).await, "grandchild outlived a killed host");
 }
 
 #[test]
@@ -184,5 +306,4 @@ fn pin_file_matches_the_constant() {
     let pin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openspec-mcp.pin")).unwrap();
     assert!(pin.lines().any(|l| l == format!("commit={}", binone_openspec::PINNED_COMMIT)));
     assert!(pin.lines().any(|l| l == format!("node_min={}", binone_openspec::PINNED_NODE_MIN)));
-    let _ = Launch::Custom { program: "x".into(), args: vec![], cwd: None };
 }

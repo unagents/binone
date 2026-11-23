@@ -3,7 +3,10 @@
 //! in-memory changes. Failure modes are chosen by argument:
 //!   --exit-immediately        exit 3 before listening
 //!   --never-listen            stay alive, never open the port
-//!   --crash-after-ms=N        exit 9 N ms after listening
+//!   --listen-after-ms=N       wait N ms before opening the port (a slow start)
+//! Tool behaviours chosen by the change name: `new die` exits the process (a crash mid-call),
+//! `new spawn-grandchild` starts a `sleep` in the same group and returns its pid,
+//! `status hang` never answers.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +41,13 @@ impl Mock {
     #[tool(description = "new change")]
     fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
         let name = a.args.unwrap_or_default().into_iter().next().ok_or("change name required")?;
+        if name == "die" {
+            std::process::exit(9);
+        }
+        if name == "spawn-grandchild" {
+            let g = std::process::Command::new("sleep").arg("600").spawn().map_err(|e| e.to_string())?;
+            return Ok(format!("grandchild={}", g.id()));
+        }
         let mut c = self.changes.lock().unwrap();
         if c.contains(&name) {
             return Err(format!("change '{name}' already exists"));
@@ -47,8 +57,12 @@ impl Mock {
     }
 
     #[tool(description = "status")]
-    fn status(&self, Parameters(a): Parameters<CallArgs>) -> String {
-        format!("status args={:?}", a.args.unwrap_or_default())
+    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> String {
+        let args = a.args.unwrap_or_default();
+        if args.first().map(String::as_str) == Some("hang") {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        format!("status args={args:?}")
     }
 }
 
@@ -68,6 +82,9 @@ async fn main() {
     if args.iter().any(|a| a == "--never-listen") {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
+    if let Some(ms) = args.iter().find_map(|a| a.strip_prefix("--listen-after-ms=")) {
+        tokio::time::sleep(Duration::from_millis(ms.parse().expect("ms"))).await;
+    }
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port = std::env::var("PORT").expect("PORT");
     let changes = Arc::new(Mutex::new(Vec::new()));
@@ -78,12 +95,5 @@ async fn main() {
     );
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await.expect("bind");
-    if let Some(ms) = args.iter().find_map(|a| a.strip_prefix("--crash-after-ms=")) {
-        let ms: u64 = ms.parse().expect("ms");
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            std::process::exit(9);
-        });
-    }
     axum::serve(listener, router).await.expect("serve");
 }
