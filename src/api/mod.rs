@@ -1,10 +1,12 @@
 //! HTTP entry points: key issuance (`POST /key`) and GraphQL (`POST /graphql`).
 //!
 //! Requests without an `Origin` header are accepted (the desktop client calls
-//! from its native side); MCP's Origin validation is a separate milestone.
+//! from its native side). When an `Origin` is present it must be one of the
+//! configured `http.allowed_origins` (403 otherwise), for `/graphql` and `/mcp`.
 //! Keys are never logged or placed in error bodies.
 
 pub mod graphql;
+pub mod mcp;
 
 use crate::keys::ApiKey;
 use crate::service::Service;
@@ -35,6 +37,7 @@ pub fn router(service: Arc<Service>) -> Router {
     };
     let authed = Router::new()
         .route("/graphql", post(graphql_handler))
+        .nest_service("/mcp", mcp::service(state.service.clone()))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
     Router::new()
         .route("/key", post(issue_key))
@@ -55,6 +58,15 @@ async fn issue_key(
 }
 
 async fn require_key(State(s): State<ApiState>, req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let ok = origin
+            .to_str()
+            .map(|o| s.service.config().origin_allowed(o))
+            .unwrap_or(false);
+        if !ok {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)

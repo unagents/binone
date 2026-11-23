@@ -3,11 +3,17 @@
 //! INVALID_INPUT, NOT_FOUND, CONFLICT, EXTERNAL_UNAVAILABLE,
 //! EXTERNAL_OUTCOME_UNKNOWN, INTERNAL.
 
+use crate::boundary::Artifact;
 use crate::error::{CoreError, ErrorKind};
-use crate::model::{Request, RequestId, Version};
-use crate::service::{ListFilter, RequestSummary, SaveDraft, Service, SortOrder};
+use crate::model::{Notification, Wait};
+use crate::model::{QuestionId, Request, RequestId, Version};
+use crate::service::{
+    AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestDetail, RequestSummary,
+    SaveDraft, Service, SettingsView, SortOrder,
+};
 use async_graphql::{
-    Context, EmptySubscription, ErrorExtensions, InputObject, Object, Result, Schema, SimpleObject,
+    Context, EmptySubscription, ErrorExtensions, InputObject, Json, Object, Result, Schema,
+    SimpleObject,
 };
 use std::sync::Arc;
 
@@ -192,6 +198,62 @@ impl Query {
             .map_err(gql_err)?;
         Ok(d.request.into())
     }
+
+    /// Full detail as JSON: steps, waits, intakes, allowed operations, merged
+    /// history, and `missing_sources` (information that could not be read).
+    async fn request_detail(&self, ctx: &Context<'_>, id: String) -> Result<Json<RequestDetail>> {
+        let d = svc(ctx)?
+            .get_request(&RequestId::new(id))
+            .await
+            .map_err(gql_err)?;
+        Ok(Json(d))
+    }
+
+    /// Content and version of an artifact. Unreadable = an error, not empty.
+    async fn artifact(
+        &self,
+        ctx: &Context<'_>,
+        request_id: String,
+        artifact_ref: String,
+    ) -> Result<Json<Artifact>> {
+        svc(ctx)?
+            .get_artifact(&RequestId::new(request_id), &artifact_ref)
+            .await
+            .map(Json)
+            .map_err(gql_err)
+    }
+
+    async fn conversation(&self, ctx: &Context<'_>, request_id: String) -> Result<Option<String>> {
+        svc(ctx)?
+            .get_conversation(&RequestId::new(request_id))
+            .await
+            .map_err(gql_err)
+    }
+
+    async fn notifications(
+        &self,
+        ctx: &Context<'_>,
+        limit: Option<u32>,
+    ) -> Result<Json<Vec<Notification>>> {
+        svc(ctx)?
+            .list_notifications(limit)
+            .map(Json)
+            .map_err(gql_err)
+    }
+
+    async fn projects(&self, ctx: &Context<'_>) -> Result<Vec<String>> {
+        svc(ctx)?.list_projects().map_err(gql_err)
+    }
+
+    /// Server settings plus the read-only values that come from the config file.
+    async fn settings(&self, ctx: &Context<'_>) -> Result<Json<SettingsView>> {
+        svc(ctx)?.get_settings().map(Json).map_err(gql_err)
+    }
+
+    /// How the agent on the client side connects to `/mcp`.
+    async fn agent_mcp_config(&self, ctx: &Context<'_>) -> Result<Json<AgentMcpConfig>> {
+        Ok(Json(svc(ctx)?.get_agent_mcp_config()))
+    }
 }
 
 pub struct Mutation;
@@ -226,5 +288,77 @@ impl Mutation {
             .submit_request(&RequestId::new(id), Version(version))
             .map(Into::into)
             .map_err(gql_err)
+    }
+
+    /// Approve (`{"type":"approve"}`) or request revision
+    /// (`{"type":"revise","instruction":"..."}`) of the proposal version the
+    /// request waits for. A decision on an old version is a conflict.
+    async fn decide_approval(
+        &self,
+        ctx: &Context<'_>,
+        request_id: String,
+        proposal_ref: String,
+        proposal_version: i64,
+        decision: Json<crate::service::Decision>,
+    ) -> Result<Json<Vec<Wait>>> {
+        svc(ctx)?
+            .decide_approval(DecideApproval {
+                request_id: RequestId::new(request_id),
+                proposal_ref,
+                proposal_version,
+                decision: decision.0,
+            })
+            .map(Json)
+            .map_err(gql_err)
+    }
+
+    /// Answer a question with one of its choices.
+    async fn answer_question(
+        &self,
+        ctx: &Context<'_>,
+        request_id: String,
+        question_id: String,
+        choice: String,
+    ) -> Result<bool> {
+        svc(ctx)?
+            .answer_question(AnswerQuestion {
+                request_id: RequestId::new(request_id),
+                question_id: QuestionId::new(question_id),
+                choice,
+            })
+            .await
+            .map_err(gql_err)?;
+        Ok(true)
+    }
+
+    async fn create_project(&self, ctx: &Context<'_>, name: String) -> Result<String> {
+        svc(ctx)?.create_project(&name).map_err(gql_err)
+    }
+
+    /// Replace the editable settings (`lanes`, `kinds`, `scheduler_interval_secs`,
+    /// `bantou_endpoint`, `memory_endpoint`). The key IP ranges and allowed
+    /// origins come from the config file and are not editable here.
+    async fn update_settings(
+        &self,
+        ctx: &Context<'_>,
+        settings: Json<crate::service::Settings>,
+    ) -> Result<Json<SettingsView>> {
+        svc(ctx)?
+            .update_settings(settings.0)
+            .map(Json)
+            .map_err(gql_err)
+    }
+
+    async fn register_conversation(
+        &self,
+        ctx: &Context<'_>,
+        request_id: String,
+        conversation_id: String,
+    ) -> Result<bool> {
+        svc(ctx)?
+            .register_conversation(&RequestId::new(request_id), &conversation_id)
+            .await
+            .map_err(gql_err)?;
+        Ok(true)
     }
 }

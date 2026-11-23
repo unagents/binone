@@ -1,6 +1,5 @@
-//! Minimal server process for the core: loads the config, opens the store and
-//! runs the scheduler and the HTTP entry points (key issuance, GraphQL) until
-//! Ctrl-C. MCP is added later.
+//! Server process: loads the config, opens the store, runs the scheduler and
+//! the HTTP entry points (`/key`, `/graphql`, `/mcp`) until Ctrl-C / SIGTERM.
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
@@ -24,11 +23,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Config::default(),
     };
     let store = Arc::new(Store::open(&config.storage.db_path)?);
-    let service = Arc::new(Service::new(
-        store,
-        Arc::new(config),
-        Boundaries::unconnected(),
-    )?);
+    let mut boundaries = Boundaries::unconnected();
+    let openspec_child = binone::openspec_child::from_config(&config);
+    if let Some(child) = &openspec_child {
+        boundaries.openspec = child.clone();
+    }
+    let service = Arc::new(Service::new(store, Arc::new(config), boundaries)?);
     let addr = service.config().listen_addr();
     let router = binone::api::router(service.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -38,10 +38,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     handle.stop().await;
+    if let Some(child) = openspec_child {
+        child.shutdown().await;
+    }
     Ok(())
+}
+
+/// Ctrl-C (SIGINT) or SIGTERM.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }

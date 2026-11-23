@@ -1,0 +1,609 @@
+//! End-to-end checks of the HTTP entries (`/key`, `/graphql`, `/mcp`) over a
+//! real loopback listener, plus the openspec-mcp binding and key-leak checks.
+
+use binone::boundary::Boundaries;
+use binone::config::Config;
+use binone::openspec_child::OpenSpecChild;
+use binone::service::Service;
+use binone::store::Store;
+use binone_openspec::OpenspecConfig;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// One global TRACE-level subscriber recording every log line of this binary.
+fn log_buf() -> &'static LogBuf {
+    static BUF: OnceLock<LogBuf> = OnceLock::new();
+    BUF.get_or_init(|| {
+        let b = LogBuf::default();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(b.clone())
+            .with_ansi(false)
+            .init();
+        b
+    })
+}
+
+struct Server {
+    base: String,
+    svc: Arc<Service>,
+}
+
+async fn start_with(origins: &[&str], boundaries: Boundaries) -> Server {
+    log_buf();
+    let mut cfg = Config::default();
+    cfg.keys.allowed_ranges = vec!["127.0.0.1/32".into()];
+    cfg.http.allowed_origins = origins.iter().map(|s| s.to_string()).collect();
+    let svc = Arc::new(
+        Service::new(
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(cfg),
+            boundaries,
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = binone::api::router(svc.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    Server {
+        base: format!("http://{addr}"),
+        svc,
+    }
+}
+
+async fn start() -> Server {
+    start_with(&[], Boundaries::unconnected()).await
+}
+
+async fn get_key(s: &Server) -> String {
+    let r = reqwest::Client::new()
+        .post(format!("{}/key", s.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    v["key"].as_str().unwrap().to_string()
+}
+
+async fn gql(s: &Server, key: &str, query: &str, vars: Value) -> Value {
+    let r = reqwest::Client::new()
+        .post(format!("{}/graphql", s.base))
+        .bearer_auth(key)
+        .json(&json!({ "query": query, "variables": vars }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    r.json().await.unwrap()
+}
+
+/// A minimal MCP client over Streamable HTTP (JSON-RPC; replies are plain JSON
+/// or a single SSE `data:` event).
+struct Mcp {
+    url: String,
+    key: String,
+    session: Option<String>,
+    next_id: u64,
+}
+
+fn rpc_body(text: &str) -> Value {
+    if let Some(line) = text.lines().find_map(|l| l.strip_prefix("data:")) {
+        if !line.trim().is_empty() {
+            return serde_json::from_str(line.trim()).unwrap();
+        }
+    }
+    for line in text.lines().filter_map(|l| l.strip_prefix("data:")) {
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            return v;
+        }
+    }
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+impl Mcp {
+    async fn open(s: &Server, key: &str) -> Mcp {
+        let mut m = Mcp {
+            url: format!("{}/mcp", s.base),
+            key: key.to_string(),
+            session: None,
+            next_id: 1,
+        };
+        let init = m
+            .send(
+                json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"test","version":"0"}}}),
+            )
+            .await;
+        assert!(init["result"]["serverInfo"].is_object(), "{init}");
+        m.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await;
+        m
+    }
+
+    async fn send(&mut self, body: Value) -> Value {
+        let mut rb = reqwest::Client::new()
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(sid) = &self.session {
+            rb = rb.header("mcp-session-id", sid);
+        }
+        let r = rb.send().await.unwrap();
+        assert!(r.status().is_success(), "status {}", r.status());
+        if let Some(sid) = r.headers().get("mcp-session-id") {
+            self.session = Some(sid.to_str().unwrap().to_string());
+        }
+        rpc_body(&r.text().await.unwrap())
+    }
+
+    /// (is_error, parsed JSON text of the first content item)
+    async fn call(&mut self, tool: &str, args: Value) -> (bool, Value) {
+        self.next_id += 1;
+        let v = self
+            .send(
+                json!({"jsonrpc":"2.0","id":self.next_id,"method":"tools/call",
+                "params":{"name":tool,"arguments":args}}),
+            )
+            .await;
+        let res = &v["result"];
+        assert!(res.is_object(), "{v}");
+        let text = res["content"][0]["text"].as_str().unwrap_or("null");
+        (
+            res["isError"].as_bool().unwrap_or(false),
+            serde_json::from_str(text).unwrap_or(Value::String(text.into())),
+        )
+    }
+}
+
+#[tokio::test]
+async fn mcp_requires_key_and_allowed_origin() {
+    let s = start_with(&["http://ok.example"], Boundaries::unconnected()).await;
+    let c = reqwest::Client::new();
+    let url = format!("{}/mcp", s.base);
+    let body = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+    let post = |b: &Value| {
+        c.post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .json(b)
+    };
+    assert_eq!(post(&body).send().await.unwrap().status(), 401);
+    assert_eq!(
+        post(&body)
+            .bearer_auth("bk_nope")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let key = get_key(&s).await;
+    assert_eq!(
+        post(&body)
+            .bearer_auth(&key)
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let ok = post(&body)
+        .bearer_auth(&key)
+        .header("origin", "http://ok.example")
+        .send()
+        .await
+        .unwrap();
+    assert!(ok.status().is_success(), "{}", ok.status());
+}
+
+#[tokio::test]
+async fn mcp_tools_share_the_service_with_graphql() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let mut m = Mcp::open(&s, &key).await;
+
+    let tools = m
+        .send(json!({"jsonrpc":"2.0","id":99,"method":"tools/list"}))
+        .await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for n in [
+        "save_draft",
+        "submit_request",
+        "list_requests",
+        "get_request",
+        "get_artifact",
+        "decide_approval",
+        "answer_question",
+        "list_notifications",
+        "create_project",
+        "list_projects",
+        "conversation_link",
+        "relay_memory",
+    ] {
+        assert!(names.contains(&n), "missing tool {n}: {names:?}");
+    }
+    // settings and the MCP config are GraphQL-only
+    assert!(!names.iter().any(|n| n.contains("settings")));
+
+    let (err, d) = m
+        .call(
+            "save_draft",
+            json!({"title":"t","project":"p","kind":"task","protocol":"spec-driven","body":"# b"}),
+        )
+        .await;
+    assert!(!err, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+    let ver = d["version"].as_i64().unwrap();
+
+    // a stale submit is a conflict, with the same code GraphQL uses
+    let (err, e) = m
+        .call("submit_request", json!({"id": id, "version": ver + 5}))
+        .await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "conflict", "{e}");
+    let (err, r) = m
+        .call("submit_request", json!({"id": id, "version": ver}))
+        .await;
+    assert!(!err, "{r}");
+    assert_eq!(r["lane"], "todo");
+
+    // the same request is visible through GraphQL
+    let v = gql(&s, &key, "{ requests { id lane } }", json!({})).await;
+    assert_eq!(v["data"]["requests"][0]["id"], id.as_str());
+
+    // failure to read an external source is reported
+    let (_, det) = m.call("get_request", json!({"id": id})).await;
+    assert!(
+        !det["missing_sources"].as_array().unwrap().is_empty(),
+        "{det}"
+    );
+    let (err, e) = m
+        .call(
+            "get_artifact",
+            json!({"request_id": id, "artifact_ref": "proposal"}),
+        )
+        .await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
+    let (err, e) = m.call("relay_memory", json!({"tool": "recall"})).await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
+
+    let (_, l) = m.call("list_requests", json!({"project":"p"})).await;
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    let (err, _) = m.call("create_project", json!({"name":"proj-a"})).await;
+    assert!(!err);
+    let (_, p) = m.call("list_projects", json!({})).await;
+    assert_eq!(p, json!(["p", "proj-a"]));
+}
+
+#[tokio::test]
+async fn graphql_covers_the_remaining_operations() {
+    let s = start().await;
+    let key = get_key(&s).await;
+
+    let v = gql(
+        &s,
+        &key,
+        r#"mutation { createProject(name: "pj") }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!(v["data"]["createProject"], "pj", "{v}");
+    let v = gql(&s, &key, "{ projects }", json!({})).await;
+    assert_eq!(v["data"]["projects"], json!(["pj"]));
+
+    let v = gql(
+        &s,
+        &key,
+        "{ settings agentMcpConfig notifications }",
+        json!({}),
+    )
+    .await;
+    assert!(v["errors"].is_null(), "{v}");
+    assert_eq!(v["data"]["agentMcpConfig"]["path"], "/mcp");
+    assert_eq!(
+        v["data"]["settings"]["allowed_ranges"],
+        json!(["127.0.0.1/32"])
+    );
+
+    // settings: edit and read back
+    let mut st = v["data"]["settings"]["settings"].clone();
+    st["scheduler_interval_secs"] = json!(77);
+    let v = gql(
+        &s,
+        &key,
+        "mutation($s: JSON!){ updateSettings(settings: $s) }",
+        json!({"s": st}),
+    )
+    .await;
+    assert_eq!(
+        v["data"]["updateSettings"]["settings"]["scheduler_interval_secs"], 77,
+        "{v}"
+    );
+    let v = gql(
+        &s,
+        &key,
+        "mutation($s: JSON!){ updateSettings(settings: $s) }",
+        json!({"s": {"lanes": [], "kinds": [], "scheduler_interval_secs": 5}}),
+    )
+    .await;
+    assert_eq!(v["errors"][0]["extensions"]["code"], "INVALID_INPUT", "{v}");
+
+    // unknown request: not found, with the code
+    let v = gql(&s, &key, r#"{ requestDetail(id: "nope") }"#, json!({})).await;
+    assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
+
+    // detail shows what could not be read
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("x".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let v = gql(
+        &s,
+        &key,
+        "query($i:String!){ requestDetail(id:$i) }",
+        json!({"i": d.id.as_str()}),
+    )
+    .await;
+    let missing = v["data"]["requestDetail"]["missing_sources"]
+        .as_array()
+        .unwrap();
+    assert!(missing.iter().any(|m| m["service"] == "open_spec"), "{v}");
+    let v = gql(
+        &s,
+        &key,
+        r#"query($i:String!){ artifact(requestId:$i, artifactRef:"p") }"#,
+        json!({"i": d.id.as_str()}),
+    )
+    .await;
+    assert_eq!(
+        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+        "{v}"
+    );
+    let v = gql(
+        &s,
+        &key,
+        r#"mutation($i:String!){ answerQuestion(requestId:$i, questionId:"q", choice:"a") }"#,
+        json!({"i": d.id.as_str()}),
+    )
+    .await;
+    assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
+}
+
+#[tokio::test]
+async fn approval_through_both_entries_gives_the_same_result() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("x".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = d.id.as_str().to_string();
+    // nothing is waiting: both entries refuse the same way
+    let v = gql(
+        &s,
+        &key,
+        "mutation($i:String!){ decideApproval(requestId:$i, proposalRef:\"p\", proposalVersion:1, decision:{type:\"approve\"}) }",
+        json!({"i": id}),
+    )
+    .await;
+    let g = v["errors"][0]["extensions"]["code"]
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    let mut m = Mcp::open(&s, &key).await;
+    let (err, e) = m
+        .call(
+            "decide_approval",
+            json!({"request_id": id, "proposal_ref":"p","proposal_version":1,"decision":"approve"}),
+        )
+        .await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], g.as_str(), "{v} / {e}");
+    let (err, e) = m
+        .call(
+            "decide_approval",
+            json!({"request_id": id, "proposal_ref":"p","proposal_version":1,"decision":"maybe"}),
+        )
+        .await;
+    assert!(err);
+    assert_eq!(e["error"]["code"], "invalid_input");
+}
+
+/// The key never shows up in logs, nor in any response except `/key`'s.
+#[tokio::test]
+async fn key_never_appears_in_logs_responses_or_storage() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let c = reqwest::Client::new();
+    let mut bodies = Vec::new();
+    for q in [
+        "{ serverInfo { version } }",
+        "{ settings }",
+        "{ agentMcpConfig }",
+        "{ nonexistent }",
+    ] {
+        let r = c
+            .post(format!("{}/graphql", s.base))
+            .bearer_auth(&key)
+            .json(&json!({ "query": q }))
+            .send()
+            .await
+            .unwrap();
+        bodies.push(r.text().await.unwrap());
+    }
+    // MCP traffic with the key, success and error
+    let mut m = Mcp::open(&s, &key).await;
+    bodies.push(m.call("list_projects", json!({})).await.1.to_string());
+    bodies.push(
+        m.call("get_request", json!({"id": "nope"}))
+            .await
+            .1
+            .to_string(),
+    );
+    // 401 with no key / a wrong key, on both entries
+    for url in ["graphql", "mcp"] {
+        for auth in [None, Some("bk_wrong_value_123")] {
+            let mut rb = c
+                .post(format!("{}/{url}", s.base))
+                .header("accept", "application/json, text/event-stream");
+            if let Some(a) = auth {
+                rb = rb.bearer_auth(a);
+            }
+            let r = rb
+                .json(&json!({"query":"{ serverInfo { version } }"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 401);
+            let t = r.text().await.unwrap();
+            assert!(!t.contains("bk_wrong_value_123"));
+            bodies.push(t);
+        }
+    }
+    for b in &bodies {
+        assert!(!b.contains(&key), "key in response body: {b}");
+    }
+    let apikey = binone::keys::ApiKey::from_presented(key.clone());
+    let logs = String::from_utf8(log_buf().0.lock().unwrap().clone()).unwrap();
+    assert!(!logs.contains(&key), "key in logs");
+    assert!(!logs.contains(apikey.hash().as_str()), "key hash in logs");
+    assert!(s.svc.verify_key(&apikey).unwrap());
+}
+
+/// openspec-mcp child: every operation of the boundary is refused with a
+/// distinguishable error, the child is never started for them, and
+/// `get_request` lists openspec as a missing source instead of "0 history".
+#[tokio::test]
+async fn openspec_child_binding_refuses_unsupported_operations_visibly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = OpenspecConfig::custom(
+        "/nonexistent/openspec-mcp-for-test",
+        vec![],
+        tmp.path().join("data"),
+    );
+    let child = Arc::new(OpenSpecChild::new(cfg));
+    let mut b = Boundaries::unconnected();
+    b.openspec = child.clone();
+    let s = start_with(&[], b).await;
+    let key = get_key(&s).await;
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("x".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let v = gql(
+        &s,
+        &key,
+        "query($i:String!){ requestDetail(id:$i) }",
+        json!({"i": d.id.as_str()}),
+    )
+    .await;
+    let m = v["data"]["requestDetail"]["missing_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["service"] == "open_spec")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(m["kind"], "external_unavailable");
+    assert!(
+        m["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported_by_openspec_mcp"),
+        "{m}"
+    );
+    assert!(v["data"]["requestDetail"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["source"] != "openspec"));
+
+    let v = gql(
+        &s,
+        &key,
+        r#"mutation($i:String!){ registerConversation(requestId:$i, conversationId:"c1") }"#,
+        json!({"i": d.id.as_str()}),
+    )
+    .await;
+    assert_eq!(
+        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+        "{v}"
+    );
+    assert!(v["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported_by_openspec_mcp"));
+
+    // none of that started the child
+    assert_eq!(
+        child.service().status().await,
+        binone_openspec::ServiceStatus::NotStarted
+    );
+    child.shutdown().await;
+}
+
+#[test]
+fn config_without_openspec_launch_stays_unconnected() {
+    assert!(binone::openspec_child::from_config(&Config::default()).is_none());
+    let mut c = Config::default();
+    c.openspec.command = Some("x".into());
+    assert!(binone::openspec_child::from_config(&c).is_some());
+}

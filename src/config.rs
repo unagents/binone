@@ -84,6 +84,14 @@ pub struct OpenSpecSection {
     pub args: Vec<String>,
     /// Pinned openspec-mcp version/revision (informational).
     pub pinned_version: Option<String>,
+    /// Directory of the pinned, built openspec-mcp package (see
+    /// `crates/binone-openspec`). With it, `command` is the node executable
+    /// (default `node`) and `args` is unused. Without it, `command` + `args`
+    /// is any program with the same launch contract (HOST/PORT, `/mcp`).
+    pub package_dir: Option<PathBuf>,
+    /// Data directory handed to openspec-mcp (`--data-dir`). Default: next to
+    /// the database file.
+    pub data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
