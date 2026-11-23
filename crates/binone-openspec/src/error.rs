@@ -10,6 +10,8 @@ pub enum UnavailableReason {
     NodeTooOld,
     PinMismatch,
     SpawnFailed,
+    /// The `openspec-reaper` sidecar is not where it is expected (see `OpenspecConfig::reaper`).
+    ReaperMissing,
     ExitedEarly,
     NotReady,
     ConnectFailed,

@@ -133,7 +133,8 @@ async fn i_cannot_start_is_distinguishable() {
     let mut c = cfg(&[]);
     c.reaper = Some("/nonexistent/openspec-reaper".into());
     let err = OpenspecService::new(c).start().await.unwrap_err();
-    assert_eq!(reason(&err), UnavailableReason::SpawnFailed, "{err:?}");
+    assert_eq!(reason(&err), UnavailableReason::ReaperMissing, "{err:?}");
+    assert_eq!(err.kind(), "external_unavailable");
 
     // The real launch on this host: node 22 < 24 (or a missing build) is reported, not hidden.
     let c = OpenspecConfig::pinned("node", "/nonexistent/openspec-mcp", std::env::temp_dir());
@@ -231,6 +232,65 @@ async fn m2_shutdown_during_start_leaves_nothing_running() {
     let err = starter.await.unwrap().unwrap_err();
     assert_eq!(reason(&err), UnavailableReason::ShutDown, "{err:?}");
     assert_eq!(svc.status().await, ServiceStatus::Stopped);
+}
+
+#[tokio::test]
+async fn h1_cancelled_start_does_not_leave_the_service_in_starting() {
+    // Backoff and everything else at their defaults: recovery must not depend on `restart_backoff`.
+    let svc = Arc::new(OpenspecService::new(cfg(&["--listen-after-ms=1500"])));
+    let starter = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.list(&[]).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while svc.status().await != ServiceStatus::Starting {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    starter.abort();
+    assert!(starter.await.unwrap_err().is_cancelled());
+
+    assert_eq!(svc.status().await, ServiceStatus::NotStarted);
+    // The next call starts normally (it is not told `Starting`).
+    assert_eq!(svc.list(&[]).await.unwrap().text, "store=default changes=");
+    let pid = pid_of(svc.status().await);
+    svc.shutdown().await;
+    assert!(gone(pid).await);
+}
+
+#[tokio::test]
+async fn h1_cancelled_start_call_via_timeout_and_start_api() {
+    let svc = OpenspecService::new(cfg(&["--listen-after-ms=1500"]));
+    assert!(tokio::time::timeout(Duration::from_millis(300), svc.start()).await.is_err());
+    assert_eq!(svc.status().await, ServiceStatus::NotStarted);
+    svc.start().await.unwrap();
+    assert!(matches!(svc.status().await, ServiceStatus::Running { .. }));
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn m_a_start_after_shutdown_is_shut_down() {
+    let svc = OpenspecService::new(cfg(&[]));
+    svc.start().await.unwrap();
+    svc.shutdown().await;
+    let err = svc.start().await.unwrap_err();
+    assert_eq!(reason(&err), UnavailableReason::ShutDown, "{err:?}");
+    assert_eq!(svc.status().await, ServiceStatus::Stopped);
+}
+
+#[tokio::test]
+async fn l_a_proxy_and_cert_variables_are_passed_but_secrets_are_not() {
+    std::env::set_var("HTTPS_PROXY", "http://proxy.invalid:3128");
+    std::env::set_var("NODE_EXTRA_CA_CERTS", "/etc/ssl/ca.pem");
+    std::env::set_var("BINONE_API_KEY", "secret");
+    let svc = OpenspecService::new(cfg(&[]));
+    svc.start().await.unwrap();
+    let pid = pid_of(svc.status().await);
+    let env = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/environ")).unwrap()).into_owned();
+    assert!(env.contains("HTTPS_PROXY=http://proxy.invalid:3128") && env.contains("NODE_EXTRA_CA_CERTS=/etc/ssl/ca.pem"), "{env}");
+    assert!(!env.contains("BINONE_API_KEY"), "{env}");
+    svc.shutdown().await;
 }
 
 #[tokio::test]

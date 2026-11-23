@@ -9,7 +9,7 @@ use rmcp::model::{CallToolRequestParams, ClientConfig, InitializeRequestParams, 
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 use crate::child::ChildProcess;
 use crate::config::OpenspecConfig;
@@ -51,6 +51,7 @@ enum State {
 
 pub struct OpenspecService {
     cfg: OpenspecConfig,
+    /// Never held across an await (a std mutex, so a guard can restore it in `Drop`).
     state: Mutex<State>,
     next_gen: std::sync::atomic::AtomicU64,
 }
@@ -73,11 +74,12 @@ impl OpenspecService {
     /// If another caller is already starting it, this returns `Starting` at once.
     pub async fn start(&self) -> Result<(), OpenspecError> {
         {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap();
             reap(&mut st);
             match &*st {
                 State::Running(_) => return Ok(()),
                 State::Starting => return Err(starting()),
+                State::Stopped => return Err(shut_down()),
                 _ => *st = State::Starting,
             }
         }
@@ -85,7 +87,7 @@ impl OpenspecService {
     }
 
     pub async fn status(&self) -> ServiceStatus {
-        let mut st = self.state.lock().await;
+        let mut st = self.state.lock().unwrap();
         reap(&mut st);
         match &*st {
             State::NotStarted => ServiceStatus::NotStarted,
@@ -99,7 +101,7 @@ impl OpenspecService {
     /// Stop the child and everything it started. Idempotent. A start in progress is
     /// cancelled: what it brings up is stopped as soon as it is ready.
     pub async fn shutdown(&self) {
-        let old = std::mem::replace(&mut *self.state.lock().await, State::Stopped);
+        let old = std::mem::replace(&mut *self.state.lock().unwrap(), State::Stopped);
         if let State::Running(mut r) = old {
             let _ = r.client.close().await;
             r.child.stop().await;
@@ -163,7 +165,7 @@ impl OpenspecService {
     /// A usable client, starting the child if the state allows it.
     async fn acquire(&self) -> Result<(Peer<RoleClient>, u64), OpenspecError> {
         {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap();
             reap(&mut st);
             match &*st {
                 State::Running(r) => return Ok((r.client.peer().clone(), r.gen)),
@@ -178,27 +180,44 @@ impl OpenspecService {
 
     /// Runs with the state already set to `Starting`; the lock is not held while starting.
     async fn do_start(&self) -> Result<(Peer<RoleClient>, u64), OpenspecError> {
+        // If this future is dropped while connecting (the caller was cancelled), the guard puts
+        // the state back so the next call can start; what was spawned is torn down by the
+        // sidecar when its pipe is dropped with the future.
+        let mut guard = StartGuard { svc: self, armed: true };
         let started = self.connect().await;
-        let mut st = self.state.lock().await;
-        if !matches!(&*st, State::Starting) {
-            // shutdown() ran meanwhile: do not keep what was just brought up.
-            drop(st);
-            if let Ok(mut r) = started {
-                let _ = r.client.close().await;
-                r.child.stop().await;
-            }
-            return Err(shut_down());
+        guard.armed = false;
+        enum Outcome {
+            Done(Result<(Peer<RoleClient>, u64), OpenspecError>),
+            Cancelled(Option<Running>),
         }
-        match started {
-            Ok(run) => {
-                let out = (run.client.peer().clone(), run.gen);
-                *st = State::Running(run);
-                Ok(out)
+        let outcome = {
+            let mut st = self.state.lock().unwrap();
+            if !matches!(&*st, State::Starting) {
+                // shutdown() ran meanwhile: do not keep what was just brought up.
+                Outcome::Cancelled(started.ok())
+            } else {
+                match started {
+                    Ok(run) => {
+                        let out = (run.client.peer().clone(), run.gen);
+                        *st = State::Running(run);
+                        Outcome::Done(Ok(out))
+                    }
+                    Err(error) => {
+                        tracing::warn!("openspec-mcp start failed: {error}");
+                        *st = State::Failed { error: error.clone(), at: Instant::now() };
+                        Outcome::Done(Err(error))
+                    }
+                }
             }
-            Err(error) => {
-                tracing::warn!("openspec-mcp start failed: {error}");
-                *st = State::Failed { error: error.clone(), at: Instant::now() };
-                Err(error)
+        };
+        match outcome {
+            Outcome::Done(r) => r,
+            Outcome::Cancelled(run) => {
+                if let Some(mut r) = run {
+                    let _ = r.client.close().await;
+                    r.child.stop().await;
+                }
+                Err(shut_down())
             }
         }
     }
@@ -229,7 +248,7 @@ impl OpenspecService {
     async fn fail(&self, gen: u64, reason: UnavailableReason, detail: String) -> OpenspecError {
         let error = OpenspecError::unavailable(reason, detail);
         let dead = {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap();
             match &*st {
                 State::Running(r) if r.gen == gen => {
                     std::mem::replace(&mut *st, State::Failed { error: error.clone(), at: Instant::now() })
@@ -248,7 +267,7 @@ impl OpenspecService {
     async fn watch_gone(&self, gen: u64) -> OpenspecError {
         loop {
             {
-                let mut st = self.state.lock().await;
+                let mut st = self.state.lock().unwrap();
                 reap(&mut st);
                 match &*st {
                     State::Running(r) if r.gen == gen => {}
@@ -267,7 +286,7 @@ impl OpenspecService {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             {
-                let mut st = self.state.lock().await;
+                let mut st = self.state.lock().unwrap();
                 reap(&mut st);
                 match &*st {
                     State::Running(r) if r.gen == gen => {}
@@ -282,6 +301,24 @@ impl OpenspecService {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         OpenspecError::unavailable(UnavailableReason::CallFailed, detail)
+    }
+}
+
+/// Restores `NotStarted` when a start is cancelled before it reached a result.
+struct StartGuard<'a> {
+    svc: &'a OpenspecService,
+    armed: bool,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.svc.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*st, State::Starting) {
+                tracing::warn!("openspec-mcp start was cancelled");
+                *st = State::NotStarted;
+            }
+        }
     }
 }
 

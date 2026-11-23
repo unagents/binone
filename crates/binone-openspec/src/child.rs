@@ -13,6 +13,15 @@ use tokio::process::{Child, ChildStdin, Command};
 use crate::config::{Launch, OpenspecConfig, PIN_MARKER, PINNED_COMMIT, PINNED_NODE_MIN};
 use crate::error::{OpenspecError, UnavailableReason};
 
+/// The only variables of binone's own environment the child gets (no secrets: nothing like API keys).
+pub const PASS_ENV: [&str; 22] = [
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+];
+
 pub struct ChildProcess {
     child: Child,
     /// Our end of the sidecar's lifeline. Dropping it tears the program down.
@@ -51,9 +60,15 @@ impl ChildProcess {
                 .and_then(|e| e.parent().map(|d| d.join("openspec-reaper")))
                 .unwrap_or_else(|| "openspec-reaper".into()),
         };
+        if !reaper.is_file() {
+            return Err(OpenspecError::unavailable(
+                UnavailableReason::ReaperMissing,
+                format!("{} not found: put openspec-reaper next to the server binary or set OpenspecConfig::reaper", reaper.display()),
+            ));
+        }
         let mut cmd = Command::new(&reaper);
         cmd.arg("--").arg(&program).args(&args).env_clear();
-        for k in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+        for k in PASS_ENV {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
             }

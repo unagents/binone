@@ -23,14 +23,19 @@ a mismatch is an error (`PinMismatch` / `NodeTooOld`), not a start.
 - The program runs under the `openspec-reaper` sidecar (bin of this crate; it is looked up next to the
   running executable, or set `OpenspecConfig::reaper`; ship both binaries together).
   Command: `openspec-reaper -- node <dest>/bin/openspec-mcp.mjs --data-dir=<data_dir>` (cwd `<dest>`).
-- Environment: cleared. Only `PATH HOME TMPDIR LANG LC_ALL TZ`, `HOST`/`PORT` (and `NITRO_HOST`/`NITRO_PORT`),
-  and `OpenspecConfig::extra_env` are passed. Default host `127.0.0.1`, a free port picked at start; `/mcp` is the path.
+- Environment: cleared. Only `child::PASS_ENV` is passed on from binone's own environment: `PATH HOME TMPDIR LANG LC_ALL TZ`,
+  `HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY` (and lower case), `SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS`, `XDG_*`;
+  plus `HOST`/`PORT` (and `NITRO_HOST`/`NITRO_PORT`) and `OpenspecConfig::extra_env`. Nothing else (no API keys, no binone settings).
+  A proxy URL is passed as it is, credentials in it included. Default host `127.0.0.1`, a free port picked at start; `/mcp` is the path.
   `data_dir` belongs to binone (openspec-mcp's own store; binone's requests stay in SQLite).
 - Ready = the port accepts a connection and the MCP `initialize` succeeds, within `ready_timeout`.
   stdout/stderr of the child go to `tracing` (target `openspec-mcp`).
-- The state lock is never held across a start, a stop or a call. While a start runs, `status()` returns
+- A start is cancel-safe: if the caller's future is dropped while the child starts, the state goes back to
+  `NotStarted` (the half-started child is torn down by the sidecar) and the next call starts normally.
+- The state lock (a std mutex) is never held across a start, a stop or a call. While a start runs, `status()` returns
   `Starting`, other calls and `start()` fail at once with `Unavailable{Starting}`, and `shutdown()` returns at
-  once (what the start brings up is stopped when it is ready).
+  once (what the start brings up is stopped when it is ready). `start()` and calls after `shutdown()` return
+  `Unavailable{ShutDown}`: a stopped service is not restarted; create a new `OpenspecService`.
 - Start failure (node missing/old, pin mismatch, sidecar missing, exited before listening, not ready,
   initialize failed) -> `Unavailable{reason, detail}`, recorded in `status()`. The next call retries once
   `restart_backoff` (5 s) has passed; within it the recorded error is returned at once. No background restart loop.
@@ -48,12 +53,27 @@ a mismatch is an error (`PinMismatch` / `NodeTooOld`), not a start.
   exists, `git rev-parse HEAD` must also equal the pinned commit. An installed copy without `.git` is checked by the
   marker alone (self-declared).
 
+## Using it from the server (root crate)
+
+The root `Cargo.toml` has this crate as a workspace member (`cargo test` at the root builds and tests it).
+It is not used by a handler yet. When the server uses it:
+- depend on it with `binone-openspec = { path = "crates/binone-openspec" }`;
+- build with `cargo build --workspace --release` so `openspec-reaper` is built next to `binone-server`
+  (`target/release/`), and install the two binaries into the same directory. The default sidecar path is
+  `openspec-reaper` next to the running executable; to put it elsewhere set `OpenspecConfig::reaper`
+  (a server setting, once the root config has one).
+- a missing sidecar is `Unavailable{ReaperMissing}` (kind `external_unavailable`), not a crash; the rest of the server keeps running.
+
 ## Known limits
 
 - The free port is chosen by binding and releasing it; another process could take it before the child binds
   (shows up as `ExitedEarly`/`NotReady`; the next call retries).
 - The child's HTTP port has no authentication and listens on loopback: any local process of the host can call it.
 - Calls to one child are not queued or limited by binone.
+- No automatic restart in the background: a down child is restarted by the next call after `restart_backoff`.
+- stdout/stderr lines of the child are logged as they are (a very long line is read in full).
+- A stopped service cannot be restarted (new `OpenspecService` instead); `status()` after `shutdown()` stays `Stopped`.
+- Unix only (process groups, signals, `/proc` in tests).
 - The real openspec-mcp is not exercised here (node >= 24 needed); only the launch contract is tested, with a mock.
 
 ## Errors (`OpenspecError::kind()`)

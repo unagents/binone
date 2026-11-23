@@ -35,3 +35,9 @@ uuid = { version = "1", features = ["v4"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+
+# crates/binone-openspec: the pinned openspec-mcp as a child process (own README). `cargo test`
+# at the root builds and tests it too. Build the workspace so `openspec-reaper` lands next to `binone-server`.
+[workspace]
+members = ["crates/binone-openspec"]
+default-members = [".", "crates/binone-openspec"]
