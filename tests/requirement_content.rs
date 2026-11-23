@@ -692,7 +692,7 @@ async fn a_requirement_without_a_change_cannot_have_its_body_read_and_says_why()
     let src = body_source(&d).unwrap();
     assert_eq!(
         src.reason,
-        Some(binone::service::MissingReason::ChangeUnset)
+        Some(binone::service::MissingReason::ChangeNotSet)
     );
     assert!(src
         .detail
@@ -706,7 +706,7 @@ async fn a_requirement_without_a_change_cannot_have_its_body_read_and_says_why()
     let ms = v["missing_sources"].as_array().unwrap();
     assert!(ms
         .iter()
-        .any(|x| x["item"] == "body" && x["reason"] == "change_unset"));
+        .any(|x| x["item"] == "body" && x["reason"] == "change_not_set"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -753,7 +753,7 @@ async fn a_peer_that_does_not_answer_show_is_reported_as_unreachable() {
     assert!(d.request.body_missing);
     assert_eq!(
         body_source(&d).unwrap().reason,
-        Some(binone::service::MissingReason::Unreachable)
+        Some(binone::service::MissingReason::Unavailable)
     );
 }
 
@@ -1108,7 +1108,7 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
     assert_eq!(r["title"], "via gql");
     assert!(r["body"].is_null());
     assert_eq!(r["bodyMissing"], true);
-    assert_eq!(r["bodyMissingReason"], "change_unset");
+    assert_eq!(r["bodyMissingReason"], "change_not_set");
     let (err, d) = mcp.call("get_request", json!({"id": id})).await;
     assert!(!err);
     assert_eq!(d["request"]["title"], r["title"]);

@@ -183,9 +183,9 @@ D-13 and D-14 are made):
 - `request` returns title, change, managed fields and lane. The body is read with openspec-mcp's `show`
   (artifact `requirement`) when the requirement has a change and `show` is offered. When it cannot be read,
   `body` is `null`, `bodyMissing` is `true`, `bodyMissingReason` says why, and `requestDetail.missing_sources` has
-  an entry with `item: "body"` and the same `reason`: `change_unset` (no change is written, so the body cannot be
+  an entry with `item: "body"` and the same `reason`: `change_not_set` (no change is written, so the body cannot be
   read from openspec-mcp), `show_unsupported` (the peer offers no `show`), `not_found` (`show` did not return it),
-  `unreachable` (no answer). An empty body is never returned for it. The scheduler does not hand such a request to
+  `unavailable` (no answer). An empty body is never returned for it. The scheduler does not hand such a request to
   bantou.
 
 The library crate `binone` holds the storage, progression rules, service layer,

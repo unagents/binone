@@ -789,7 +789,7 @@ impl Service {
             Err(e) => {
                 detail.missing_sources.push(body_missing_source(
                     ErrorKind::ExternalUnavailable,
-                    MissingReason::Unreachable,
+                    MissingReason::Unavailable,
                     "the requirement could not be listed, so its change is not known".into(),
                 ));
                 detail.missing_sources.push(MissingSource {
@@ -825,7 +825,7 @@ impl Service {
         let Some(change) = q.change.filter(|c| !c.is_empty()) else {
             detail.missing_sources.push(body_missing_source(
                 ErrorKind::ExternalUnavailable,
-                MissingReason::ChangeUnset,
+                MissingReason::ChangeNotSet,
                 CHANGE_UNSET_DETAIL.into(),
             ));
             return;
@@ -866,7 +866,7 @@ impl Service {
                 let e = CoreError::from(e);
                 detail.missing_sources.push(body_missing_source(
                     e.kind(),
-                    MissingReason::Unreachable,
+                    MissingReason::Unavailable,
                     e.to_string(),
                 ))
             }

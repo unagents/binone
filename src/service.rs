@@ -218,22 +218,22 @@ pub struct MissingSource {
 #[serde(rename_all = "snake_case")]
 pub enum MissingReason {
     /// The requirement has no `change`, and `show` reads by change.
-    ChangeUnset,
+    ChangeNotSet,
     /// openspec-mcp offers no `show` (or one that lacks an input item).
     ShowUnsupported,
     /// `show` did not return this requirement (or refused the change).
     NotFound,
     /// openspec-mcp could not be reached or did not answer.
-    Unreachable,
+    Unavailable,
 }
 
 impl MissingReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            MissingReason::ChangeUnset => "change_unset",
+            MissingReason::ChangeNotSet => "change_not_set",
             MissingReason::ShowUnsupported => "show_unsupported",
             MissingReason::NotFound => "not_found",
-            MissingReason::Unreachable => "unreachable",
+            MissingReason::Unavailable => "unavailable",
         }
     }
 }

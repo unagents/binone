@@ -88,10 +88,10 @@ pub struct GqlRequest {
     /// an empty body and do not send an empty one back.
     pub body_missing: bool,
     /// Why the body could not be read, when `bodyMissing` is true and the
-    /// answer is that of `request`; null otherwise. One of `change_unset` (the
+    /// answer is that of `request`; null otherwise. One of `change_not_set` (the
     /// requirement has no change, so openspec-mcp cannot be asked for the
     /// body), `show_unsupported` (openspec-mcp offers no `show`), `not_found`
-    /// (`show` did not return it), `unreachable` (openspec-mcp did not answer).
+    /// (`show` did not return it), `unavailable` (openspec-mcp did not answer).
     /// The same value is `requestDetail.missing_sources[].reason` of the entry
     /// whose `item` is `body`.
     pub body_missing_reason: Option<String>,
