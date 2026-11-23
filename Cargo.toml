@@ -2,7 +2,7 @@
 name = "binone"
 version = "0.1.0"
 edition = "2021"
-description = "binone server core: storage, progression rules, service layer, scheduler"
+description = "binone server: storage, progression rules, service layer, scheduler, and the HTTP entry points (key issue, GraphQL, MCP)"
 license = "MIT"
 
 [lib]

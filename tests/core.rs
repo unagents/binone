@@ -530,3 +530,53 @@ fn settings_reject_bad_lanes_and_in_use_lane_removal() {
     assert_eq!(s.get_settings().unwrap().listen_port, binone::DEFAULT_PORT);
     assert_eq!(s.get_agent_mcp_config().path, "/mcp");
 }
+
+// A claim left by a process that went down before recording the outcome is
+// recovered as "outcome unknown": held, visible, and never resent.
+#[tokio::test]
+async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.db");
+    let rid;
+    {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let s = svc_with(store.clone(), Config::default(), Boundaries::unconnected());
+        rid = todo(&s, "crash").id;
+        // The scheduler claimed the run, then the process went down.
+        assert!(store.claim_intake(&rid, FIRST_STEP, 1, 1).unwrap());
+        assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Claimed);
+    }
+    let fake = Arc::new(FakeBantou {
+        sent: AtomicUsize::new(0),
+        mode: "ok",
+    });
+    let mut b = Boundaries::unconnected();
+    b.bantou = fake.clone();
+    let store = Arc::new(Store::open(&path).unwrap());
+    let s = svc_with(store.clone(), Config::default(), b);
+    assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Unknown);
+    let sched = Scheduler::new(s.clone(), Duration::from_secs(60));
+    for _ in 0..3 {
+        let r = sched.tick().await.unwrap();
+        assert_eq!((r.held, r.dispatched), (1, 0));
+    }
+    assert_eq!(fake.sent.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store.get_request(&rid).unwrap().unwrap().lane,
+        Lane::new("todo")
+    );
+    // Visible to the user as an external note, recorded once.
+    let d = s.get_request(&rid).await.unwrap();
+    assert_eq!(
+        d.external_notes
+            .iter()
+            .filter(|n| n.kind == "outcome_unknown")
+            .count(),
+        1
+    );
+    // A further restart does not touch it again.
+    drop(s);
+    let s2 = svc_with(store.clone(), Config::default(), Boundaries::unconnected());
+    assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Unknown);
+    drop(s2);
+}

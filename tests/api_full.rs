@@ -596,3 +596,28 @@ fn config_without_openspec_endpoint_stays_unconnected() {
     c.openspec.endpoint = Some("http://localhost:1/mcp".into());
     assert!(binone::openspec::from_config(&c).is_some());
 }
+
+#[tokio::test]
+async fn mcp_without_a_valid_key_changes_no_state() {
+    let s = start().await;
+    let c = reqwest::Client::new();
+    let url = format!("{}/mcp", s.base);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"save_draft","arguments":{"title":"sneaky","project":"p"}}});
+    for key in [None, Some("bk_nope")] {
+        let mut r = c
+            .post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .json(&call);
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        assert_eq!(r.send().await.unwrap().status(), 401);
+    }
+    assert!(s
+        .svc
+        .list_requests(&binone::service::ListFilter::default())
+        .unwrap()
+        .is_empty());
+    assert!(s.svc.list_projects().unwrap().is_empty());
+}

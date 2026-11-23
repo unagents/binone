@@ -187,6 +187,9 @@ impl Service {
         if svc.store.get_setting(SETTINGS_KEY)?.is_none() {
             svc.save_settings(&Settings::from_config(&svc.config))?;
         }
+        // Claims left by a process that went down before recording the outcome
+        // become "outcome unknown" (held, not resent).
+        svc.store.recover_claimed_intakes(now_ms())?;
         Ok(svc)
     }
 

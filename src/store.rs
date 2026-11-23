@@ -376,6 +376,35 @@ impl Store {
         Ok(())
     }
 
+    /// Startup recovery: an intake still `claimed` means the process went down
+    /// after the claim and before the outcome was recorded, so the work may or
+    /// may not have been sent. Turn each into `unknown` (held; never resent
+    /// automatically) and note it once per request. Returns how many changed.
+    pub fn recover_claimed_intakes(&self, now: i64) -> Result<usize> {
+        const DETAIL: &str = "interrupted before the outcome was recorded";
+        let rows: Vec<(String, String, i64)> = {
+            let c = self.c();
+            let mut st =
+                c.prepare("SELECT request_id,step,run_no FROM intakes WHERE state='claimed'")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (rid, step, run_no) in &rows {
+            self.c().execute(
+                "UPDATE intakes SET state='unknown', detail=?4, updated_ms=?5 WHERE request_id=?1 AND step=?2 AND run_no=?3 AND state='claimed'",
+                params![rid, step, run_no, DETAIL, now],
+            )?;
+            self.note_external(
+                &RequestId(rid.clone()),
+                "bantou",
+                "outcome_unknown",
+                DETAIL,
+                now,
+            )?;
+        }
+        Ok(rows.len())
+    }
+
     pub fn intakes(&self, request: &RequestId) -> Result<Vec<Intake>> {
         let c = self.c();
         let mut st =
