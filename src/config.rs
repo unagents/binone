@@ -75,23 +75,30 @@ pub struct ExternalSection {
     pub endpoint: Option<String>,
 }
 
-/// How binone starts its own pinned copy of openspec-mcp as a child process.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Where the stand-alone openspec-mcp (Streamable HTTP) is. No `endpoint`
+/// means "not connected".
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpenSpecSection {
-    /// Executable to launch (e.g. a node binary). `None` = not configured.
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    /// Pinned openspec-mcp version/revision (informational).
-    pub pinned_version: Option<String>,
-    /// Directory of the pinned, built openspec-mcp package (see
-    /// `crates/binone-openspec`). With it, `command` is the node executable
-    /// (default `node`) and `args` is unused. Without it, `command` + `args`
-    /// is any program with the same launch contract (HOST/PORT, `/mcp`).
-    pub package_dir: Option<PathBuf>,
-    /// Data directory handed to openspec-mcp (`--data-dir`). Default: next to
-    /// the database file.
-    pub data_dir: Option<PathBuf>,
+    /// URL of the MCP endpoint, e.g. `http://localhost:3000/mcp`.
+    pub endpoint: Option<String>,
+    /// Time limit for making a connection.
+    pub connect_timeout_ms: u64,
+    /// Time limit for one tool call.
+    pub call_timeout_ms: u64,
+    /// Store id passed to every tool call.
+    pub store: String,
+}
+
+impl Default for OpenSpecSection {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            connect_timeout_ms: 5_000,
+            call_timeout_ms: 30_000,
+            store: "default".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -19,6 +19,13 @@ allowed_origins = []
 [scheduler]
 interval_secs = 30
 
+# openspec-mcp, started separately (Streamable HTTP). No endpoint = not connected.
+[openspec]
+# endpoint = "http://openspec.example.invalid:3000/mcp"
+connect_timeout_ms = 5000
+call_timeout_ms = 30000
+store = "default"
+
 # Lanes (extendable). `draft` must be first; todo/prepare/doing/done/archive are required.
 [[lanes]]
 name = "draft"

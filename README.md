@@ -22,10 +22,22 @@ Environment-specific information (hosts, addresses) is not stored here.
 - Client: Tauri, Nuxt 4, TypeScript, Tailwind CSS, Nuxt UI
 - Server: Rust (GraphQL endpoint for the client screens, MCP tools for agents)
 
-## openspec-mcp as a dependency
+## openspec-mcp connection
 
-The server takes in a pinned openspec-mcp as a child process of its own and talks to it with an rmcp client;
-see `crates/binone-openspec/README.md` (pinned commit, start/stop rules, unsupported operations).
+openspec-mcp runs on its own (Streamable HTTP). The server connects to it as an MCP client (rmcp);
+the endpoint is a setting of the installation (`[openspec]` in `binone.example.toml`).
+
+- No `endpoint`: the boundary stays "not connected".
+- `endpoint` set but unreachable, dropped or not answering: calls fail as "external service unavailable"
+  (`connect_timeout_ms` / `call_timeout_ms` bound every connect and call). Other operations such as
+  saving drafts keep working.
+- A connection is made when a call needs it and dropped when a call shows it is broken; the next call connects again.
+  There is no reconnect loop.
+- openspec-mcp has the tools `list`, `new` and `status` only. These work through the endpoint
+  (`OpenSpecRemote::list` / `new_change` / `status_of`). Operations that need more (schema, instruction,
+  artifact register/get, version identification, conversation link) are refused with an error that says
+  `unsupported_by_openspec_mcp`; they are never reported as "no history" or "done".
+- No header is sent by default. `OpenSpecRemote::with_header_hook` is the place to add headers when a connection is made.
 
 ## Server (Rust)
 

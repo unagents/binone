@@ -1,0 +1,404 @@
+//! The openspec-mcp boundary against a small MCP server on a real TCP port
+//! (in-process, in its own runtime so it can be stopped and brought back on
+//! the same port).
+
+use binone::boundary::{Boundaries, OpenSpecClient};
+use binone::config::Config;
+use binone::error::{CoreError, ErrorKind, ExternalService, UnavailableReason};
+use binone::model::RequestId;
+use binone::openspec::{
+    OpenSpecRemote, OpenspecError, RemoteConfig, ToolOutput, UNSUPPORTED_OPERATIONS,
+};
+use binone::service::{SaveDraft, Service};
+use binone::store::Store;
+use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct CallArgs {
+    store: String,
+    args: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)] // read by #[tool_handler]
+struct Mock {
+    changes: Arc<Mutex<Vec<String>>>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl Mock {
+    #[tool(description = "list changes")]
+    fn list(&self, Parameters(a): Parameters<CallArgs>) -> String {
+        format!(
+            "store={} changes={}",
+            a.store,
+            self.changes.lock().unwrap().join(",")
+        )
+    }
+
+    #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)] // the tool is named `new`
+    #[tool(description = "new change")]
+    fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
+        let name = a
+            .args
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .ok_or("change name required")?;
+        let mut c = self.changes.lock().unwrap();
+        if c.contains(&name) {
+            return Err(format!("change '{name}' already exists"));
+        }
+        c.push(name.clone());
+        Ok(format!("created {name}"))
+    }
+
+    #[tool(description = "status")]
+    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> String {
+        let args = a.args.unwrap_or_default();
+        if args.first().map(String::as_str) == Some("hang") {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        format!("status args={args:?}")
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Mock {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+/// The mock server: its own runtime thread; dropping the runtime closes the
+/// listener and every connection (a server that went away).
+struct Server {
+    port: u16,
+    rt: Option<tokio::runtime::Runtime>,
+    /// Request headers seen, as `name: value` lines.
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(port: u16) -> Server {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let service: StreamableHttpService<Mock, LocalSessionManager> =
+                StreamableHttpService::new(
+                    move || {
+                        Ok(Mock {
+                            changes: changes.clone(),
+                            tool_router: Mock::tool_router(),
+                        })
+                    },
+                    Default::default(),
+                    StreamableHttpServerConfig::default(),
+                );
+            let router =
+                axum::Router::new()
+                    .nest_service("/mcp", service)
+                    .layer(axum::middleware::from_fn(
+                        move |req: axum::extract::Request, next: axum::middleware::Next| {
+                            let s = s2.clone();
+                            async move {
+                                for (k, v) in req.headers() {
+                                    s.lock().unwrap().push(format!(
+                                        "{}: {}",
+                                        k,
+                                        v.to_str().unwrap_or("")
+                                    ));
+                                }
+                                next.run(req).await
+                            }
+                        },
+                    ));
+            axum::serve(listener, router).await.unwrap();
+        });
+        Server {
+            port,
+            rt: Some(rt),
+            seen,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    fn stop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+
+    fn headers(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn cfg(url: &str) -> RemoteConfig {
+    let mut c = RemoteConfig::new(url);
+    c.connect_timeout = Duration::from_secs(3);
+    c.call_timeout = Duration::from_secs(3);
+    c
+}
+
+fn text(r: Result<ToolOutput, OpenspecError>) -> String {
+    r.unwrap_or_else(|e| panic!("{e}")).text
+}
+
+fn assert_unavailable(e: CoreError) {
+    match e {
+        CoreError::ExternalUnavailable {
+            service: ExternalService::OpenSpec,
+            reason: UnavailableReason::ConnectionFailed,
+            ..
+        } => {}
+        other => panic!("expected external unavailable (connection failed), got {other:?}"),
+    }
+}
+
+/// A port nobody listens on.
+fn dead_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_new_status_go_through_the_endpoint() {
+    let srv = Server::start(0);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    assert_eq!(text(r.list(&[]).await), "store=default changes=");
+    assert_eq!(text(r.new_change(&["c1"]).await), "created c1");
+    assert_eq!(text(r.list(&[]).await), "store=default changes=c1");
+    assert!(text(r.status_of(&["c1"]).await).contains("c1"));
+    // the tool's own failure is told apart from "unavailable"
+    match r.new_change(&["c1"]).await {
+        Err(OpenspecError::ToolFailed(m)) => assert!(m.contains("already exists"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // no header is sent unless a hook adds one
+    assert!(srv.headers().iter().all(|h| !h.starts_with("x-")));
+}
+
+#[test]
+fn b_no_endpoint_means_not_connected() {
+    let config = Config::default();
+    assert!(binone::openspec::from_config(&config).is_none());
+    // the boundary that is then used reports "not connected"
+    let e = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(
+            Boundaries::unconnected()
+                .openspec
+                .get_conversation(&RequestId::generate()),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        CoreError::ExternalUnavailable {
+            reason: UnavailableReason::NotConnected,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
+    // unreachable from the start
+    let remote = Arc::new(OpenSpecRemote::new(cfg(&format!(
+        "http://127.0.0.1:{}/mcp",
+        dead_port()
+    ))));
+    let e: CoreError = remote.list(&[]).await.unwrap_err().into();
+    assert_unavailable(e);
+
+    // the service runs with that boundary: drafts are saved, the missing source is shown
+    let mut b = Boundaries::unconnected();
+    b.openspec = remote.clone();
+    let svc = Service::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        Arc::new(Config::default()),
+        b,
+    )
+    .unwrap();
+    let d = svc
+        .save_draft(SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let detail = svc.get_request(&d.id).await.unwrap();
+    assert!(!detail.missing_sources.is_empty());
+
+    // dropped while a call is waiting for its answer
+    let mut srv = Server::start(0);
+    let live = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
+    assert!(text(live.list(&[]).await).starts_with("store="));
+    let l2 = live.clone();
+    let pending = tokio::spawn(async move { l2.status_of(&["hang"]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.stop();
+    let started = Instant::now();
+    let e: CoreError = pending.await.unwrap().unwrap_err().into();
+    assert_unavailable(e);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // and a draft is still saved afterwards
+    svc.save_draft(SaveDraft {
+        title: "t2".into(),
+        project: "p".into(),
+        kind: "task".into(),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d_next_call_reconnects_when_the_server_is_back() {
+    let mut srv = Server::start(0);
+    let port = srv.port;
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    assert!(text(r.list(&[]).await).starts_with("store="));
+    srv.stop();
+    let e: CoreError = r.list(&[]).await.unwrap_err().into();
+    assert_unavailable(e);
+    // still down: still unavailable (no background retry in between)
+    let e: CoreError = r.list(&[]).await.unwrap_err().into();
+    assert_unavailable(e);
+    // back on the same port: the very next call works
+    let _srv2 = Server::start(port);
+    assert!(text(r.list(&[]).await).starts_with("store="));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e_no_answer_is_a_timeout_and_the_next_call_works() {
+    let srv = Server::start(0);
+    let mut c = cfg(&srv.url());
+    c.call_timeout = Duration::from_millis(500);
+    let r = OpenSpecRemote::new(c);
+    let started = Instant::now();
+    match r.status_of(&["hang"]).await {
+        Err(OpenspecError::Timeout { tool, .. }) => assert_eq!(tool, "status"),
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let e: CoreError = OpenspecError::Timeout {
+        tool: "status",
+        limit: Duration::from_millis(500),
+    }
+    .into();
+    assert_unavailable(e);
+    // a lost answer of `new` is "outcome unknown", not "not done"
+    let e: CoreError = OpenspecError::Timeout {
+        tool: "new",
+        limit: Duration::from_millis(500),
+    }
+    .into();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+    assert!(text(r.list(&[]).await).starts_with("store="));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2_connect_timeout_when_nothing_answers_the_handshake() {
+    // accepts the TCP connection and never answers
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        }
+    });
+    let mut c = cfg(&url);
+    c.connect_timeout = Duration::from_millis(500);
+    let r = OpenSpecRemote::new(c);
+    let started = Instant::now();
+    let e: CoreError = r.list(&[]).await.unwrap_err().into();
+    assert_unavailable(e);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn f_unsupported_operations_are_told_apart() {
+    // no network is needed for them: nothing listens here
+    let r = OpenSpecRemote::new(cfg("http://127.0.0.1:1/mcp"));
+    let rid = RequestId::generate();
+    let errs = vec![
+        r.get_artifact(&rid, "proposal").await.unwrap_err(),
+        r.history(&rid).await.unwrap_err(),
+        r.register_conversation(&rid, "c").await.unwrap_err(),
+        r.get_conversation(&rid).await.unwrap_err(),
+    ];
+    for e in errs {
+        match e {
+            CoreError::ExternalUnavailable {
+                service: ExternalService::OpenSpec,
+                reason: UnavailableReason::Refused,
+                detail,
+            } => assert!(
+                detail.starts_with("unsupported_by_openspec_mcp"),
+                "{detail}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    // all 8 operations map to a distinguishable error with a stated gap
+    assert_eq!(UNSUPPORTED_OPERATIONS.len(), 8);
+    let mut names = std::collections::HashSet::new();
+    for op in UNSUPPORTED_OPERATIONS {
+        let e = OpenspecError::Unsupported(op);
+        assert_eq!(e.kind(), "unsupported_by_openspec_mcp");
+        assert!(e.to_string().contains(op.missing()));
+        let c: CoreError = e.into();
+        assert_eq!(c.kind(), ErrorKind::ExternalUnavailable);
+        names.insert(op.name());
+    }
+    assert_eq!(names.len(), 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn g_header_added_by_the_hook_is_sent() {
+    let srv = Server::start(0);
+    let r = OpenSpecRemote::new(cfg(&srv.url()))
+        .with_header_hook(Arc::new(|| vec![("x-test-hook".into(), "value-1".into())]));
+    assert!(text(r.list(&[]).await).starts_with("store="));
+    let seen = srv.headers();
+    assert!(
+        seen.iter().any(|h| h == "x-test-hook: value-1"),
+        "headers seen: {seen:?}"
+    );
+    // a hook that returns something that is no header is an unavailable connect, not a panic
+    let bad = OpenSpecRemote::new(cfg(&srv.url()))
+        .with_header_hook(Arc::new(|| vec![("bad name".into(), "v".into())]));
+    let e: CoreError = bad.list(&[]).await.unwrap_err().into();
+    assert_unavailable(e);
+}

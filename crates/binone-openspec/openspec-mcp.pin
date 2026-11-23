@@ -1,4 +1,0 @@
-# openspec-mcp pinned by binone (read by scripts/fetch-openspec-mcp.sh and checked by src/config.rs).
-# The clone URL is not recorded here: pass it to the script (2nd argument or OPENSPEC_MCP_REPO).
-commit=c2b42c9189a9512ed1d9a7911472faad1b064041
-node_min=24

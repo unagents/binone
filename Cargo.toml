@@ -17,8 +17,8 @@ path = "src/main.rs"
 async-graphql = { version = "=7.2.1", default-features = false }
 async-graphql-axum = "=7.2.1"
 axum = "0.8"
-binone-openspec = { path = "crates/binone-openspec" }
-rmcp = { version = "3.11.0", default-features = false, features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
+rmcp = { version = "3.11.0", default-features = false, features = ["server", "client", "macros", "schemars", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
+http = "1"
 async-trait = "0.1"
 hex = "0.4"
 ipnet = { version = "2", features = ["serde"] }
@@ -35,13 +35,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-rmcp = { version = "3.11.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-
-# crates/binone-openspec: the pinned openspec-mcp as a child process (own README). `cargo test`
-# at the root builds and tests it too. Build the workspace so `openspec-reaper` lands next to `binone-server`.
-[workspace]
-members = ["crates/binone-openspec"]
-default-members = [".", "crates/binone-openspec"]

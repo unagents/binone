@@ -249,8 +249,8 @@ dependencies = [
  "async-graphql-axum",
  "async-trait",
  "axum",
- "binone-openspec",
  "hex",
+ "http",
  "http-body-util",
  "ipnet",
  "reqwest 0.12.28",
@@ -267,20 +267,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "binone-openspec"
-version = "0.0.0"
-dependencies = [
- "axum",
- "libc",
- "rmcp",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]

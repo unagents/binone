@@ -3,10 +3,9 @@
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
-use binone::openspec_child::OpenSpecChild;
+use binone::openspec::{OpenSpecRemote, RemoteConfig};
 use binone::service::Service;
 use binone::store::Store;
-use binone_openspec::OpenspecConfig;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -523,20 +522,17 @@ async fn key_never_appears_in_logs_responses_or_storage() {
     assert!(s.svc.verify_key(&apikey).unwrap());
 }
 
-/// openspec-mcp child: every operation of the boundary is refused with a
-/// distinguishable error, the child is never started for them, and
-/// `get_request` lists openspec as a missing source instead of "0 history".
+/// openspec-mcp remote: every operation of the boundary is refused with a
+/// distinguishable error without touching the network, and `get_request`
+/// lists openspec as a missing source instead of "0 history".
 #[tokio::test]
-async fn openspec_child_binding_refuses_unsupported_operations_visibly() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg = OpenspecConfig::custom(
-        "/nonexistent/openspec-mcp-for-test",
-        vec![],
-        tmp.path().join("data"),
-    );
-    let child = Arc::new(OpenSpecChild::new(cfg));
+async fn openspec_remote_binding_refuses_unsupported_operations_visibly() {
+    // nothing listens here: if the unsupported operations touched the network they would fail differently
+    let remote = Arc::new(OpenSpecRemote::new(RemoteConfig::new(
+        "http://127.0.0.1:1/mcp",
+    )));
     let mut b = Boundaries::unconnected();
-    b.openspec = child.clone();
+    b.openspec = remote.clone();
     let s = start_with(&[], b).await;
     let key = get_key(&s).await;
     let d = s
@@ -591,19 +587,12 @@ async fn openspec_child_binding_refuses_unsupported_operations_visibly() {
         .as_str()
         .unwrap()
         .contains("unsupported_by_openspec_mcp"));
-
-    // none of that started the child
-    assert_eq!(
-        child.service().status().await,
-        binone_openspec::ServiceStatus::NotStarted
-    );
-    child.shutdown().await;
 }
 
 #[test]
-fn config_without_openspec_launch_stays_unconnected() {
-    assert!(binone::openspec_child::from_config(&Config::default()).is_none());
+fn config_without_openspec_endpoint_stays_unconnected() {
+    assert!(binone::openspec::from_config(&Config::default()).is_none());
     let mut c = Config::default();
-    c.openspec.command = Some("x".into());
-    assert!(binone::openspec_child::from_config(&c).is_some());
+    c.openspec.endpoint = Some("http://localhost:1/mcp".into());
+    assert!(binone::openspec::from_config(&c).is_some());
 }

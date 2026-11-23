@@ -24,9 +24,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Arc::new(Store::open(&config.storage.db_path)?);
     let mut boundaries = Boundaries::unconnected();
-    let openspec_child = binone::openspec_child::from_config(&config);
-    if let Some(child) = &openspec_child {
-        boundaries.openspec = child.clone();
+    let openspec_remote = binone::openspec::from_config(&config);
+    if let Some(remote) = &openspec_remote {
+        boundaries.openspec = remote.clone();
     }
     let service = Arc::new(Service::new(store, Arc::new(config), boundaries)?);
     let addr = service.config().listen_addr();
@@ -41,8 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     handle.stop().await;
-    if let Some(child) = openspec_child {
-        child.shutdown().await;
+    if let Some(remote) = openspec_remote {
+        remote.shutdown().await;
     }
     Ok(())
 }

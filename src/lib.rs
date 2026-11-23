@@ -8,7 +8,7 @@ pub mod config;
 pub mod error;
 pub mod keys;
 pub mod model;
-pub mod openspec_child;
+pub mod openspec;
 pub mod progression;
 pub mod scheduler;
 pub mod service;
