@@ -82,6 +82,13 @@ pub struct SaveDraft {
     /// The caller did not send a body (it is unchanged); same as above. binone
     /// cannot read a saved body, so "unchanged" is the caller's word.
     pub body_unchanged: bool,
+    /// Same meaning for the other fields: not sent = unchanged, sent (even
+    /// empty) = set. Only matters for an update; a new draft starts empty.
+    pub project_unchanged: bool,
+    pub kind_unchanged: bool,
+    pub tags_unchanged: bool,
+    pub protocol_unchanged: bool,
+    pub change_unchanged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -390,7 +397,9 @@ impl Service {
     /// require the version read earlier; a stale version is a conflict.
     pub fn save_draft(&self, input: SaveDraft) -> Result<Request> {
         let settings = self.settings()?;
-        if !input.kind.is_empty()
+        let keeps_kind = input.id.is_some() && input.kind_unchanged;
+        if !keeps_kind
+            && !input.kind.is_empty()
             && !settings.kinds.is_empty()
             && !settings.kinds.contains(&input.kind)
         {
@@ -433,14 +442,44 @@ impl Service {
                         cur.version.0, base.0
                     )));
                 }
+                // A field that was not sent is unchanged; only a sent (even
+                // empty) value replaces it.
                 let next = Request {
-                    title: input.title,
-                    project: input.project.trim().to_string(),
-                    kind: input.kind,
-                    tags,
-                    protocol: input.protocol.filter(|p| !p.is_empty()),
-                    change_ref: input.change_ref.filter(|p| !p.is_empty()),
-                    body: input.body,
+                    title: if input.title_unchanged {
+                        cur.title.clone()
+                    } else {
+                        input.title
+                    },
+                    project: if input.project_unchanged {
+                        cur.project.clone()
+                    } else {
+                        input.project.trim().to_string()
+                    },
+                    kind: if input.kind_unchanged {
+                        cur.kind.clone()
+                    } else {
+                        input.kind
+                    },
+                    tags: if input.tags_unchanged {
+                        cur.tags.clone()
+                    } else {
+                        tags
+                    },
+                    protocol: if input.protocol_unchanged {
+                        cur.protocol.clone()
+                    } else {
+                        input.protocol.filter(|p| !p.is_empty())
+                    },
+                    change_ref: if input.change_unchanged {
+                        cur.change_ref.clone()
+                    } else {
+                        input.change_ref.filter(|p| !p.is_empty())
+                    },
+                    body: if input.body_unchanged {
+                        cur.body.clone()
+                    } else {
+                        input.body
+                    },
                     version: Version(cur.version.0 + 1),
                     updated_ms: now.max(cur.updated_ms),
                     ..cur

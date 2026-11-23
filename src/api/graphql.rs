@@ -163,12 +163,11 @@ pub struct SaveDraftInput {
     /// Omit = unchanged. binone cannot read a saved body: send `body` only
     /// when it changed, or the one in openspec-mcp is replaced.
     pub body: Option<String>,
-    #[graphql(default)]
-    pub project: String,
-    #[graphql(default)]
-    pub kind: String,
-    #[graphql(default)]
-    pub tags: Vec<String>,
+    /// For project, kind, tags, protocol and change too: omit = unchanged
+    /// (a new draft starts empty); send an empty value to clear.
+    pub project: Option<String>,
+    pub kind: Option<String>,
+    pub tags: Option<Vec<String>>,
     pub protocol: Option<String>,
     pub change: Option<String>,
 }
@@ -392,10 +391,15 @@ impl Mutation {
                 base_version: input.version.map(Version),
                 title_unchanged: input.title.is_none(),
                 body_unchanged: input.body.is_none(),
+                project_unchanged: input.project.is_none(),
+                kind_unchanged: input.kind.is_none(),
+                tags_unchanged: input.tags.is_none(),
+                protocol_unchanged: input.protocol.is_none(),
+                change_unchanged: input.change.is_none(),
                 title: input.title.unwrap_or_default(),
-                project: input.project,
-                kind: input.kind,
-                tags: input.tags,
+                project: input.project.unwrap_or_default(),
+                kind: input.kind.unwrap_or_default(),
+                tags: input.tags.unwrap_or_default(),
                 protocol: input.protocol,
                 change_ref: input.change,
                 body: input.body.unwrap_or_default(),

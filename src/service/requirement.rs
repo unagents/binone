@@ -230,8 +230,14 @@ impl Service {
                 cur.version.0, base.0
             )));
         }
-        self.check_kind(&input.kind)?;
-        let change = nonempty(input.change_ref.clone());
+        if !input.kind_unchanged {
+            self.check_kind(&input.kind)?;
+        }
+        let change = if input.change_unchanged {
+            None
+        } else {
+            nonempty(input.change_ref.clone())
+        };
         let update = RequirementUpdate {
             status: None,
             change: change.clone(),
@@ -251,10 +257,26 @@ impl Service {
         }
         let now = now_ms();
         let next = Request {
-            project: input.project.trim().to_string(),
-            kind: input.kind.clone(),
-            tags: dedup(input.tags.clone()),
-            protocol: nonempty(input.protocol.clone()),
+            project: if input.project_unchanged {
+                cur.project.clone()
+            } else {
+                input.project.trim().to_string()
+            },
+            kind: if input.kind_unchanged {
+                cur.kind.clone()
+            } else {
+                input.kind.clone()
+            },
+            tags: if input.tags_unchanged {
+                cur.tags.clone()
+            } else {
+                dedup(input.tags.clone())
+            },
+            protocol: if input.protocol_unchanged {
+                cur.protocol.clone()
+            } else {
+                nonempty(input.protocol.clone())
+            },
             version: Version(cur.version.0 + 1),
             updated_ms: now.max(cur.updated_ms),
             ..cur

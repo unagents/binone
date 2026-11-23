@@ -92,12 +92,11 @@ pub struct SaveDraftArgs {
     /// Omit = unchanged. binone cannot read a saved body: send `body` only
     /// when it changed, or the one in openspec-mcp is replaced.
     pub body: Option<String>,
-    #[serde(default)]
-    pub project: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
+    /// For project, kind, tags, protocol and change too: omit = unchanged (a
+    /// new draft starts empty); send an empty value to clear.
+    pub project: Option<String>,
+    pub kind: Option<String>,
+    pub tags: Option<Vec<String>>,
     pub protocol: Option<String>,
     pub change: Option<String>,
 }
@@ -221,10 +220,15 @@ impl BinoneMcp {
                 base_version: a.version.map(Version),
                 title_unchanged: a.title.is_none(),
                 body_unchanged: a.body.is_none(),
+                project_unchanged: a.project.is_none(),
+                kind_unchanged: a.kind.is_none(),
+                tags_unchanged: a.tags.is_none(),
+                protocol_unchanged: a.protocol.is_none(),
+                change_unchanged: a.change.is_none(),
                 title: a.title.unwrap_or_default(),
-                project: a.project,
-                kind: a.kind,
-                tags: a.tags,
+                project: a.project.unwrap_or_default(),
+                kind: a.kind.unwrap_or_default(),
+                tags: a.tags.unwrap_or_default(),
                 protocol: a.protocol,
                 change_ref: a.change,
                 body: a.body.unwrap_or_default(),
