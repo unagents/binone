@@ -476,7 +476,16 @@ impl MockV2 {
             let items = st
                 .changes
                 .iter()
-                .map(|(n, s)| serde_json::json!({"name": n, "status": "no-tasks", "schema": s}))
+                .map(|(n, s)| {
+                    serde_json::json!({
+                        "name": n,
+                        "completedTasks": 0,
+                        "totalTasks": 0,
+                        "lastModified": "2026-01-01T00:00:00.000Z",
+                        "status": "no-tasks",
+                        "schema": s
+                    })
+                })
                 .collect();
             let v = serde_json::json!({
                 "changes": keep(items, &filter),
@@ -788,8 +797,10 @@ impl MockV2 {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MockV2 {
+    /// 2.0.0 still says version "1.0.0" here: the form is told by the tools it offers.
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new("openspec-mcp", "1.0.0"))
     }
 }
 

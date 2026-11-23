@@ -333,6 +333,20 @@ impl Service {
         }
     }
 
+    /// [`Self::as_read`] for the requests of a batch answer: the requests are
+    /// in input order, each with its reason.
+    pub async fn as_read_batch(&self, mut b: SubmitBatch) -> (SubmitBatch, Vec<Option<String>>) {
+        let mut reasons = Vec::new();
+        let mut out = Vec::new();
+        for r in std::mem::take(&mut b.requests) {
+            let (r, reason) = self.as_read(r).await;
+            out.push(r);
+            reasons.push(reason);
+        }
+        b.requests = out;
+        (b, reasons)
+    }
+
     // ---- todo ------------------------------------------------------------
 
     /// The judgment for each item, with titles read from openspec-mcp for the

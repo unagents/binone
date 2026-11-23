@@ -460,11 +460,14 @@ impl Mutation {
             .into_iter()
             .map(|i| (RequestId::new(i.id), Version(i.version)))
             .collect();
-        svc(ctx)?
-            .submit_requests_routed(&items)
-            .await
-            .map(Into::into)
-            .map_err(gql_err)
+        let s = svc(ctx)?;
+        let b = s.submit_requests_routed(&items).await.map_err(gql_err)?;
+        let (b, reasons) = s.as_read_batch(b).await;
+        let mut g: GqlSubmitBatch = b.into();
+        for (r, reason) in g.requests.iter_mut().zip(reasons) {
+            r.body_missing_reason = reason;
+        }
+        Ok(g)
     }
 
     /// Approve (`{"type":"approve"}`) or request revision

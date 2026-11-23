@@ -279,11 +279,12 @@ impl BinoneMcp {
             .into_iter()
             .map(|i| (RequestId::new(i.id), Version(i.version)))
             .collect();
-        ok(&self
+        let b = self
             .svc
             .submit_requests_routed(&items)
             .await
-            .map_err(fail)?)
+            .map_err(fail)?;
+        ok(&self.svc.as_read_batch(b).await.0)
     }
 
     #[tool(

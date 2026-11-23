@@ -8,6 +8,7 @@ pub mod config;
 pub mod content;
 pub mod error;
 pub mod keys;
+pub mod logging;
 pub mod model;
 pub mod openspec;
 pub mod progression;

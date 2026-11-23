@@ -1844,3 +1844,162 @@ async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
     assert_eq!(sub["title"], "T1");
     assert_eq!(sub["bodyMissingReason"], "change_not_set");
 }
+
+// ---------------------------------------------------- entries: save, submit
+
+/// The `request` of `get_request` (MCP) as the pieces a save or submit answer
+/// must repeat: title, body_missing, body, and the reason the body is missing.
+async fn mcp_read(mcp: &mut Mcp, id: &str) -> (Value, Value, Value, Value) {
+    let (err, d) = mcp.call("get_request", json!({ "id": id })).await;
+    assert!(!err, "{d}");
+    let reason = d["missing_sources"]
+        .as_array()
+        .and_then(|a| a.iter().find(|m| m["item"] == "body"))
+        .map(|m| m["reason"].clone())
+        .unwrap_or(Value::Null);
+    (
+        d["request"]["title"].clone(),
+        d["request"]["body_missing"].clone(),
+        d["request"]["body"].clone(),
+        reason,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_save_and_submit_answer_what_get_request_reads() {
+    let (m, s) = with_mock(Form::V2);
+    let with_change = made_with_change(&m, &s, "has change", "add-auth").await;
+    let no_change = made(&s, "no change", "alpha").await.id;
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    for (id, title, missing, reason) in [
+        (&with_change, "has change", false, Value::Null),
+        (&no_change, "no change", true, json!("change_not_set")),
+    ] {
+        // a save of managed fields only (openspec-mcp is not called)
+        let (err, saved) = mcp
+            .call(
+                "save_draft",
+                json!({"id": id.as_str(), "version": 1, "tags": ["x"]}),
+            )
+            .await;
+        assert!(!err, "{saved}");
+        assert_eq!(saved["title"], title, "{saved}");
+        assert_eq!(saved["body_missing"], missing, "{saved}");
+        let (t, bm, b, r) = mcp_read(&mut mcp, id.as_str()).await;
+        assert_eq!(
+            (&saved["title"], &saved["body_missing"], &saved["body"]),
+            (&t, &bm, &b)
+        );
+        assert_eq!(r, reason);
+        // submit
+        let v = saved["version"].as_i64().unwrap();
+        let (err, sub) = mcp
+            .call("submit_request", json!({"id": id.as_str(), "version": v}))
+            .await;
+        assert!(!err, "{sub}");
+        let (t, bm, b, r) = mcp_read(&mut mcp, id.as_str()).await;
+        assert_eq!(
+            (&sub["title"], &sub["body_missing"], &sub["body"]),
+            (&t, &bm, &b)
+        );
+        assert_eq!(r, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submitted_batch_answers_what_request_reads_in_mcp_and_graphql() {
+    let (m, s) = with_mock(Form::V2);
+    let a1 = made_with_change(&m, &s, "a1", "add-auth").await;
+    let a2 = made(&s, "a2", "alpha").await.id;
+    let b1 = made_with_change(&m, &s, "b1", "add-auth").await;
+    let b2 = made(&s, "b2", "alpha").await.id;
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+
+    // MCP
+    let (err, out) = mcp
+        .call(
+            "submit_requests",
+            json!({"items":[{"id":a1.as_str(),"version":1},{"id":a2.as_str(),"version":1}]}),
+        )
+        .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["ok"], true, "{out}");
+    let reqs = out["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for (r, (id, title)) in reqs.iter().zip([(&a1, "a1"), (&a2, "a2")]) {
+        assert_eq!(r["id"], id.as_str());
+        assert_eq!(r["title"], title, "{r}");
+        let (t, bm, b, _) = mcp_read(&mut mcp, id.as_str()).await;
+        assert_eq!((&r["title"], &r["body_missing"], &r["body"]), (&t, &bm, &b));
+    }
+    assert_eq!(reqs[0]["body_missing"], false);
+    assert_eq!(reqs[1]["body_missing"], true);
+
+    // GraphQL
+    let fields = "id title body bodyMissing bodyMissingReason";
+    let g = gql(
+        &h,
+        &k,
+        &format!(
+            "mutation($i:[SubmitItemInput!]!){{ submitRequests(items:$i){{ ok requests{{ {fields} }} }} }}"
+        ),
+        json!({"i":[{"id":b1.as_str(),"version":1},{"id":b2.as_str(),"version":1}]}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let batch = &g["data"]["submitRequests"];
+    assert_eq!(batch["ok"], true, "{g}");
+    for (r, id) in batch["requests"].as_array().unwrap().iter().zip([&b1, &b2]) {
+        let read = gql(
+            &h,
+            &k,
+            &format!("query($i:String!){{ request(id:$i){{ {fields} }} }}"),
+            json!({"i": id.as_str()}),
+        )
+        .await["data"]["request"]
+            .clone();
+        assert_eq!(r, &read, "the batch answers what `request` reads");
+    }
+    assert_eq!(batch["requests"][1]["bodyMissingReason"], "change_not_set");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_title_is_refused_through_graphql_and_mcp_and_the_version_stays() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    for empty in ["", "  "] {
+        let g = gql(
+            &h,
+            &k,
+            "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version } }",
+            json!({"i":{"id":r.id.as_str(),"version":1,"title":empty}}),
+        )
+        .await;
+        assert_eq!(g["errors"][0]["extensions"]["code"], "INVALID_INPUT", "{g}");
+        let msg = g["errors"][0]["message"].as_str().unwrap();
+        assert!(msg.contains("title"), "{msg}");
+        let (err, e) = mcp
+            .call(
+                "save_draft",
+                json!({"id": r.id.as_str(), "version": 1, "title": empty}),
+            )
+            .await;
+        assert!(err, "{e}");
+        assert_eq!(e["error"]["code"], "invalid_input", "{e}");
+        assert!(e["error"]["message"].as_str().unwrap().contains("title"));
+    }
+    assert!(!m.received.any("update"));
+    assert_eq!(m.requirement(r.id.as_str()).title, "t");
+    assert_eq!(
+        s.store().get_request(&r.id).unwrap().unwrap().version,
+        Version(1),
+        "the version is not raised"
+    );
+}

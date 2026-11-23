@@ -11,23 +11,13 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // rmcp logs "worker quit with fatal" at ERROR on every call that cannot
-    // reach openspec-mcp. binone already reports that failure per call
-    // (`external_unavailable`), so the transport's own line is dropped.
-    use tracing_subscriber::{
-        filter::{LevelFilter, Targets},
-        layer::SubscriberExt,
-        util::SubscriberInitExt,
-        Layer,
-    };
-    let targets = Targets::new()
-        .with_default(LevelFilter::INFO)
-        .with_target("rmcp::transport::worker", LevelFilter::OFF);
+    // The transport's per-call `fatal` line is dropped (see `binone::logging`).
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_filter(targets),
+                .with_filter(binone::logging::DropTransportFatal),
         )
         .init();
     let path = std::env::args()

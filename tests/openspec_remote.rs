@@ -1081,6 +1081,107 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         names,
         ["change", "create", "list", "show", "status", "update"]
     );
+    // no `new`; the version in serverInfo stays "1.0.0" (the form is told by the tools)
+    assert!(!names.iter().any(|n| n == "new"));
+    assert_eq!(
+        client
+            .peer_info()
+            .unwrap()
+            .server_info
+            .as_ref()
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
+    // every tool declares all its items in `properties`
+    let declared = [
+        ("list", vec!["store", "artifact", "filter"]),
+        (
+            "create",
+            vec![
+                "store",
+                "artifact",
+                "body",
+                "title",
+                "status",
+                "change",
+                "capability",
+            ],
+        ),
+        (
+            "change",
+            vec!["store", "name", "description", "goal", "schema"],
+        ),
+        (
+            "update",
+            vec![
+                "store", "artifact", "id", "status", "change", "title", "body",
+            ],
+        ),
+        ("show", vec!["store", "change", "artifact", "capability"]),
+        ("status", vec!["store", "args"]),
+    ];
+    for (tool, items) in declared {
+        let t = tools.iter().find(|t| t.name == tool).unwrap();
+        let props = t.input_schema["properties"].as_object().unwrap();
+        for item in items {
+            assert!(props.contains_key(item), "{tool} lacks `{item}`: {props:?}");
+        }
+    }
+}
+
+/// `list` (changes) answers what 2.0.0 does and binone reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn l2_v2_change_list_has_the_shape_of_2_0_0_and_is_read() {
+    let srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    r.create_change(&NewChange {
+        name: "c1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (peer_text, got) = {
+        use rmcp::model::{CallToolRequestParams, ClientConfig, ProtocolVersion};
+        use rmcp::service::ServiceExt;
+        use rmcp::transport::streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        };
+        let client = ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve(StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(srv.url().as_str()),
+            ))
+            .await
+            .unwrap();
+        let args = serde_json::json!({"store": "s"});
+        let serde_json::Value::Object(m) = args else {
+            panic!()
+        };
+        let res = client
+            .peer()
+            .call_tool(CallToolRequestParams::new("list").with_arguments(m))
+            .await
+            .unwrap();
+        let text = res.content[0].as_text().unwrap().text.clone();
+        (text.clone(), parse_change_list(&text).unwrap())
+    };
+    let v: serde_json::Value = serde_json::from_str(&peer_text).unwrap();
+    let c = &v["changes"][0];
+    for k in [
+        "name",
+        "completedTasks",
+        "totalTasks",
+        "lastModified",
+        "status",
+    ] {
+        assert!(c.get(k).is_some(), "`{k}` missing: {v}");
+    }
+    assert!(v["root"].is_object(), "{v}");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].name, "c1");
+    let via_remote = r.list_changes(None).await.unwrap();
+    assert_eq!(via_remote, got);
 }
 
 /// A request whose answer is lost after it was sent: the outcome is unknown
