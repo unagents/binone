@@ -22,6 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(p) => Config::load(&p)?,
         None => Config::default(),
     };
+    if config.keys.allowed_ranges.is_empty() {
+        tracing::warn!(
+            "[keys] allowed_ranges is empty: no source address can obtain a key (POST /key answers 403)"
+        );
+    }
     let store = Arc::new(Store::open(&config.storage.db_path)?);
     let mut boundaries = Boundaries::unconnected();
     let openspec_remote = binone::openspec::from_config(&config);
