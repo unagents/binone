@@ -51,8 +51,32 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
 `tests/live_openspec.rs` does that and calls `list` / `status` for real (ignored by default):
 `BINONE_LIVE_OPENSPEC_ENDPOINT=http://<host>:<port>/mcp cargo test --test live_openspec -- --ignored --nocapture`.
 It prints the tool names, the counts and the items it could read, and says which tool / argument / item differs.
-`new` is tested only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1` (it creates `binone-live-test-<time>`; there is no delete tool).
+If `list` returns 0 changes, `status` is not called and the last output line says `status は未確認`.
+`new` is tested only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1` (it creates `binone-live-test-<time>`; there is no delete tool);
+it then calls `status` on that name and reads the answer into binone's type.
 Without the endpoint variable the test panics instead of passing.
+
+Environment variables of the live test:
+
+| Variable | Meaning |
+|---|---|
+| `BINONE_LIVE_OPENSPEC_ENDPOINT` | Streamable HTTP endpoint (required) |
+| `BINONE_LIVE_OPENSPEC_STORE` | store id passed to every call (default: `default`) |
+| `BINONE_LIVE_OPENSPEC_ALLOW_NEW` | `1` runs the `new` check |
+
+Arguments binone sends (every tool takes `{store, args}`; `args` is what follows the CLI command):
+
+- `list`: `["--json"]` (answer: `{"changes":[{"name":..}],"root":{..}}`; `root` is not used)
+- `new`: `[<name>, "--description", "..."]` (after `openspec new change`)
+- `status`: `["--change", <name>, "--json"]` (`OpenSpecRemote::status_of_change`); a positional name fails
+
+openspec-mcp returns the CLI's stdout as one text content and, if the CLI printed on stderr, a further
+content starting with `stderr:`. `isError: true` is a CLI failure; its text (stderr included) goes into the error.
+On success only the stdout text is read as JSON; the stderr text is kept in `ToolOutput::stderr`.
+
+To run the live test without a real openspec-mcp, start the stand-in (same input/answer shapes, in memory,
+127.0.0.1 only) and point the endpoint at the URL it prints:
+`cargo run --example mock_openspec`.
 
 ## Server (Rust)
 

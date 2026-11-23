@@ -12,117 +12,15 @@ use binone::openspec::{
 };
 use binone::service::{SaveDraft, Service};
 use binone::store::Store;
-use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
-use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct CallArgs {
-    store: String,
-    args: Option<Vec<String>>,
-}
-
-/// Requests the mock has received (`tool:first-arg`), with a signal for each new one.
-#[derive(Clone, Default)]
-struct Received(Arc<(Mutex<Vec<String>>, tokio::sync::Notify)>);
-
-impl Received {
-    fn push(&self, tool: &str, args: &Option<Vec<String>>) {
-        let first = args.as_ref().and_then(|a| a.first()).cloned();
-        let tag = format!("{tool}:{}", first.unwrap_or_default());
-        self.0 .0.lock().unwrap().push(tag);
-        self.0 .1.notify_waiters();
-    }
-
-    fn has(&self, tag: &str) -> bool {
-        self.0 .0.lock().unwrap().iter().any(|t| t == tag)
-    }
-
-    /// Returns once the mock has received `tag` (bounded; panics if it never does).
-    async fn wait_for(&self, tag: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let notified = self.0 .1.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.has(tag) {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("mock never received {tag}"));
-    }
-}
-
-#[derive(Clone)]
-#[allow(dead_code)] // read by #[tool_handler]
-struct Mock {
-    changes: Arc<Mutex<Vec<String>>>,
-    received: Received,
-    tool_router: ToolRouter<Self>,
-}
-
-#[tool_router]
-impl Mock {
-    #[tool(description = "list changes")]
-    async fn list(&self, Parameters(a): Parameters<CallArgs>) -> String {
-        self.received.push("list", &a.args);
-        if a.args.as_ref().and_then(|v| v.first()).map(String::as_str) == Some("hang") {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
-        format!(
-            "store={} changes={}",
-            a.store,
-            self.changes.lock().unwrap().join(",")
-        )
-    }
-
-    #[allow(clippy::wrong_self_convention, clippy::new_ret_no_self)] // the tool is named `new`
-    #[tool(description = "new change")]
-    async fn new(&self, Parameters(a): Parameters<CallArgs>) -> Result<String, String> {
-        self.received.push("new", &a.args);
-        let name = a
-            .args
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .ok_or("change name required")?;
-        if name == "hang" {
-            // request received, never answered
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
-        let mut c = self.changes.lock().unwrap();
-        if c.contains(&name) {
-            return Err(format!("change '{name}' already exists"));
-        }
-        c.push(name.clone());
-        Ok(format!("created {name}"))
-    }
-
-    #[tool(description = "status")]
-    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> String {
-        self.received.push("status", &a.args);
-        let args = a.args.unwrap_or_default();
-        if args.first().map(String::as_str) == Some("hang") {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
-        format!("status args={args:?}")
-    }
-}
-
-#[tool_handler]
-impl ServerHandler for Mock {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-    }
-}
+#[path = "common/mock_openspec.rs"]
+mod mock_openspec;
+use mock_openspec::{Mock, Received};
 
 /// The mock server: its own runtime thread; dropping the runtime closes the
 /// listener and every connection (a server that went away).
@@ -175,13 +73,7 @@ impl Server {
             let changes = Arc::new(Mutex::new(Vec::new()));
             let service: StreamableHttpService<Mock, LocalSessionManager> =
                 StreamableHttpService::new(
-                    move || {
-                        Ok(Mock {
-                            changes: changes.clone(),
-                            received: rc.clone(),
-                            tool_router: Mock::tool_router(),
-                        })
-                    },
+                    move || Ok(Mock::with_state(changes.clone(), rc.clone())),
                     Default::default(),
                     StreamableHttpServerConfig::default(),
                 );
@@ -275,15 +167,52 @@ fn dead_port() -> u16 {
 async fn a_list_new_status_go_through_the_endpoint() {
     let srv = Server::start(0);
     let r = OpenSpecRemote::new(cfg(&srv.url()));
-    assert_eq!(text(r.list(&[]).await), "store=default changes=");
-    assert_eq!(text(r.new_change(&["c1"]).await), "created c1");
-    assert_eq!(text(r.list(&[]).await), "store=default changes=c1");
-    assert!(text(r.status_of(&["c1"]).await).contains("c1"));
-    // the tool's own failure is told apart from "unavailable"
-    match r.new_change(&["c1"]).await {
-        Err(OpenspecError::ToolFailed(m)) => assert!(m.contains("already exists"), "{m}"),
+    let listed = r.list(&["--json"]).await.unwrap();
+    assert_eq!(listed.stderr, "");
+    assert_eq!(parse_change_list(&listed.text).unwrap().len(), 0);
+    // `new`: stdout is the answer, the progress line on stderr is kept apart
+    let created = r.new_change(&["c1", "--description", "d"]).await.unwrap();
+    assert_eq!(created.text, "Created change 'c1'");
+    assert_eq!(created.stderr, "- Creating change 'c1'...\n");
+    let listed = r.list(&["--json"]).await.unwrap();
+    let names: Vec<_> = parse_change_list(&listed.text)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["c1"]);
+    // status: `--change <name> --json`; stdout alone is JSON, stderr text must not break it
+    let st = r.status_of_change("c1").await.unwrap();
+    assert!(!st.stderr.is_empty());
+    let st = parse_change_status(&st.text).unwrap();
+    assert_eq!(st.change_name, "c1");
+    assert_eq!(st.is_complete, Some(false));
+    assert_eq!(st.artifacts[0].id, "proposal");
+    assert_eq!(st.artifacts[0].status, "ready");
+    // a positional argument fails as the real CLI does: isError, with its text
+    match r.status_of(&["c1", "--json"]).await {
+        Err(OpenspecError::ToolFailed(m)) => assert_eq!(m, mock_openspec::STATUS_TOO_MANY),
         other => panic!("{other:?}"),
     }
+    // the tool's own failure is told apart from "unavailable", and carries stderr
+    match r.new_change(&["c1"]).await {
+        Err(OpenspecError::ToolFailed(m)) => {
+            assert!(
+                m.contains("already exists") && m.starts_with("stderr:"),
+                "{m}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    match r.status_of_change("nope").await {
+        Err(OpenspecError::ToolFailed(m)) => assert!(m.contains("not found"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // stdout that is not JSON keeps the "not JSON" error
+    let plain = r.list(&[]).await.unwrap();
+    assert!(parse_change_list(&plain.text)
+        .unwrap_err()
+        .contains("not JSON"));
     // no header is sent unless a hook adds one: only standard HTTP / MCP transport headers appear
     const STANDARD: [&str; 11] = [
         "host",
@@ -364,7 +293,7 @@ async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
     let live = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
     assert!(text(live.list(&[]).await).starts_with("store="));
     let l2 = live.clone();
-    let pending = tokio::spawn(async move { l2.status_of(&["hang"]).await });
+    let pending = tokio::spawn(async move { l2.status_of_change("hang").await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     srv.stop();
     let started = Instant::now();
@@ -416,7 +345,7 @@ async fn e_no_answer_is_a_timeout_and_the_next_call_works() {
     c.call_timeout = Duration::from_millis(500);
     let r = OpenSpecRemote::new(c);
     let started = Instant::now();
-    match r.status_of(&["hang"]).await {
+    match r.status_of_change("hang").await {
         Err(OpenspecError::Timeout { tool, .. }) => assert_eq!(tool, "status"),
         other => panic!("{other:?}"),
     }
@@ -514,7 +443,7 @@ async fn e6_list_and_status_cut_are_unavailable() {
     let r = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
     assert!(text(r.list(&[]).await).starts_with("store="));
     let r2 = r.clone();
-    let pending = tokio::spawn(async move { r2.status_of(&["hang"]).await });
+    let pending = tokio::spawn(async move { r2.status_of_change("hang").await });
     srv.received.wait_for("status:hang").await;
     srv.stop();
     let err = pending.await.unwrap().unwrap_err();
@@ -692,4 +621,10 @@ fn i_error_kind_agrees_with_the_converted_kind() {
         detail: "x".into(),
     };
     assert_eq!(read.kind(), "external_unavailable");
+}
+
+#[test]
+fn j_status_args_are_option_form() {
+    use binone::openspec::status_args;
+    assert_eq!(status_args("a"), ["--change", "a", "--json"]);
 }

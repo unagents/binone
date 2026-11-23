@@ -311,6 +311,12 @@ pub fn parse_change_status(text: &str) -> std::result::Result<ChangeStatus, Stri
     })
 }
 
+/// Arguments of `status` for one change: `openspec status` takes the change
+/// as the option `--change`, not as a positional argument.
+pub fn status_args(change: &str) -> [&str; 3] {
+    ["--change", change, "--json"]
+}
+
 fn head(text: &str) -> String {
     let t: String = text.chars().take(120).collect();
     if t.len() < text.len() {
@@ -320,10 +326,31 @@ fn head(text: &str) -> String {
     }
 }
 
-/// Text of a successful tool call.
+/// Text of a successful tool call. openspec-mcp returns the CLI's stdout as one
+/// text content and, when the CLI printed anything on stderr, a further content
+/// that starts with `stderr:\n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
+    /// The stdout text: the only part read as JSON.
     pub text: String,
+    /// The stderr text, without the `stderr:\n` label (empty when there was none).
+    /// Kept for diagnostics; never read as an answer.
+    pub stderr: String,
+}
+
+/// Label openspec-mcp puts in front of the CLI's stderr content.
+const STDERR_LABEL: &str = "stderr:\n";
+
+/// Split the text contents of a call into (stdout, stderr).
+fn split_contents(texts: &[&str]) -> (String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    for t in texts {
+        match t.strip_prefix(STDERR_LABEL) {
+            Some(rest) => err.push(rest),
+            None => out.push(*t),
+        }
+    }
+    (out.join("\n"), err.join("\n"))
 }
 
 struct Conn {
@@ -379,9 +406,18 @@ impl OpenSpecRemote {
         self.call("new", args).await
     }
 
-    /// `status`.
+    /// `status`, with the CLI arguments as given (`openspec status` takes no
+    /// positional argument; see [`status_args`]).
     pub async fn status_of(&self, args: &[&str]) -> std::result::Result<ToolOutput, OpenspecError> {
         self.call("status", args).await
+    }
+
+    /// `status` of one change, as JSON: `["--change", <name>, "--json"]`.
+    pub async fn status_of_change(
+        &self,
+        change: &str,
+    ) -> std::result::Result<ToolOutput, OpenspecError> {
+        self.call("status", &status_args(change)).await
     }
 
     /// Names of the tools the endpoint offers (MCP `tools/list`, every page).
@@ -443,16 +479,17 @@ impl OpenSpecRemote {
                 })
             }
             Ok(Ok(res)) => {
-                let text = res
+                let texts: Vec<&str> = res
                     .content
                     .iter()
                     .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect();
                 if res.is_error == Some(true) {
-                    Err(OpenspecError::ToolFailed(text))
+                    // The CLI failed: everything it printed, stderr included.
+                    Err(OpenspecError::ToolFailed(texts.join("\n")))
                 } else {
-                    Ok(ToolOutput { text })
+                    let (text, stderr) = split_contents(&texts);
+                    Ok(ToolOutput { text, stderr })
                 }
             }
         }
