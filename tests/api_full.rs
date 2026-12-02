@@ -812,3 +812,48 @@ async fn other_entries_ask_neither_status_nor_show() {
     .await;
     assert_eq!(m.calls().0, 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_content_entries_give_the_text_after_the_frontmatter_without_a_version() {
+    let m = MockServer::start();
+    {
+        let mut st = m.state.lock().unwrap();
+        st.changes.push(("add-auth".into(), "spec-driven".into()));
+        st.docs.push(mock_openspec::Doc {
+            id: "doc-1".into(),
+            store: "alpha".into(),
+            artifact: "proposal".into(),
+            change: "add-auth".into(),
+            capability: None,
+            body: format!(
+                "{}## Why\n\nbecause\n",
+                frontmatter_data::approved_on("2026-12-01")
+            ),
+            updated_at: 1,
+        });
+    }
+    let s = start_against(&m).await;
+    let key = get_key(&s).await;
+    let mut mcp = Mcp::open(&s, &key).await;
+    let id = request_in_change(&s, "add-auth");
+    let v = gql(
+        &s,
+        &key,
+        r#"query($i:String!){ artifact(requestId:$i, artifactRef:"proposal") }"#,
+        json!({"i": id}),
+    )
+    .await;
+    let g = &v["data"]["artifact"];
+    let (err, d) = mcp
+        .call(
+            "get_artifact",
+            json!({"request_id": id, "artifact_ref": "proposal"}),
+        )
+        .await;
+    assert!(!err, "{d}");
+    assert_eq!(g["content"], "## Why\n\nbecause\n", "{v}");
+    assert_eq!(g["content"], d["content"], "{d}");
+    for a in [g, &d] {
+        assert!(a.get("version").is_none(), "{a}");
+    }
+}

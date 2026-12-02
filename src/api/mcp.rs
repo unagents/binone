@@ -307,7 +307,9 @@ impl BinoneMcp {
             .map_err(fail)?)
     }
 
-    #[tool(description = "Content and version of an artifact (e.g. a proposal) of a request.")]
+    #[tool(
+        description = "The content of the proposal of a request's change: {artifact_ref, content}, content being the document after its frontmatter block (the whole document when the opening `---` is never closed). No approval, no version. Any artifact_ref but `proposal` is an input error; a request with no change is not_found."
+    )]
     async fn get_artifact(
         &self,
         Parameters(a): Parameters<ArtifactArgs>,

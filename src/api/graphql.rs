@@ -361,7 +361,11 @@ impl Query {
         Ok(Json(v))
     }
 
-    /// Content and version of an artifact. Unreadable = an error, not empty.
+    /// The content of the proposal of the request's change: `{artifactRef,
+    /// content}`, content being the document after its frontmatter block (the
+    /// whole document when the opening `---` is never closed). No approval, no
+    /// version. Any `artifactRef` but `proposal` is an input error; a request
+    /// with no change is not found. Unreadable = an error, not empty.
     async fn artifact(
         &self,
         ctx: &Context<'_>,

@@ -62,7 +62,7 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
   An operation whose tool or input the endpoint does not offer is not sent. It fails with an error that reads
   `openspec-mcp 未対応: tool `create` ...` (kind `unsupported_by_openspec_mcp`, detail lists the offered tools). If the
   input schema of `list` names neither `artifact` nor `args`, the newer form is tried and a refusal is reported the same way.
-- Operations that need something no form has (schema, instruction, artifact register/get, conversation link) are
+- Operations that need something no form has (schema, instruction, artifact register, conversation link) are
   refused with an error that says `unsupported_by_openspec_mcp`; they are never reported as empty or "done".
   openspec-mcp keeps no history, so binone does not ask it for one: a request's history is binone's and bantou's.
 - No header is sent by default. `OpenSpecRemote::with_header_hook` is the place to add headers when a connection is made.
@@ -161,6 +161,13 @@ HTTP interface (no TLS in this build):
 | approval, question | `decideApproval`, `answerQuestion` | `decide_approval`, `answer_question` |
 | projects, notifications, memory relay | `projects`, `createProject`, `notifications` | `list_projects`, `create_project`, `list_notifications`, `relay_memory` |
 | settings, agent MCP config | `settings`, `updateSettings`, `agentMcpConfig` | (GraphQL only) |
+
+`artifact` / `get_artifact` return the proposal of the request's change, read with `show` in the request's store:
+`{artifact_ref, content}`, where `content` is the document after its frontmatter block, unchanged (the whole document
+when it has no block or the opening `---` is never closed). There is no approval and no version in it (the approval is
+in `requestDetail` / `get_request`). Any artifact but `proposal` is refused as an input error, and a request with no
+change gets `not_found`; nothing is sent to openspec-mcp in either case. A document that cannot be read is an error,
+never an empty text.
 
 ### The artifacts of a request's change (`requestDetail` / `get_request`)
 
