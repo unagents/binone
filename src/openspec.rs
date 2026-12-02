@@ -976,15 +976,18 @@ impl OpenSpecRemote {
         })
     }
 
-    /// `show` of the proposal of a change.
-    pub async fn show_proposal(
+    /// `show` of the one document a change has of the artifact `artifact`
+    /// (e.g. `"proposal"`), read in the store `store`.
+    pub async fn show_document_in(
         &self,
+        store: &str,
         change: &str,
+        artifact: &str,
     ) -> std::result::Result<ArtifactDoc, OpenspecError> {
         let mut a = Args::new();
         a.insert("change".into(), change.into());
-        a.insert("artifact".into(), "proposal".into());
-        let text = self.read_call_in(&self.cfg.store, "show", a).await?;
+        a.insert("artifact".into(), artifact.into());
+        let text = self.read_call_in(store, "show", a).await?;
         parse_artifact_show(&text).map_err(|detail| OpenspecError::BadAnswer {
             tool: "show",
             detail,

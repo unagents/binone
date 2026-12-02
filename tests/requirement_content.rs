@@ -761,7 +761,7 @@ async fn a_peer_that_does_not_answer_show_is_reported_as_unreachable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
+async fn show_reads_the_documents_of_a_change_and_refuses_what_it_does_not_name() {
     use binone::openspec::{NewArtifact, NewChange};
     let m = Mockd::start(Form::V2);
     let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
@@ -786,7 +786,10 @@ async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
         .create_artifact(&artifact("specs", Some("user-auth"), "spec body"))
         .await
         .unwrap();
-    let p = remote.show_proposal("add-auth").await.unwrap();
+    let p = remote
+        .show_document_in("default", "add-auth", "proposal")
+        .await
+        .unwrap();
     assert_eq!(
         (p.body.as_str(), p.change.as_deref()),
         ("## Why\n", Some("add-auth"))
@@ -801,7 +804,9 @@ async fn show_reads_a_proposal_and_a_spec_and_refuses_what_it_does_not_name() {
         Err(binone::openspec::OpenspecError::ToolFailed(_))
     ));
     assert!(matches!(
-        remote.show_proposal("no-such-change").await,
+        remote
+            .show_document_in("default", "no-such-change", "proposal")
+            .await,
         Err(binone::openspec::OpenspecError::ToolFailed(_))
     ));
     // a change with no requirement is the peer's error (2.0.0), not an empty list
@@ -816,12 +821,44 @@ async fn show_is_not_sent_to_a_peer_that_does_not_offer_it() {
     let m = Mockd::start(Form::V2);
     m.state.lock().unwrap().hide_show = true;
     let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
-    let e = remote.show_proposal("add-auth").await.unwrap_err();
+    let e = remote
+        .show_document_in("default", "add-auth", "proposal")
+        .await
+        .unwrap_err();
     assert!(
         matches!(e, binone::openspec::OpenspecError::NotSupported { .. }),
         "{e:?}"
     );
     assert!(!m.received.any("show"));
+}
+
+/// A document is read in the store it is asked in, not in the store of the
+/// configuration (`default`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_in_a_store_other_than_the_default_is_read() {
+    let m = Mockd::start(Form::V2);
+    let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
+    m.state.lock().unwrap().docs.push(mock_openspec::Doc {
+        id: "d-1".into(),
+        store: "alpha".into(),
+        artifact: "proposal".into(),
+        change: "add-auth".into(),
+        capability: None,
+        body: "## Why\n".into(),
+        updated_at: 1_700_000_000_001,
+    });
+    let p = remote
+        .show_document_in("alpha", "add-auth", "proposal")
+        .await
+        .unwrap();
+    assert_eq!((p.id.as_str(), p.body.as_str()), ("d-1", "## Why\n"));
+    // the default store has no such document
+    assert!(matches!(
+        remote
+            .show_document_in("default", "add-auth", "proposal")
+            .await,
+        Err(binone::openspec::OpenspecError::ToolFailed(_))
+    ));
 }
 
 // ---------------------------------------------------------------- inputs
