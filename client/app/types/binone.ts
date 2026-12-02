@@ -222,14 +222,20 @@ export type ServerErrorKind =
 
 /** Information that could not be read. Never show it as "empty". */
 export interface MissingSource {
-  /** What of the request could not be read (`body` …), when the server says. */
+  /**
+   * What of the request could not be read, when the server says: `body`, or `artifact` (the generic mark of an
+   * artifact row; which artifact is in `artifact`, e.g. the row of the proposal has `artifact: "proposal"`).
+   */
   item?: string | null;
+  /** The artifact's name, only on an `artifact` row. Rows of other items have none. */
+  artifact?: string | null;
   service: ExternalServiceName;
   kind: ServerErrorKind;
   detail: string;
   /**
-   * Why the body could not be read, only on the `body` item: `change_not_set`, `show_unsupported`,
-   * `not_found` or `unavailable`. Absent, or a value not known here, is shown with `detail`.
+   * Why the item could not be read. On the `body` item: `change_not_set`, `show_unsupported`, `not_found` or
+   * `unavailable`. On an `artifact` row (the proposal's): `unavailable` (openspec-mcp not reached) or `unreadable`
+   * (openspec-mcp answered, but it could not be read). Absent, or a value not known here, is shown with `detail`.
    */
   reason?: string | null;
 }
@@ -255,11 +261,30 @@ export interface RequestDetail {
   history: HistoryEntry[];
   missing_sources: MissingSource[];
   external_notes: ExternalNote[];
+  /**
+   * The artifacts of the request's change as openspec-mcp's `status` reports them (the proposal only, at most one).
+   * Absent from a server older than this field.
+   */
+  artifacts?: ArtifactEntry[];
 }
 
+/** The approval read from an artifact. `approved_at` is only there with `approved`, as written (`YYYY-MM-DD`). */
+export type ArtifactApproval = { state: "approved"; approved_at: string } | { state: "none"; approved_at?: undefined };
+
+/** One artifact of the request's change. */
+export interface ArtifactEntry {
+  /** The artifact's name in openspec-mcp (`proposal`). */
+  name: string;
+  /** openspec-mcp's word as it is (`done`, `ready`, `blocked`, or a word not known here). */
+  status: string;
+  /** `true` only when `status` is `done` (the file is there; not "complete", not "approved"). */
+  present: boolean;
+  approval: ArtifactApproval;
+}
+
+/** The content of an artifact: the document after its frontmatter, unchanged. */
 export interface Artifact {
   artifact_ref: string;
-  version: number;
   content: string;
 }
 
