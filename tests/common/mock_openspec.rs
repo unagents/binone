@@ -287,20 +287,21 @@ pub struct ListArgsV2 {
     pub filter: Option<serde_json::Value>,
 }
 
-/// Input of `create` (openspec-mcp 4.0.0): a requirement's items go in
-/// `params`; a schema artifact's (`body`, `change`, `capability`) on the top level.
+/// Input of `create` (openspec-mcp 4.x): the items of a requirement and of a
+/// schema artifact go in `params`; a schema artifact names its `schema`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CreateArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
-    pub body: Option<String>,
-    pub change: Option<String>,
-    pub capability: Option<String>,
-    /// The schema (top level). A requirement belongs to no schema: giving it
-    /// for a requirement is an error.
+    /// The schema (top level). Required for a schema artifact; a requirement
+    /// belongs to no schema: giving it for a requirement is an error.
     pub schema: Option<String>,
-    /// The items of a requirement (`title`, `body`, `status`, `change`).
+    /// The items: a requirement's (`title`, `body`, `status`, `change`), or a
+    /// schema artifact's (`change`, `body`, and `capability` for `specs`).
     pub params: Option<serde_json::Value>,
+    /// Not an input of 4.x: a `body` on the top level is refused.
+    #[schemars(skip)]
+    pub body: Option<serde_json::Value>,
 }
 
 impl CreateArgs {
@@ -309,9 +310,6 @@ impl CreateArgs {
         [
             ("store", self.store.is_some()),
             ("artifact", self.artifact.is_some()),
-            ("body", self.body.is_some()),
-            ("change", self.change.is_some()),
-            ("capability", self.capability.is_some()),
             ("schema", self.schema.is_some()),
             ("params", self.params.is_some()),
         ]
@@ -361,6 +359,15 @@ fn requirement_params(v: &Option<serde_json::Value>) -> Result<RequirementParams
     serde_json::from_value(v.clone()).map_err(|e| failed(format!("params: {e}")))
 }
 
+/// What `params` of a schema artifact can carry.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactParams {
+    pub change: Option<String>,
+    pub body: Option<String>,
+    pub capability: Option<String>,
+}
+
 /// Input of `show`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ShowArgs {
@@ -397,6 +404,8 @@ pub struct ShowIn {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ChangeArgs {
     pub store: Option<String>,
+    /// Required (openspec-mcp 4.x): only `"new"` is modelled here.
+    pub operation: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub goal: Option<String>,
@@ -741,10 +750,10 @@ impl MockV2 {
             Ok(x) => x.to_string(),
             Err(e) => return e,
         };
+        if a.body.is_some() {
+            return failed("the items go in params".into());
+        }
         if artifact == "requirement" {
-            if a.body.is_some() || a.change.is_some() || a.capability.is_some() {
-                return failed("a requirement takes its items in params".into());
-            }
             if a.schema.is_some() {
                 return failed(NO_SCHEMA.into());
             }
@@ -785,13 +794,22 @@ impl MockV2 {
             st.requirements.push(r);
             return id_text(&id);
         }
-        if a.params.is_some() {
-            return failed("a schema artifact takes no params".into());
-        }
-        let Some(body) = a.body.clone() else {
-            return failed("body is required".into());
+        let given_schema = match need(&a.schema, "schema (for a schema artifact)") {
+            Ok(s) => s.to_string(),
+            Err(e) => return e,
         };
-        let change = match need(&a.change, "change (for a schema artifact)") {
+        let p: ArtifactParams = match &a.params {
+            Some(v) if v.is_object() => match serde_json::from_value(v.clone()) {
+                Ok(p) => p,
+                Err(e) => return failed(format!("params: {e}")),
+            },
+            Some(_) => return failed("params must be an object".into()),
+            None => return failed("params is required".into()),
+        };
+        let Some(body) = p.body.clone() else {
+            return failed("params.body is required".into());
+        };
+        let change = match need(&p.change, "params.change (for a schema artifact)") {
             Ok(c) => c.to_string(),
             Err(e) => return e,
         };
@@ -799,12 +817,17 @@ impl MockV2 {
         let Some((_, schema)) = st.changes.iter().find(|(n, _)| *n == change).cloned() else {
             return failed(format!("change {change:?} does not exist in the store"));
         };
+        if given_schema != schema {
+            return failed(format!(
+                "schema {given_schema:?} is not the schema {schema:?} of change {change:?}"
+            ));
+        }
         if !MOCK_SCHEMA_ARTIFACTS.contains(&artifact.as_str()) {
             return failed(format!(
                 "artifact {artifact:?} is not defined by the schema {schema:?} of change {change:?}"
             ));
         }
-        if artifact == "specs" && a.capability.as_deref().unwrap_or_default().is_empty() {
+        if artifact == "specs" && p.capability.as_deref().unwrap_or_default().is_empty() {
             return failed("capability is required for specs".into());
         }
         st.clock += 1;
@@ -814,12 +837,12 @@ impl MockV2 {
             store: a.store.clone().unwrap_or_default(),
             artifact: artifact.clone(),
             change: change.clone(),
-            capability: a.capability.clone(),
+            capability: p.capability.clone(),
             body: with_newline(body),
             updated_at: 1_700_000_000_000 + st.clock,
         };
         st.docs.push(doc);
-        st.artifacts.push((artifact, change, a.capability.clone()));
+        st.artifacts.push((artifact, change, p.capability.clone()));
         id_text(&id)
     }
 
@@ -828,6 +851,11 @@ impl MockV2 {
         self.received.push("change", a.name.as_deref());
         if let Err(e) = need(&a.store, "store") {
             return e;
+        }
+        match need(&a.operation, "operation") {
+            Ok("new") => {}
+            Ok(other) => return failed(format!("operation {other:?} is not modelled")),
+            Err(e) => return e,
         }
         let name = match need(&a.name, "name") {
             Ok(n) => n.to_string(),

@@ -1080,7 +1080,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         .as_str()
         .expect("the answer is {\"id\":\"<UUID>\"}")
         .to_string();
-    let (e, _) = call("change", json!({"store":"s","name":"c1"})).await;
+    let (e, _) = call("change", json!({"store":"s","operation":"new","name":"c1"})).await;
     assert!(!e);
     // (tool, input, text that must be in the failure)
     let bad: Vec<(&str, Value, &str)> = vec![
@@ -1135,21 +1135,36 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "create",
-            json!({"store":"s","artifact":"proposal","body":"b"}),
+            json!({"store":"s","schema":"spec-driven","artifact":"proposal","params":{"body":"b"}}),
             "change",
         ),
         (
             "create",
-            json!({"store":"s","artifact":"specs","change":"c1","body":"b"}),
+            json!({"store":"s","schema":"spec-driven","artifact":"specs","params":{"change":"c1","body":"b"}}),
             "capability",
         ),
         (
             "create",
-            json!({"store":"s","artifact":"nonsense","change":"c1","body":"b"}),
+            json!({"store":"s","schema":"spec-driven","artifact":"nonsense","params":{"change":"c1","body":"b"}}),
             "schema",
         ),
-        ("change", json!({"store":"s"}), "name"),
-        ("change", json!({"store":"s","name":"c1"}), "already exists"),
+        ("change", json!({"store":"s","name":"c2"}), "operation"),
+        ("change", json!({"store":"s","operation":"new"}), "name"),
+        (
+            "change",
+            json!({"store":"s","operation":"new","name":"c1"}),
+            "already exists",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"proposal","params":{"change":"c1","body":"b"}}),
+            "schema",
+        ),
+        (
+            "create",
+            json!({"store":"s","schema":"other","artifact":"proposal","params":{"change":"c1","body":"b"}}),
+            "schema",
+        ),
         (
             "update",
             json!({"store":"s","artifact":"requirement"}),
@@ -1260,20 +1275,17 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
     // every tool declares all its items in `properties`
     let declared = [
         ("list", vec!["store", "artifact", "filter"]),
-        (
-            "create",
-            vec![
-                "store",
-                "artifact",
-                "body",
-                "change",
-                "capability",
-                "params",
-            ],
-        ),
+        ("create", vec!["store", "artifact", "schema", "params"]),
         (
             "change",
-            vec!["store", "name", "description", "goal", "schema"],
+            vec![
+                "store",
+                "operation",
+                "name",
+                "description",
+                "goal",
+                "schema",
+            ],
         ),
         ("update", vec!["store", "artifact", "id", "params"]),
         ("show", vec!["store", "change", "artifact", "capability"]),
@@ -1356,7 +1368,7 @@ async fn l_v21_mock_has_show_by_id_and_v2_has_not() {
             .as_str()
             .unwrap()
             .to_string();
-        let (_, c) = call("change", json!({"store":"s","name":"c1"})).await;
+        let (_, c) = call("change", json!({"store":"s","operation":"new","name":"c1"})).await;
         assert!(c.contains("c1"));
         let (_, b) = call(
             "create",
@@ -1899,7 +1911,9 @@ async fn s_v2_status_failures_can_be_switched_on() {
     let ask = json!({"store":"s","args":["--change","c1","--json"]});
     let srv = Server::start_form(0, Form::V2);
     let raw = RawClient::connect(&srv.url()).await;
-    let (e, _) = raw.call("change", json!({"store":"s","name":"c1"})).await;
+    let (e, _) = raw
+        .call("change", json!({"store":"s","operation":"new","name":"c1"}))
+        .await;
     assert!(!e);
     // nothing switched: the usual answer, with the artifact in it
     let (e, usual) = raw.call("status", ask.clone()).await;

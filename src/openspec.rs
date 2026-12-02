@@ -620,6 +620,10 @@ pub struct NewArtifact {
     pub capability: Option<String>,
 }
 
+/// The schema `create` names for an artifact of a change. The callers do not
+/// carry the change's schema, so it is the OpenSpec default.
+pub const ARTIFACT_SCHEMA: &str = "spec-driven";
+
 /// Input of `change`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewChange {
@@ -911,22 +915,29 @@ impl OpenSpecRemote {
     }
 
     /// `create` of an artifact of a change's schema (`proposal`, `specs`, ..).
-    /// Returns the document id.
+    /// `store`, `schema` and `artifact` go on the top level; `change`, `body`
+    /// and, for `specs`, `capability` go in `params` (openspec-mcp 4.x).
+    /// `schema` is [`ARTIFACT_SCHEMA`]. Returns the document id.
     pub async fn create_artifact(
         &self,
         r: &NewArtifact,
     ) -> std::result::Result<String, OpenspecError> {
+        let mut p = Args::new();
+        p.insert("change".into(), r.change.clone().into());
+        p.insert("body".into(), r.body.clone().into());
+        put(&mut p, "capability", &r.capability);
         let mut a = Args::new();
+        a.insert("schema".into(), ARTIFACT_SCHEMA.into());
         a.insert("artifact".into(), r.artifact.clone().into());
-        a.insert("change".into(), r.change.clone().into());
-        a.insert("body".into(), r.body.clone().into());
-        put(&mut a, "capability", &r.capability);
+        a.insert("params".into(), Value::Object(p));
         self.state_call_in(&self.cfg.store, "create", a).await
     }
 
-    /// `change`: create a change. Returns the change name.
+    /// `change` with `operation: "new"`: create a change. Returns the change
+    /// name.
     pub async fn create_change(&self, c: &NewChange) -> std::result::Result<String, OpenspecError> {
         let mut a = Args::new();
+        a.insert("operation".into(), "new".into());
         a.insert("name".into(), c.name.clone().into());
         put(&mut a, "description", &c.description);
         put(&mut a, "goal", &c.goal);
