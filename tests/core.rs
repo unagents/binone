@@ -601,3 +601,72 @@ async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
     assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Unknown);
     drop(s2);
 }
+
+/// The answer of a request's detail carries `artifacts` (an array), each with
+/// its approval; a row of `missing_sources` for an artifact is told apart by
+/// its generic `item` and names the artifact in `artifact`.
+#[tokio::test]
+async fn the_detail_carries_artifacts_and_rows_of_an_artifact() {
+    use binone::content::{ARTIFACT_ITEM, BODY_ITEM};
+    let s = svc();
+    let t = todo(&s, "t");
+    let mut d = s.get_request(&t.id).await.unwrap();
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(v["artifacts"], serde_json::json!([]));
+
+    d.artifacts = vec![
+        ArtifactState {
+            name: "proposal".into(),
+            status: "done".into(),
+            present: true,
+            approval: Approval::approved("2026-12-01"),
+        },
+        ArtifactState {
+            name: "proposal".into(),
+            status: "ready".into(),
+            present: false,
+            approval: Approval::none(),
+        },
+    ];
+    d.missing_sources = vec![
+        MissingSource {
+            service: ExternalService::OpenSpec,
+            kind: ErrorKind::ExternalUnavailable,
+            detail: "refused".into(),
+            item: Some(ARTIFACT_ITEM.into()),
+            reason: Some(MissingReason::Unreadable),
+            artifact: Some("proposal".into()),
+        },
+        MissingSource {
+            service: ExternalService::OpenSpec,
+            kind: ErrorKind::NotFound,
+            detail: "not returned".into(),
+            item: Some(BODY_ITEM.into()),
+            reason: Some(MissingReason::NotFound),
+            artifact: None,
+        },
+    ];
+    let v = serde_json::to_value(&d).unwrap();
+    let a = v["artifacts"].as_array().unwrap();
+    assert_eq!(
+        a[0],
+        serde_json::json!({"name": "proposal", "status": "done", "present": true,
+            "approval": {"state": "approved", "approved_at": "2026-12-01"}})
+    );
+    assert_eq!(
+        a[1],
+        serde_json::json!({"name": "proposal", "status": "ready", "present": false,
+            "approval": {"state": "none"}})
+    );
+    assert!(a[1]["approval"].get("approved_at").is_none());
+    let ms = v["missing_sources"].as_array().unwrap();
+    assert_eq!(ms[0]["item"], "artifact");
+    assert_eq!(ms[0]["artifact"], "proposal");
+    assert_eq!(ms[0]["reason"], "unreadable");
+    assert_eq!(MissingReason::Unreadable.as_str(), "unreadable");
+    assert_eq!(ms[1]["item"], "body");
+    assert!(ms[1].get("artifact").is_none());
+    // what is read back is what was sent
+    let back: RequestDetail = serde_json::from_value(v).unwrap();
+    assert_eq!(back.artifacts, d.artifacts);
+}

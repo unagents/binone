@@ -66,6 +66,9 @@ pub const STATUS_OPEN: &str = "open";
 pub const WRITE_CHANGE_ON_TODO: bool = false;
 /// Name of the item that cannot be read from openspec-mcp.
 pub const BODY_ITEM: &str = "body";
+/// The `item` of a row of `missing_sources` for an artifact of the request's
+/// change whose presence could not be read; the row's `artifact` names which.
+pub const ARTIFACT_ITEM: &str = "artifact";
 /// Items read from `list`.
 pub const LIST_ITEMS: &str = "title, status, change";
 

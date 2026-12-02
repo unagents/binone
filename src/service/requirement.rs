@@ -860,6 +860,7 @@ impl Service {
                     detail: e.to_string(),
                     item: Some(LIST_ITEMS.into()),
                     reason: None,
+                    artifact: None,
                 });
                 return;
             }
@@ -876,6 +877,7 @@ impl Service {
                 detail: format!("requirement {} is not in store {store}", detail.request.id),
                 item: Some(LIST_ITEMS.into()),
                 reason: None,
+                artifact: None,
             });
             return;
         };
@@ -976,5 +978,6 @@ fn body_missing_source(kind: ErrorKind, reason: MissingReason, detail: String) -
         detail,
         item: Some(BODY_ITEM.into()),
         reason: Some(reason),
+        artifact: None,
     }
 }

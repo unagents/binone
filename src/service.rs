@@ -211,9 +211,17 @@ pub struct MissingSource {
     /// absent when the source gives no such distinction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<MissingReason>,
+    /// On a row whose `item` is [`crate::content::ARTIFACT_ITEM`] (an artifact
+    /// of the request's change whose presence could not be read): the name of
+    /// that artifact (e.g. `proposal`). Absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
 }
 
-/// Why the body of a request kept in openspec-mcp could not be read.
+/// Why an item of a request kept in openspec-mcp could not be read: the body
+/// (`item` `body`), or the presence of an artifact of the request's change
+/// (`item` [`crate::content::ARTIFACT_ITEM`], e.g. the proposal). The rows of
+/// an artifact use only `unavailable` and `unreadable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingReason {
@@ -223,8 +231,14 @@ pub enum MissingReason {
     ShowUnsupported,
     /// `show` did not return this requirement (or refused the change).
     NotFound,
-    /// openspec-mcp could not be reached or did not answer.
+    /// openspec-mcp could not be reached or did not answer (or the
+    /// requirements could not be listed, so the change is not known).
     Unavailable,
+    /// openspec-mcp answered, but what was asked could not be read from it:
+    /// it refused (the detail is its text), its answer could not be read, it
+    /// lacks the tool or an input (nothing was sent), or the request is not
+    /// in its requirement list.
+    Unreadable,
 }
 
 impl MissingReason {
@@ -234,6 +248,7 @@ impl MissingReason {
             MissingReason::ShowUnsupported => "show_unsupported",
             MissingReason::NotFound => "not_found",
             MissingReason::Unavailable => "unavailable",
+            MissingReason::Unreadable => "unreadable",
         }
     }
 }
@@ -253,6 +268,60 @@ pub struct RequestDetail {
     /// Where this request's content (title, body, state, change) is kept.
     pub content: ContentBackend,
     pub external_notes: Vec<ExternalNote>,
+    /// The artifacts of the request's change as `status` reports them (only
+    /// the proposal in this build). Made for each answer, never stored.
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactState>,
+}
+
+/// One artifact of a request's change. Which artifact it is is the value of
+/// `name` (e.g. `proposal`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactState {
+    /// The artifact's name as `status` gives it.
+    pub name: String,
+    /// The word `status` gave for it, as it is (an unknown word too).
+    pub status: String,
+    /// `status` said `done`: its file is there. Says nothing of completion
+    /// or approval.
+    pub present: bool,
+    pub approval: Approval,
+}
+
+/// The approval written in the frontmatter of an artifact's document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub state: ApprovalState,
+    /// `YYYY-MM-DD` as written; only when `state` is `approved` (the item is
+    /// left out otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+}
+
+impl Approval {
+    /// No approval (anything but both items written in their form).
+    pub fn none() -> Self {
+        Approval {
+            state: ApprovalState::None,
+            approved_at: None,
+        }
+    }
+
+    /// Approved on `date` (`YYYY-MM-DD`).
+    pub fn approved(date: impl Into<String>) -> Self {
+        Approval {
+            state: ApprovalState::Approved,
+            approved_at: Some(date.into()),
+        }
+    }
+}
+
+/// `approved`, or `none` (not approved, or not written in the form read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    Approved,
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -782,6 +851,7 @@ impl Service {
             history,
             missing_sources: missing,
             content: ContentBackend::Sqlite,
+            artifacts: Vec::new(),
             request,
         };
         if let Some(store) = content_store {
@@ -968,5 +1038,6 @@ fn missing_source(service: ExternalService, e: &CoreError) -> MissingSource {
         detail: e.to_string(),
         item: None,
         reason: None,
+        artifact: None,
     }
 }
