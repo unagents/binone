@@ -26,8 +26,12 @@ pub enum Located {
     },
     /// Every store was read and none lists it.
     Missing,
-    /// Some store could not be read and none read lists it: `(store, cause)`.
-    Undecided { unread: Vec<(String, String)> },
+    /// Some store could not be read and none read lists it: `(store, cause)`,
+    /// and the kind of the first store's failure (refused, not reached, ...).
+    Undecided {
+        unread: Vec<(String, String)>,
+        reason: crate::error::UnavailableReason,
+    },
 }
 
 /// The requirements of the stores looked at, by id.
@@ -149,6 +153,7 @@ impl Service {
     pub async fn locate_requirement(&self, id: &str) -> Result<Located> {
         self.ensure_connected()?;
         let mut unread: Vec<(String, String)> = Vec::new();
+        let mut reason = None;
         for s in self.stores_to_read()? {
             match self.boundaries.requirements.list(&s).await {
                 Ok(items) => {
@@ -156,13 +161,30 @@ impl Service {
                         return Ok(Located::Found { store: s, item });
                     }
                 }
-                Err(e) => unread.push((s, e.to_string())),
+                Err(e) => {
+                    let cause = CoreError::from(e);
+                    if reason.is_none() {
+                        reason = Some(match &cause {
+                            CoreError::ExternalUnavailable { reason, .. } => *reason,
+                            _ => crate::error::UnavailableReason::ConnectionFailed,
+                        });
+                    }
+                    let text = match cause {
+                        CoreError::ExternalUnavailable { detail, .. }
+                        | CoreError::ExternalOutcomeUnknown { detail, .. } => detail,
+                        other => other.to_string(),
+                    };
+                    unread.push((s, text));
+                }
             }
         }
         if unread.is_empty() {
             Ok(Located::Missing)
         } else {
-            Ok(Located::Undecided { unread })
+            Ok(Located::Undecided {
+                unread,
+                reason: reason.unwrap_or(crate::error::UnavailableReason::ConnectionFailed),
+            })
         }
     }
 
@@ -173,6 +195,29 @@ impl Service {
             Ok(())
         } else {
             Err(CoreError::not_connected(ExternalService::OpenSpec))
+        }
+    }
+
+    /// The store and the `list` row of request `id` (D3), read just before
+    /// something is sent for it. Not listed in any store: not found. Not
+    /// told because a store could not be read: openspec-mcp is unavailable,
+    /// naming the stores not read.
+    async fn current_requirement(&self, id: &RequestId) -> Result<(String, RequirementSummary)> {
+        match self.locate_requirement(id.as_str()).await? {
+            Located::Found { store, item } => Ok((store, item)),
+            Located::Missing => Err(CoreError::NotFound(format!(
+                "request {id} is not in any store of openspec-mcp"
+            ))),
+            Located::Undecided { unread, reason } => Err(undecided_err(id, &unread, reason)),
+        }
+    }
+
+    /// The version of request `id` read again after a send: the update time
+    /// of its requirement, or 0 when it cannot be read (D6).
+    async fn version_now(&self, id: &RequestId) -> Version {
+        match self.locate_requirement(id.as_str()).await {
+            Ok(Located::Found { item, .. }) => version_of(&item),
+            _ => Version(0),
         }
     }
 
@@ -188,7 +233,7 @@ impl Service {
         match input.id.clone() {
             None => self.create_draft_requirement(input).await,
             Some(id) => match self.store.content_store(&id)? {
-                Some(store) => self.update_draft_requirement(input, &id, &store).await,
+                Some(_) => self.update_draft_requirement(input, &id).await,
                 None => self.save_draft(input),
             },
         }
@@ -261,33 +306,24 @@ impl Service {
             self.store.add_project(&project, now)?;
         }
         // The answer to this call carries what the caller just sent.
+        let version = self.version_now(&row.id).await;
         let sent = Request {
             title: input.title,
             body: input.body,
             change_ref: change,
             body_missing: false,
+            version,
             ..row
         };
         Ok(self.as_requested_or_read(sent).await)
     }
 
-    async fn update_draft_requirement(
-        &self,
-        input: SaveDraft,
-        id: &RequestId,
-        store: &str,
-    ) -> Result<Request> {
+    async fn update_draft_requirement(&self, input: SaveDraft, id: &RequestId) -> Result<Request> {
         let base = input.base_version.ok_or_else(|| {
             CoreError::InvalidInput("base_version is required to update a draft".into())
         })?;
         let cur = self.load(id)?;
         self.ensure_allowed(&cur, Operation::SaveDraft)?;
-        if cur.version != base {
-            return Err(CoreError::Conflict(format!(
-                "request {id} was changed (stored version {}, given {})",
-                cur.version.0, base.0
-            )));
-        }
         if !input.title_unchanged && input.title.trim().is_empty() {
             return Err(CoreError::InvalidInput(
                 "the title of a draft kept in openspec-mcp cannot be made empty".into(),
@@ -307,6 +343,17 @@ impl Service {
             title: (!input.title_unchanged).then(|| input.title.clone()),
             body: (!input.body_unchanged).then(|| input.body.clone()),
         };
+        // Just before sending: the requirement must still have the version
+        // the caller read (its update time, D6); else nothing is sent.
+        let (store, item) = self.current_requirement(id).await?;
+        let store = store.as_str();
+        if version_of(&item) != base {
+            return Err(CoreError::Conflict(format!(
+                "request {id} was changed elsewhere (updated at {}, given version {})",
+                version_of(&item).0,
+                base.0
+            )));
+        }
         // Managed fields only: openspec-mcp is not called.
         if update != RequirementUpdate::default() {
             self.ensure_requirements_supported().await?;
@@ -339,15 +386,22 @@ impl Service {
             } else {
                 nonempty(input.protocol.clone())
             },
-            version: Version(cur.version.0 + 1),
             updated_ms: now.max(cur.updated_ms),
             ..cur
         };
-        if !self.store.update_request_cas(&next, base, None)? {
-            return Err(CoreError::Conflict(format!(
-                "request {id} was changed (openspec-mcp may already hold the new content)"
+        if !self.store.update_request_row(&next, None)? {
+            return Err(CoreError::NotFound(format!(
+                "request {id} is not recorded in binone (openspec-mcp may already hold the new content)"
             )));
         }
+        let next = Request {
+            version: if update == RequirementUpdate::default() {
+                version_of(&item)
+            } else {
+                self.version_now(id).await
+            },
+            ..next
+        };
         if !next.project.is_empty() {
             self.store.add_project(&next.project, now)?;
         }
@@ -427,47 +481,64 @@ impl Service {
 
     // ---- todo ------------------------------------------------------------
 
-    /// The judgment for each item, with titles read from openspec-mcp for the
-    /// requests that are requirements. A refusal is `Ok(Err(..))`.
+    /// The judgment for each item, with the store, title, change and version
+    /// (update time, D6) of the requests that are requirements read from the
+    /// `list` of their store (D3) just before anything is sent; the store is
+    /// `None` for a request kept in SQLite or one that is refused as not
+    /// found. A refusal is `Ok(Err(..))`.
+    #[allow(clippy::type_complexity)]
     async fn judge_all_routed(
         &self,
         items: &[(RequestId, Version)],
-    ) -> Result<Vec<std::result::Result<Request, SubmitRefusal>>> {
-        let mut backed: Vec<Option<String>> = Vec::new();
+    ) -> Result<(
+        Vec<std::result::Result<Request, SubmitRefusal>>,
+        Vec<Option<String>>,
+    )> {
+        let mut backed: Vec<bool> = Vec::new();
         for (id, _) in items {
-            backed.push(self.store.content_store(id)?);
+            backed.push(self.store.content_store(id)?.is_some());
         }
-        let stores: Vec<String> = backed.iter().flatten().cloned().collect();
-        let index = if stores.is_empty() {
-            Index::new()
-        } else {
+        if backed.iter().any(|b| *b) {
             self.ensure_requirements_supported().await?;
-            self.requirement_index(&stores).await?
-        };
+        }
         let mut out = Vec::new();
-        for ((id, v), store) in items.iter().zip(&backed) {
-            if store.is_none() {
+        let mut stores = Vec::new();
+        for ((id, v), backed) in items.iter().zip(&backed) {
+            if !backed {
                 out.push(self.judge_submit(id, *v)?);
+                stores.push(None);
                 continue;
             }
-            match index.get(id.as_str()) {
-                None => out.push(Err(SubmitRefusal {
-                    code: RefusalCode::NotFound,
-                    missing: vec![],
-                    message: format!("not found: requirement {id} in openspec-mcp"),
-                })),
-                Some(r) => {
-                    let title = r.title.clone().unwrap_or_default();
-                    out.push(self.judge_submit_with(id, *v, Some(&title))?.map(|mut q| {
-                        q.title = title;
-                        q.change_ref = r.change.clone();
-                        q.body_missing = true;
-                        q
+            match self.locate_requirement(id.as_str()).await? {
+                Located::Missing => {
+                    out.push(Err(SubmitRefusal {
+                        code: RefusalCode::NotFound,
+                        missing: vec![],
+                        message: format!("not found: requirement {id} in openspec-mcp"),
                     }));
+                    stores.push(None);
+                }
+                Located::Undecided { unread, reason } => {
+                    return Err(undecided_err(id, &unread, reason))
+                }
+                Located::Found { store, item: r } => {
+                    let title = r.title.clone().unwrap_or_default();
+                    let now = version_of(&r);
+                    out.push(
+                        self.judge_submit_with(id, *v, Some(&title), Some(now))?
+                            .map(|mut q| {
+                                q.title = title;
+                                q.change_ref = r.change.clone();
+                                q.body_missing = true;
+                                q.version = now;
+                                q
+                            }),
+                    );
+                    stores.push(Some(store));
                 }
             }
         }
-        Ok(out)
+        Ok((out, stores))
     }
 
     /// Dry run of [`Service::submit_request_routed`]: changes nothing.
@@ -480,6 +551,7 @@ impl Service {
         let j = self
             .judge_all_routed(&[(id.clone(), version)])
             .await?
+            .0
             .remove(0);
         Ok(SubmitCheck::from_judgment(id, j.map(|_| ())))
     }
@@ -492,15 +564,12 @@ impl Service {
         if self.store.content_store(id)?.is_none() {
             return self.submit_request(id, version);
         }
-        let store = self.store.content_store(id)?.expect("checked above");
-        let cur = match self
-            .judge_all_routed(&[(id.clone(), version)])
-            .await?
-            .remove(0)
-        {
+        let (mut judged, mut stores) = self.judge_all_routed(&[(id.clone(), version)]).await?;
+        let cur = match judged.remove(0) {
             Ok(cur) => cur,
             Err(refusal) => return Err(CoreError::SubmitRefused(refusal)),
         };
+        let store = stores.remove(0).expect("a requirement that was judged");
         let open = RequirementUpdate {
             status: Some(status_for_lane(Lane::TODO).into()),
             ..Default::default()
@@ -529,9 +598,9 @@ impl Service {
             return Err(content_err(e, attempted));
         }
         let next = Self::todo_of(&cur, now_ms());
-        let written =
-            self.store
-                .update_request_cas(&next, version, Some((ActionKind::Register, None, None)));
+        let written = self
+            .store
+            .update_request_row(&next, Some((ActionKind::Register, None, None)));
         if !matches!(written, Ok(true)) {
             let back = self.put_back_to_draft(&store, id.as_str()).await;
             if !back {
@@ -542,11 +611,16 @@ impl Service {
                 )));
             }
             return match written {
-                Ok(_) => Err(CoreError::Conflict(format!("request {id} was changed"))),
+                Ok(_) => Err(CoreError::NotFound(format!(
+                    "request {id} is not recorded in binone"
+                ))),
                 Err(e) => Err(e),
             };
         }
-        Ok(next)
+        Ok(Request {
+            version: self.version_now(id).await,
+            ..next
+        })
     }
 
     /// Best effort: `status` of the requirement back to `draft`. `false` = it
@@ -581,11 +655,11 @@ impl Service {
         items: &[(RequestId, Version)],
     ) -> Result<SubmitBatch> {
         self.ensure_connected()?;
-        let mut stores: Vec<Option<String>> = Vec::new();
+        let mut backed = false;
         for (id, _) in items {
-            stores.push(self.store.content_store(id)?);
+            backed |= self.store.content_store(id)?.is_some();
         }
-        if stores.iter().all(Option::is_none) {
+        if !backed {
             return self.submit_requests(items);
         }
         if items.is_empty() {
@@ -599,7 +673,9 @@ impl Service {
                 )));
             }
         }
-        let judged = self.judge_all_routed(items).await?;
+        // Every item is checked against its store's `list` before the first
+        // one is sent.
+        let (judged, stores) = self.judge_all_routed(items).await?;
         if judged.iter().any(|j| j.is_err()) {
             return Ok(SubmitBatch::refused(items, judged));
         }
@@ -638,26 +714,28 @@ impl Service {
         let now = now_ms();
         let writes: Vec<_> = judged
             .iter()
-            .zip(items)
-            .map(|(j, (_, v))| {
+            .map(|j| {
                 let cur = j.as_ref().expect("checked above");
-                (
-                    Self::todo_of(cur, now),
-                    *v,
-                    (ActionKind::Register, None, None),
-                )
+                (Self::todo_of(cur, now), (ActionKind::Register, None, None))
             })
             .collect();
         // Stored rows keep no title/body/change; the answer shows what was read.
-        let written = self.store.update_requests_cas_all(&writes);
+        let written = self.store.update_request_rows(&writes);
         if matches!(written, Ok(true)) {
+            let mut requests = Vec::new();
+            for (r, _) in writes {
+                requests.push(Request {
+                    version: self.version_now(&r.id).await,
+                    ..r
+                });
+            }
             return Ok(SubmitBatch {
                 ok: true,
                 results: items
                     .iter()
                     .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
                     .collect(),
-                requests: writes.into_iter().map(|(r, _, _)| r).collect(),
+                requests,
                 unreverted: vec![],
             });
         }
@@ -675,7 +753,7 @@ impl Service {
             // write failed for a storage reason: say it in the result.
             let why = match &written {
                 Err(_) => "binone could not record the todos",
-                Ok(_) => "the requests were changed while submitting",
+                Ok(_) => "some requests are not recorded in binone",
             };
             let results = (0..items.len())
                 .map(|i| {
@@ -714,8 +792,8 @@ impl Service {
         }
         match written {
             Err(e) => Err(e),
-            Ok(_) => Err(CoreError::Conflict(
-                "requests were changed while submitting; nothing was changed".into(),
+            Ok(_) => Err(CoreError::NotFound(
+                "some requests are not recorded in binone; nothing was changed".into(),
             )),
         }
     }
@@ -844,6 +922,7 @@ impl Service {
                 if let Some(q) = index.get(r.id.as_str()) {
                     summary.title = q.title.clone().unwrap_or_default();
                     summary.change = q.change.clone();
+                    summary.version = version_of(q);
                     summary.updated_ms = q.updated_at.unwrap_or(0).max(summary.updated_ms);
                 }
             }
@@ -857,7 +936,7 @@ impl Service {
             }
             rows.push(RequestSummary {
                 id: RequestId::new(q.id.clone()),
-                version: Version(0),
+                version: version_of(q),
                 title: q.title.clone().unwrap_or_default(),
                 project: String::new(),
                 kind: String::new(),
@@ -982,6 +1061,7 @@ impl Service {
         if let Some(at) = q.updated_at {
             detail.request.updated_ms = detail.request.updated_ms.max(at);
         }
+        detail.request.version = version_of(&q);
         let id = detail.request.id.as_str().to_string();
         // A peer whose `show` takes `id` reads the body by id, with or without
         // a change (and no change is sent). Told by the input schema, not by a
@@ -1088,5 +1168,30 @@ fn body_missing_source(kind: ErrorKind, reason: MissingReason, detail: String) -
         item: Some(BODY_ITEM.into()),
         reason: Some(reason),
         artifact: None,
+    }
+}
+
+/// The version of a request kept as a requirement: the update time of its
+/// requirement (D6); 0 when the list gives none.
+fn version_of(item: &RequirementSummary) -> Version {
+    Version(item.updated_at.unwrap_or(0))
+}
+
+/// The store of request `id` cannot be told: a store could not be read.
+/// The store of `id` cannot be told: the failure takes the kind of the
+/// first store not read (`reason`) and names every store not read and why.
+fn undecided_err(
+    id: &RequestId,
+    unread: &[(String, String)],
+    reason: crate::error::UnavailableReason,
+) -> CoreError {
+    let stores: Vec<String> = unread.iter().map(|(s, e)| format!("{s} ({e})")).collect();
+    CoreError::ExternalUnavailable {
+        service: ExternalService::OpenSpec,
+        reason,
+        detail: format!(
+            "the store of request {id} cannot be told: not read: {}",
+            stores.join(", ")
+        ),
     }
 }

@@ -607,16 +607,20 @@ impl Service {
         id: &RequestId,
         version: Version,
     ) -> Result<std::result::Result<Request, SubmitRefusal>> {
-        self.judge_submit_with(id, version, None)
+        self.judge_submit_with(id, version, None, None)
     }
 
     /// [`Service::judge_submit`] with the title taken from `title` when given
-    /// (a request kept as a requirement has its title in openspec-mcp).
+    /// (a request kept as a requirement has its title in openspec-mcp), and
+    /// `version` compared with `current` when given (a request kept as a
+    /// requirement has the update time of its requirement as its version,
+    /// D6) instead of the version stored here.
     fn judge_submit_with(
         &self,
         id: &RequestId,
         version: Version,
         title: Option<&str>,
+        current: Option<Version>,
     ) -> Result<std::result::Result<Request, SubmitRefusal>> {
         let refuse = |code, missing: Vec<String>, message: String| {
             Ok(Err(SubmitRefusal {
@@ -643,13 +647,14 @@ impl Service {
                 ),
             );
         }
-        if cur.version != version {
+        let now = current.unwrap_or(cur.version);
+        if now != version {
             return refuse(
                 RefusalCode::VersionConflict,
                 vec![],
                 format!(
-                    "request {id} was changed (stored version {}, given {})",
-                    cur.version.0, version.0
+                    "request {id} was changed (current version {}, given {})",
+                    now.0, version.0
                 ),
             );
         }

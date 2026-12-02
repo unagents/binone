@@ -256,7 +256,18 @@ async fn both_entries_turn_all_drafts_into_todos() {
     let gd = &g["data"]["submitRequests"];
     assert_eq!(gd["ok"], true, "{g}");
     assert_eq!(gd["requests"][0]["lane"], "todo");
-    assert_eq!(gd["requests"][1]["version"], bv + 1);
+    // the version answered is the requirement's update time after the change
+    let b_at = mock
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .find(|r| r.id == b)
+        .unwrap()
+        .updated_at;
+    assert!(b_at > bv, "the update time moved on");
+    assert_eq!(gd["requests"][1]["version"], b_at);
     assert_eq!(
         lanes(&s),
         vec![("todo".into(), av + 1), ("todo".into(), bv + 1)]

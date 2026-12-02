@@ -289,6 +289,73 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Write the row of a request kept as a requirement. No version is
+    /// compared: its version is the update time of its requirement (D6),
+    /// checked before anything is sent. `false` = there is no such row.
+    pub fn update_request_row(
+        &self,
+        next: &Request,
+        action: Option<(ActionKind, Option<String>, Option<String>)>,
+    ) -> Result<bool> {
+        self.update_request_rows_with(&[(next.clone(), action)])
+    }
+
+    /// [`Self::update_request_row`] for several rows, each with its user
+    /// action, in ONE transaction: all or nothing.
+    #[allow(clippy::type_complexity)]
+    pub fn update_request_rows(
+        &self,
+        items: &[(Request, (ActionKind, Option<String>, Option<String>))],
+    ) -> Result<bool> {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(r, a)| (r.clone(), Some(a.clone())))
+            .collect();
+        self.update_request_rows_with(&items)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn update_request_rows_with(
+        &self,
+        items: &[(
+            Request,
+            Option<(ActionKind, Option<String>, Option<String>)>,
+        )],
+    ) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for (next, action) in items {
+            let n = tx.execute(
+                "UPDATE requests SET title=?2,project=?3,kind=?4,tags=?5,protocol=?6,change_ref=?7,
+                 lane=?8,body=?9,version=?10,updated_ms=?11 WHERE id=?1",
+                params![
+                    next.id.0,
+                    next.title,
+                    next.project,
+                    next.kind,
+                    serde_json::to_string(&next.tags)?,
+                    next.protocol,
+                    next.change_ref,
+                    next.lane.0,
+                    next.body,
+                    next.version.0,
+                    next.updated_ms
+                ],
+            )?;
+            if n != 1 {
+                return Ok(false); // dropping `tx` rolls everything back
+            }
+            if let Some((kind, step, detail)) = action {
+                tx.execute(
+                    "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
+                    params![next.id.0, step, kind.as_str(), detail, next.updated_ms],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Apply several compare-and-set updates (`CasWrite`), each with its own user action,
     /// in ONE transaction. If any row no longer has its expected version,
     /// nothing is written and `false` is returned.

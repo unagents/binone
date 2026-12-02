@@ -183,7 +183,7 @@ async fn a_new_draft_is_created_as_a_draft_requirement_and_its_id_is_the_request
     assert_eq!(q.status, "draft");
     assert_eq!(q.store, "alpha", "the store is the project's name");
     assert_eq!(r.lane.as_str(), Lane::DRAFT);
-    assert_eq!(r.version, Version(1));
+    assert_eq!(r.version, Version(m.requirement(r.id.as_str()).updated_at));
     assert!(
         uuid::Uuid::parse_str(r.id.as_str()).is_ok(),
         "id is the requirement's UUID"
@@ -258,7 +258,7 @@ async fn an_edit_sends_only_the_given_items_and_a_stale_version_sends_nothing() 
         ..Default::default()
     };
     let r2 = s.save_draft_routed(edit.clone()).await.unwrap();
-    assert_eq!(r2.version, Version(2));
+    assert_eq!(r2.version, Version(m.requirement(r.id.as_str()).updated_at));
     let ups = m.updates();
     assert_eq!(ups.len(), 1);
     assert_eq!(ups[0].body.as_deref(), Some("new body"));
@@ -295,7 +295,7 @@ async fn a_change_of_managed_fields_only_does_not_call_openspec_mcp() {
         })
         .await
         .unwrap();
-    assert_eq!(r2.version, Version(2));
+    assert_eq!(r2.version, r.version);
     assert!(m.updates().is_empty(), "no update call");
     let row = s.store().get_request(&r.id).unwrap().unwrap();
     assert_eq!(row.tags, vec!["x".to_string(), "y".to_string()]);
@@ -363,7 +363,7 @@ async fn submitting_sets_status_open_and_the_lane_todo_and_writes_no_change() {
     assert!(m.updates().is_empty(), "the dry run sends nothing");
     let t = s.submit_request_routed(&r.id, r.version).await.unwrap();
     assert_eq!(t.lane.as_str(), Lane::TODO);
-    assert_eq!(t.version, Version(2));
+    assert_eq!(t.version, Version(m.requirement(r.id.as_str()).updated_at));
     let q = m.requirement(r.id.as_str());
     assert_eq!(q.status, "open");
     assert_eq!(q.change, None, "no change is written when a todo is made");
@@ -670,7 +670,10 @@ async fn the_list_joins_requirements_with_managed_fields_and_lanes() {
     assert_eq!(mine.project, "alpha");
     assert_eq!(mine.kind, "task");
     assert_eq!(mine.lane.as_str(), Lane::DRAFT);
-    assert_eq!(mine.version, Version(1));
+    assert_eq!(
+        mine.version,
+        Version(m.requirement(mine.id.as_str()).updated_at)
+    );
     let t0 = rows.iter().find(|r| r.title == "theirs 0").unwrap();
     assert_eq!(
         (t0.lane.as_str(), t0.project.as_str(), t0.kind.as_str()),
@@ -680,7 +683,11 @@ async fn the_list_joins_requirements_with_managed_fields_and_lanes() {
     let t1 = rows.iter().find(|r| r.title == "theirs 1").unwrap();
     assert_eq!(t1.lane.as_str(), "todo", "any other status is a todo");
     assert_eq!(t1.change.as_deref(), Some("some-change"));
-    assert_eq!(t1.version, Version(0), "binone has no row for it");
+    assert_eq!(
+        t1.version,
+        Version(m.requirement(t1.id.as_str()).updated_at),
+        "the version is the update time though binone has no row for it"
+    );
     // after a todo the lane is binone's, the title still openspec-mcp's
     s.submit_request_routed(&a.id, a.version).await.unwrap();
     m.state
@@ -1545,7 +1552,9 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
         .await;
     assert!(!err, "{b}");
     assert_eq!(b["lane"], "draft");
-    assert_eq!(b["version"], a["version"]);
+    let at = |v: &Value| m.requirement(v["id"].as_str().unwrap()).updated_at;
+    assert_eq!(a["version"], at(a), "the version is the update time");
+    assert_eq!(b["version"], at(&b), "the version is the update time");
 
     // one request: the body is null, not empty, in both
     let id = a["id"].as_str().unwrap();
@@ -1644,15 +1653,21 @@ async fn a_failed_batch_reads_the_same_through_both_entries() {
     let h = serve(s.clone()).await;
     let k = key(&h).await;
     let mut mcp = Mcp::open(&h, &k).await;
-    let items = json!([{"id": a.id.as_str(), "version": 1}, {"id": b.id.as_str(), "version": 1}]);
+    // the versions as read now (a put back moves a's update time on)
+    let items = || {
+        json!([
+            {"id": a.id.as_str(), "version": m.requirement(a.id.as_str()).updated_at},
+            {"id": b.id.as_str(), "version": m.requirement(b.id.as_str()).updated_at}
+        ])
+    };
     let g = gql(
         &h,
         &k,
         "mutation($items:[SubmitItemInput!]!){ submitRequests(items:$items){ ok unreverted results{ id ok code } requests{ id } } }",
-        json!({"items": items}),
+        json!({"items": items()}),
     )
     .await;
-    let (err, t) = mcp.call("submit_requests", json!({"items": items})).await;
+    let (err, t) = mcp.call("submit_requests", json!({"items": items()})).await;
     assert!(!err);
     let g = &g["data"]["submitRequests"];
     assert_eq!(g["ok"], false);
@@ -1768,52 +1783,60 @@ async fn server_info_names_requirement_without_an_endpoint() {
 
 // ---------------------------------------------------------------- review fixes
 
-/// When openspec-mcp receives `status: open` for `target`'s requirement, change
-/// `victim`'s version in SQLite, so that binone's own write then loses.
-fn bump_on_open(m: &Mockd, s: &Arc<Service>, target: &RequestId, victim: &RequestId) {
-    let (svc, target, victim) = (s.clone(), target.to_string(), victim.clone());
+/// A service on a SQLite file, so that a test can change the file behind it.
+fn with_mock_on_file() -> (Mockd, Arc<Service>, tempfile::TempDir) {
+    let m = Mockd::start(Form::V2);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("binone.db")).unwrap();
+    let s = service_on(Arc::new(store), config_for(Some(&m.url)));
+    (m, s, dir)
+}
+
+/// When openspec-mcp receives `status: open` for `target`'s requirement, delete
+/// `victim`'s row from SQLite, so that binone's own write then finds no row.
+fn lose_row_on_open(m: &Mockd, dir: &tempfile::TempDir, target: &RequestId, victim: &RequestId) {
+    let (path, target, victim) = (
+        dir.path().join("binone.db"),
+        target.to_string(),
+        victim.to_string(),
+    );
     m.state.lock().unwrap().on_update = UpdateHook(Some(Arc::new(move |u| {
         if u.id == target && u.status.as_deref() == Some("open") {
-            let cur = svc.store().get_request(&victim).unwrap().unwrap();
-            let next = binone::model::Request {
-                version: Version(cur.version.0 + 1),
-                ..cur.clone()
-            };
-            assert!(svc
-                .store()
-                .update_request_cas(&next, cur.version, None)
-                .unwrap());
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                c.execute("DELETE FROM requests WHERE id = ?1", [&victim])
+                    .unwrap(),
+                1
+            );
         }
     })));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_sqlite_write_after_a_single_submit_puts_the_status_back() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s, dir) = with_mock_on_file();
     let a = submit_ready(&s, "a").await;
-    bump_on_open(&m, &s, &a.id, &a.id);
+    lose_row_on_open(&m, &dir, &a.id, &a.id);
     let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert_eq!(e.kind(), ErrorKind::NotFound, "binone's row is gone");
     assert!(!e.to_string().contains("still `open`"), "{e}");
     assert_eq!(m.requirement(a.id.as_str()).status, "draft");
-    assert_eq!(
-        s.store().get_request(&a.id).unwrap().unwrap().lane.as_str(),
-        Lane::DRAFT
-    );
+    assert!(s.store().get_request(&a.id).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_single_submit_says_when_the_status_could_not_be_put_back() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s, dir) = with_mock_on_file();
     let a = submit_ready(&s, "a").await;
-    bump_on_open(&m, &s, &a.id, &a.id);
+    lose_row_on_open(&m, &dir, &a.id, &a.id);
     m.state
         .lock()
         .unwrap()
         .fail_status
         .push((a.id.to_string(), "draft".into()));
     let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert_eq!(e.kind(), ErrorKind::Conflict, "{e}");
     assert!(
         e.to_string().contains("still `open` in openspec-mcp"),
         "{e}"
@@ -1847,10 +1870,10 @@ async fn a_lost_answer_of_a_single_submit_tries_to_put_the_status_back() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_sqlite_write_after_a_batch_reports_what_stayed_open() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s, dir) = with_mock_on_file();
     let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
     // when b is set to open, a's version moves: the single write then loses
-    bump_on_open(&m, &s, &b.id, &a.id);
+    lose_row_on_open(&m, &dir, &b.id, &a.id);
     m.state
         .lock()
         .unwrap()
@@ -1867,14 +1890,14 @@ async fn a_lost_sqlite_write_after_a_batch_reports_what_stayed_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_a_conflict() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s, dir) = with_mock_on_file();
     let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
-    bump_on_open(&m, &s, &b.id, &a.id);
+    lose_row_on_open(&m, &dir, &b.id, &a.id);
     let e = s
         .submit_requests_routed(&pairs(&[&a, &b]))
         .await
         .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Conflict);
+    assert_eq!(e.kind(), ErrorKind::NotFound);
     for r in [&a, &b] {
         assert_eq!(m.requirement(r.id.as_str()).status, "draft");
     }
@@ -2006,7 +2029,7 @@ async fn the_id_is_taken_from_the_json_answer_and_the_next_update_works() {
         })
         .await
         .unwrap();
-    assert_eq!(r2.version, Version(2));
+    assert_eq!(r2.version, Version(m.requirement(r.id.as_str()).updated_at));
     assert_eq!(m.requirement(r.id.as_str()).body, "next");
     // one request, not two
     let list = s
@@ -2166,7 +2189,7 @@ async fn a_save_of_managed_fields_only_never_calls_update() {
         })
         .await
         .unwrap();
-    assert_eq!(r2.version, Version(2));
+    assert_eq!(r2.version, r.version);
     assert!(!m.received.any("update"), "update was not even received");
     // and with the change item unchanged, too
     let r3 = s
@@ -2183,7 +2206,7 @@ async fn a_save_of_managed_fields_only_never_calls_update() {
         })
         .await
         .unwrap();
-    assert_eq!(r3.version, Version(3));
+    assert_eq!(r3.version, r.version);
     assert!(!m.received.any("update"));
 }
 
@@ -2327,7 +2350,7 @@ async fn mcp_save_and_submit_answer_what_get_request_reads() {
         let (err, saved) = mcp
             .call(
                 "save_draft",
-                json!({"id": id.as_str(), "version": 1, "tags": ["x"]}),
+                json!({"id": id.as_str(), "version": m.requirement(id.as_str()).updated_at, "tags": ["x"]}),
             )
             .await;
         assert!(!err, "{saved}");
@@ -2369,7 +2392,7 @@ async fn a_submitted_batch_answers_what_request_reads_in_mcp_and_graphql() {
     let (err, out) = mcp
         .call(
             "submit_requests",
-            json!({"items":[{"id":a1.as_str(),"version":1},{"id":a2.as_str(),"version":1}]}),
+            json!({"items":[{"id":a1.as_str(),"version":m.requirement(a1.as_str()).updated_at},{"id":a2.as_str(),"version":m.requirement(a2.as_str()).updated_at}]}),
         )
         .await;
     assert!(!err, "{out}");
@@ -2393,7 +2416,7 @@ async fn a_submitted_batch_answers_what_request_reads_in_mcp_and_graphql() {
         &format!(
             "mutation($i:[SubmitItemInput!]!){{ submitRequests(items:$i){{ ok requests{{ {fields} }} }} }}"
         ),
-        json!({"i":[{"id":b1.as_str(),"version":1},{"id":b2.as_str(),"version":1}]}),
+        json!({"i":[{"id":b1.as_str(),"version":m.requirement(b1.as_str()).updated_at},{"id":b2.as_str(),"version":m.requirement(b2.as_str()).updated_at}]}),
     )
     .await;
     assert!(g["errors"].is_null(), "{g}");
@@ -2459,7 +2482,14 @@ const READ_FIELDS: &str = "id version title body bodyMissing change";
 async fn gql_save_and_read(h: &Http, k: &str, id: &str, input: Value) -> (Value, Value) {
     let mut i = input;
     i["id"] = json!(id);
-    i["version"] = json!(1);
+    i["version"] = gql(
+        h,
+        k,
+        "query($i:String!){ request(id:$i){ version } }",
+        json!({ "i": id }),
+    )
+    .await["data"]["request"]["version"]
+        .clone();
     let g = gql(
         h,
         k,
@@ -2483,7 +2513,9 @@ async fn gql_save_and_read(h: &Http, k: &str, id: &str, input: Value) -> (Value,
 async fn mcp_save_and_read(mcp: &mut Mcp, id: &str, input: Value) -> (Value, Value) {
     let mut a = input;
     a["id"] = json!(id);
-    a["version"] = json!(1);
+    let (err, d) = mcp.call("get_request", json!({ "id": id })).await;
+    assert!(!err, "{d}");
+    a["version"] = d["request"]["version"].clone();
     let (err, saved) = mcp.call("save_draft", a).await;
     assert!(!err, "{saved}");
     let (err, d) = mcp.call("get_request", json!({ "id": id })).await;
@@ -2626,29 +2658,48 @@ async fn a_new_draft_answers_what_request_reads_in_graphql_and_mcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_body_save_that_cannot_list_succeeds_with_the_title_as_unread_in_both_entries() {
+async fn a_body_save_that_cannot_list_sends_nothing_and_names_the_unread_store_in_both_entries() {
+    // design D6: the save reads `list` just before it sends; when no store
+    // can be read nothing is sent and the store not read is named.
     let (m, s) = with_mock(Form::V2);
     let h = serve(s.clone()).await;
     let k = key(&h).await;
     let mut mcp = Mcp::open(&h, &k).await;
     let a = made_with_change(&m, &s, "orig", "add-auth").await;
     let b = made_with_change(&m, &s, "orig", "add-auth").await;
+    let (va, vb) = (
+        m.requirement(a.as_str()).updated_at,
+        m.requirement(b.as_str()).updated_at,
+    );
     m.state.lock().unwrap().list_call_fails = true;
 
-    let (saved, read) = gql_save_and_read(&h, &k, a.as_str(), json!({"body":"new body"})).await;
-    // the save itself went through
-    assert_eq!(m.requirement(a.as_str()).body.trim_end(), "new body");
-    assert_eq!(saved["body"], "new body");
-    assert_eq!(saved["version"], 2);
-    // the title is what `request` shows when it cannot be read
-    assert_eq!(saved["title"], read["title"], "{saved} vs {read}");
-    assert_eq!(saved["title"], "");
+    let g = gql(
+        &h,
+        &k,
+        "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id } }",
+        json!({"i":{"id":a.as_str(),"version":va,"body":"new body"}}),
+    )
+    .await;
+    assert!(!g["errors"].is_null(), "{g}");
+    let text = g["errors"].to_string();
+    assert!(text.contains("alpha"), "the store not read: {text}");
+    assert!(text.contains("database is locked"), "its cause: {text}");
 
-    let (saved, read) = mcp_save_and_read(&mut mcp, b.as_str(), json!({"body":"new body"})).await;
-    assert_eq!(m.requirement(b.as_str()).body.trim_end(), "new body");
-    assert_eq!(saved["body"], "new body");
-    assert_eq!(saved["title"], read["title"], "{saved} vs {read}");
-    assert_eq!(saved["title"], "");
+    let (err, t) = mcp
+        .call(
+            "save_draft",
+            json!({"id": b.as_str(), "version": vb, "body": "new body"}),
+        )
+        .await;
+    assert!(err, "{t}");
+    let text = t.to_string();
+    assert!(text.contains("alpha"), "the store not read: {text}");
+    assert!(text.contains("database is locked"), "its cause: {text}");
+
+    assert!(!m.received.any("update"), "nothing was sent");
+    for id in [&a, &b] {
+        assert_eq!(m.requirement(id.as_str()).body.trim_end(), "body of orig");
+    }
 }
 
 // ---------------------------------------------------------------- artifacts of the change
@@ -3304,7 +3355,7 @@ async fn a_store_that_cannot_be_read_leaves_the_store_undecided() {
     let (m, s) = located_setup(&["alpha"]);
     m.state.lock().unwrap().list_refused_stores = vec!["alpha".into()];
     match s.locate_requirement("REQ-1").await.unwrap() {
-        Located::Undecided { unread } => {
+        Located::Undecided { unread, .. } => {
             assert_eq!(unread.len(), 1);
             assert_eq!(unread[0].0, "alpha");
             assert!(unread[0].1.contains("cannot be read"), "{}", unread[0].1);
@@ -3335,4 +3386,122 @@ async fn the_mock_lists_update_times_and_moves_them_on_writes_from_outside() {
         panic!("not found");
     };
     assert_eq!(item.updated_at, Some(later));
+}
+
+// ------------------------------------------- the version is the update time (3.2)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_changed_elsewhere_after_the_read_sends_no_update_and_stays_draft() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    m.state
+        .lock()
+        .unwrap()
+        .rewrite_requirement_body(r.id.as_str(), "theirs");
+    let e = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body: "mine".into(),
+            project: "alpha".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "changed elsewhere: {e}");
+    assert!(m.updates().is_empty(), "no update was sent");
+    let e = s.submit_request_routed(&r.id, r.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Conflict, "changed elsewhere: {e}");
+    assert!(m.updates().is_empty(), "no update was sent");
+    let q = m.requirement(r.id.as_str());
+    assert_eq!((q.body.as_str(), q.status.as_str()), ("theirs", "draft"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_removed_elsewhere_after_the_read_is_not_found() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    m.state.lock().unwrap().remove_requirement(r.id.as_str());
+    let e = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body: "mine".into(),
+            project: "alpha".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    let e = s.submit_request_routed(&r.id, r.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    assert!(m.updates().is_empty(), "no update was sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_only_b_changed_elsewhere_sends_neither_and_names_b() {
+    let (m, s) = with_mock(Form::V2);
+    let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
+    m.state
+        .lock()
+        .unwrap()
+        .rewrite_requirement_body(b.id.as_str(), "theirs");
+    let out = s.submit_requests_routed(&pairs(&[&a, &b])).await.unwrap();
+    assert!(!out.ok);
+    assert!(m.updates().is_empty(), "neither was sent");
+    assert_eq!(out.results[0].code, None, "{:?}", out.results);
+    assert_eq!(out.results[1].code, Some(RefusalCode::VersionConflict));
+    for r in [&a, &b] {
+        assert_eq!(m.requirement(r.id.as_str()).status, "draft");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_requirement_is_sent() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    let r2 = s
+        .save_draft_routed(SaveDraft {
+            id: Some(r.id.clone()),
+            base_version: Some(r.version),
+            title_unchanged: true,
+            body: "mine".into(),
+            project: "alpha".into(),
+            kind: "task".into(),
+            protocol: Some("spec-driven".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.updates().len(), 1);
+    assert_eq!(m.requirement(r.id.as_str()).body.trim_end(), "mine");
+    let t = s.submit_request_routed(&r.id, r2.version).await.unwrap();
+    assert_eq!(t.lane.as_str(), Lane::TODO);
+    assert_eq!(m.requirement(r.id.as_str()).status, "open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_update_time_is_answered_as_the_version() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "t", "alpha").await;
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter_mut()
+        .find(|q| q.id == r.id.as_str())
+        .unwrap()
+        .updated_at = 1_796_238_803_662;
+    let rows = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    let row = rows.iter().find(|x| x.id == r.id).unwrap();
+    assert_eq!(row.version, Version(1_796_238_803_662));
+    let d = s.get_request(&r.id).await.unwrap();
+    assert_eq!(d.request.version, Version(1_796_238_803_662));
 }
