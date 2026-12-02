@@ -16,7 +16,9 @@
 //! fails; a created body comes back with a newline at its end; a `list` can
 //! fail as a call (not as `isError`) when [`StateV2::list_call_fails`] is set;
 //! `status` says `done` for an artifact whose document the called store has
-//! (the file is there) and `ready` otherwise.
+//! (the file is there) and `ready` otherwise. A test can make `status` fail in
+//! four ways: [`StateV2::status_refused`], [`StateV2::status_unreadable`],
+//! [`StateV2::status_omit`], [`StateV2::hide_status`].
 //!
 //! Shared by `tests/openspec_remote.rs` and `examples/mock_openspec.rs`.
 #![allow(dead_code)] // each user takes a part
@@ -184,17 +186,19 @@ impl Mock {
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let names = self.changes.lock().unwrap().clone();
-        status_result(&names, &[], &self.received, a.args.unwrap_or_default()).await
+        status_result(&names, &[], &[], &self.received, a.args.unwrap_or_default()).await
     }
 }
 
 /// `status` as the CLI does it, for the changes `names`. `written` holds the
 /// `(change, artifact)` of every document the called store has: an artifact
 /// with a document is `done` (only `proposal` is told so here; the mocks
-/// without documents pass none, so it stays `ready`).
+/// without documents pass none, so it stays `ready`). An artifact named in
+/// `omit` is left out of the JSON answer.
 async fn status_result(
     names: &[String],
     written: &[(String, String)],
+    omit: &[String],
     received: &Received,
     args: Vec<String>,
 ) -> CallToolResult {
@@ -229,7 +233,7 @@ async fn status_result(
     if json {
         let has = |artifact: &str| written.iter().any(|(c, a)| *c == name && a == artifact);
         let first = if has("proposal") { "done" } else { "ready" };
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "changeName": name,
             "schemaName": "spec-driven",
             "isComplete": false,
@@ -239,6 +243,9 @@ async fn status_result(
                 {"id": "design", "outputPath": "design.md", "status": "blocked"}
             ]
         });
+        if let Some(items) = v["artifacts"].as_array_mut() {
+            items.retain(|i| !omit.iter().any(|o| i["id"] == o.as_str()));
+        }
         ok(v.to_string(), progress)
     } else {
         ok(format!("Change: {name}"), progress)
@@ -364,6 +371,15 @@ pub struct StateV2 {
     pub hide_show: bool,
     /// Ids of requirements `show` leaves out of its answer.
     pub show_omit: Vec<String>,
+    /// Do not offer `status`. Read when the mock is made.
+    pub hide_status: bool,
+    /// `status` is received and refused (`isError`, text [`STATUS_REFUSED`]).
+    pub status_refused: bool,
+    /// `status` is received and answers text that is not its JSON
+    /// ([`STATUS_UNREADABLE`]).
+    pub status_unreadable: bool,
+    /// Ids of artifacts `status` leaves out of its answer.
+    pub status_omit: Vec<String>,
     /// `show` is received and never answered.
     pub show_hang: bool,
     /// Be 2.1.0: `show` takes `id` (required: `store`, `artifact`) and the
@@ -418,6 +434,11 @@ pub struct UpdateCall {
     pub title: Option<String>,
     pub body: Option<String>,
 }
+
+/// What `status` says when [`StateV2::status_refused`] is set.
+pub const STATUS_REFUSED: &str = "status refused";
+/// What `status` answers when [`StateV2::status_unreadable`] is set.
+pub const STATUS_UNREADABLE: &str = "this is not the JSON of a status";
 
 /// The artifacts of the schema every change gets in this mock.
 pub const MOCK_SCHEMA_ARTIFACTS: [&str; 4] = ["proposal", "specs", "design", "tasks"];
@@ -494,6 +515,9 @@ impl MockV2 {
     pub fn with_state(state: Arc<Mutex<StateV2>>, received: Received) -> Self {
         let mut tool_router = Self::tool_router();
         let hide_show = state.lock().unwrap().hide_show;
+        if state.lock().unwrap().hide_status {
+            tool_router.remove_route("status");
+        }
         if hide_show {
             tool_router.remove_route("show");
         } else if state.lock().unwrap().show_by_id {
@@ -861,7 +885,7 @@ impl MockV2 {
     /// `done` (the file is there), else `ready`.
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        let (names, written) = {
+        let (names, written, omit, refused, unreadable) = {
             let st = self.state.lock().unwrap();
             let names: Vec<String> = st.changes.iter().map(|(n, _)| n.clone()).collect();
             let written: Vec<(String, String)> = st
@@ -870,9 +894,29 @@ impl MockV2 {
                 .filter(|d| d.store == a.store)
                 .map(|d| (d.change.clone(), d.artifact.clone()))
                 .collect();
-            (names, written)
+            (
+                names,
+                written,
+                st.status_omit.clone(),
+                st.status_refused,
+                st.status_unreadable,
+            )
         };
-        status_result(&names, &written, &self.received, a.args.unwrap_or_default()).await
+        let answer = status_result(
+            &names,
+            &written,
+            &omit,
+            &self.received,
+            a.args.unwrap_or_default(),
+        )
+        .await;
+        if refused {
+            failed(STATUS_REFUSED.to_string())
+        } else if unreadable {
+            ok(STATUS_UNREADABLE.to_string(), "")
+        } else {
+            answer
+        }
     }
 }
 
@@ -1075,7 +1119,7 @@ impl MockMid {
 
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        status_result(&[], &[], &self.received, a.args.unwrap_or_default()).await
+        status_result(&[], &[], &[], &self.received, a.args.unwrap_or_default()).await
     }
 }
 

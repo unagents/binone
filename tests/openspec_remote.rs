@@ -1682,3 +1682,115 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
         Some("ready")
     );
 }
+
+/// A raw MCP client of the mock: `(isError, text)` of a call, and the tool names.
+struct RawClient {
+    client: rmcp::service::RunningService<
+        rmcp::service::RoleClient,
+        rmcp::model::InitializeRequestParams,
+    >,
+}
+
+impl RawClient {
+    async fn connect(url: &str) -> RawClient {
+        use rmcp::model::{ClientConfig, ProtocolVersion};
+        use rmcp::service::ServiceExt;
+        use rmcp::transport::streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        };
+        let client = ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve(StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(url),
+            ))
+            .await
+            .unwrap();
+        RawClient { client }
+    }
+
+    async fn call(&self, tool: &'static str, args: serde_json::Value) -> (bool, String) {
+        let serde_json::Value::Object(m) = args else {
+            panic!()
+        };
+        let res = self
+            .client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(tool).with_arguments(m))
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: protocol error instead of isError: {e}"));
+        let t = res.content[0].as_text().unwrap().text.clone();
+        (res.is_error == Some(true), t)
+    }
+
+    async fn tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .client
+            .peer()
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// The four failures of `status` a test can switch on in the newer mock: each
+/// changes what the mock answers (the fourth: the tools it offers). Without a
+/// switch the answer is the usual one.
+#[tokio::test(flavor = "multi_thread")]
+async fn s_v2_status_failures_can_be_switched_on() {
+    use serde_json::json;
+    const KIND: &str = "proposal";
+    let ask = json!({"store":"s","args":["--change","c1","--json"]});
+    let srv = Server::start_form(0, Form::V2);
+    let raw = RawClient::connect(&srv.url()).await;
+    let (e, _) = raw.call("change", json!({"store":"s","name":"c1"})).await;
+    assert!(!e);
+    // nothing switched: the usual answer, with the artifact in it
+    let (e, usual) = raw.call("status", ask.clone()).await;
+    assert!(!e, "{usual}");
+    let st = parse_change_status(&usual).unwrap();
+    assert_eq!(status_word(&st, KIND).as_deref(), Some("ready"));
+
+    // 1. refused: isError with the refusal text
+    srv.state.lock().unwrap().status_refused = true;
+    let (e, t) = raw.call("status", ask.clone()).await;
+    assert!(e && t == mock_openspec::STATUS_REFUSED, "{t}");
+    srv.state.lock().unwrap().status_refused = false;
+
+    // 2. an answer that cannot be read: a success whose text is not the JSON
+    srv.state.lock().unwrap().status_unreadable = true;
+    let (e, t) = raw.call("status", ask.clone()).await;
+    assert!(!e && t == mock_openspec::STATUS_UNREADABLE, "{t}");
+    assert!(parse_change_status(&t).is_err());
+    srv.state.lock().unwrap().status_unreadable = false;
+
+    // 3. the artifact named is left out of the answer; the others stay
+    srv.state.lock().unwrap().status_omit = vec![KIND.to_string()];
+    let (e, t) = raw.call("status", ask.clone()).await;
+    assert!(!e, "{t}");
+    let st = parse_change_status(&t).unwrap();
+    assert_eq!(status_word(&st, KIND), None);
+    assert!(!st.artifacts.is_empty(), "{t}");
+    srv.state.lock().unwrap().status_omit.clear();
+
+    // switched back: the usual answer again
+    let (e, t) = raw.call("status", ask.clone()).await;
+    assert!(!e && t == usual, "{t}");
+    // every one of them was received by the tool
+    assert_eq!(srv.received.tags("status").len(), 5);
+
+    // 4. `status` is not offered (read when the mock is made)
+    assert!(raw.tool_names().await.iter().any(|n| n == "status"));
+    let mut initial = StateV2::default();
+    initial.hide_status = true;
+    let hidden = Server::start_with(0, Form::V2, initial);
+    let raw = RawClient::connect(&hidden.url()).await;
+    assert_eq!(
+        raw.tool_names().await,
+        ["change", "create", "list", "show", "update"]
+    );
+}
