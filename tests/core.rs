@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use binone::boundary::*;
 use binone::config::Config;
-use binone::error::{CoreError, ErrorKind, ExternalService, UnavailableReason};
+use binone::error::{CoreError, ErrorKind, ExternalService};
 use binone::keys::ApiKey;
 use binone::model::*;
 use binone::scheduler::Scheduler;
@@ -135,16 +135,10 @@ async fn unconnected_boundaries_and_scheduler() {
     let t = todo(&s, "t");
 
     // errors are the "unavailable / not connected" kind, not empty results
+    // a request with no change: not found, nothing is sent
     let e = s.get_artifact(&t.id, "proposal").await.unwrap_err();
-    assert!(matches!(
-        e,
-        CoreError::ExternalUnavailable {
-            service: ExternalService::OpenSpec,
-            reason: UnavailableReason::NotConnected,
-            ..
-        }
-    ));
-    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+    assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::NotFound);
     assert_eq!(
         s.register_conversation(&t.id, "c1")
             .await

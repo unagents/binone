@@ -302,7 +302,7 @@ async fn mcp_tools_share_the_service_with_graphql() {
         )
         .await;
     assert!(err);
-    assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
+    assert_eq!(e["error"]["code"], "not_found", "{e}");
     let (err, e) = m.call("relay_memory", json!({"tool": "recall"})).await;
     assert!(err);
     assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
@@ -403,10 +403,7 @@ async fn graphql_covers_the_remaining_operations() {
         json!({"i": d.id.as_str()}),
     )
     .await;
-    assert_eq!(
-        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
-        "{v}"
-    );
+    assert_eq!(v["errors"][0]["extensions"]["code"], "INVALID_INPUT", "{v}");
     let v = gql(
         &s,
         &key,
