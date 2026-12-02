@@ -257,8 +257,11 @@ impl MissingReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestDetail {
     pub request: Request,
-    /// Common lane and schema-specific steps are returned separately.
-    pub lane: Lane,
+    /// Common lane and schema-specific steps are returned separately. `None`
+    /// when the request cannot be drawn (no openspec-mcp endpoint): then the
+    /// entry points give the request's title, change, version and lane as
+    /// null, never as values (D4).
+    pub lane: Option<Lane>,
     pub steps: Vec<Step>,
     pub waits: Vec<Wait>,
     pub intakes: Vec<Intake>,
@@ -854,7 +857,7 @@ impl Service {
         history.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
         let content_store = self.store.content_store(id)?;
         let mut detail = RequestDetail {
-            lane: request.lane.clone(),
+            lane: Some(request.lane.clone()),
             steps: self.store.steps(id)?,
             allowed_operations: allowed_operations(&request, &waits),
             waits,
@@ -866,6 +869,10 @@ impl Service {
             artifacts: Vec::new(),
             request,
         };
+        if !self.boundaries.requirements.configured() {
+            self.mark_undrawable(&mut detail);
+            return Ok((detail, None));
+        }
         let listing = match content_store {
             Some(store) => {
                 let l = self.apply_requirement_content(&mut detail, &store).await;

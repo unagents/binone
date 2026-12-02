@@ -122,14 +122,36 @@ async fn graphql_handler(State(s): State<ApiState>, req: GraphQLRequest) -> Grap
 /// `"body": null` in JSON: absent, never an empty body. Applied to every JSON
 /// the entry points hand out that may contain a request.
 pub fn scrub_missing_body(v: &mut serde_json::Value) {
+    scrub_undrawn_request(v);
+    scrub_body(v);
+}
+
+/// A request detail whose `lane` is null (the request could not be drawn)
+/// carries its request's title, change, version and lane as null: absent,
+/// never empty values or values binone kept (D4).
+fn scrub_undrawn_request(v: &mut serde_json::Value) {
+    let serde_json::Value::Object(o) = v else {
+        return;
+    };
+    if o.get("lane") != Some(&serde_json::Value::Null) {
+        return;
+    }
+    if let Some(serde_json::Value::Object(r)) = o.get_mut("request") {
+        for k in ["title", "change_ref", "version", "lane"] {
+            r.insert(k.into(), serde_json::Value::Null);
+        }
+    }
+}
+
+fn scrub_body(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(o) => {
             if o.get("body_missing") == Some(&serde_json::Value::Bool(true)) {
                 o.insert("body".into(), serde_json::Value::Null);
             }
-            o.values_mut().for_each(scrub_missing_body);
+            o.values_mut().for_each(scrub_body);
         }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_missing_body),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_body),
         _ => {}
     }
 }

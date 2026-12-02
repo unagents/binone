@@ -869,6 +869,32 @@ impl Service {
     /// [`MissingReason`]; an empty body is never made up.
     /// Fill `detail` with the content read from openspec-mcp. Returns
     /// whether the request was found in the requirement list of `store`.
+    /// The detail of a request that cannot be drawn because no openspec-mcp
+    /// endpoint is set (D4, D11): no lane, no body, and the rows of the
+    /// title, status and change and of the body, each saying there is no
+    /// endpoint. What binone keeps (steps, waits, intakes, notes, bantou's
+    /// history) stays.
+    pub(super) fn mark_undrawable(&self, detail: &mut RequestDetail) {
+        let e = CoreError::not_connected(ExternalService::OpenSpec);
+        detail.lane = None;
+        detail.content = ContentBackend::Requirement;
+        detail.request.body_missing = true;
+        detail.request.body = String::new();
+        detail.missing_sources.push(MissingSource {
+            service: ExternalService::OpenSpec,
+            kind: e.kind(),
+            detail: e.to_string(),
+            item: Some(LIST_ITEMS.into()),
+            reason: None,
+            artifact: None,
+        });
+        detail.missing_sources.push(body_missing_source(
+            e.kind(),
+            MissingReason::Unavailable,
+            e.to_string(),
+        ));
+    }
+
     pub(super) async fn apply_requirement_content(
         &self,
         detail: &mut RequestDetail,

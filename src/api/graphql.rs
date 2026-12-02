@@ -324,10 +324,9 @@ impl Query {
     /// One request. Information from unreachable sources is omitted, not
     /// reported as empty.
     async fn request(&self, ctx: &Context<'_>, id: String) -> Result<GqlRequest> {
-        let d = svc(ctx)?
-            .get_request(&RequestId::new(id))
-            .await
-            .map_err(gql_err)?;
+        let s = svc(ctx)?;
+        s.ensure_connected().map_err(gql_err)?;
+        let d = s.get_request(&RequestId::new(id)).await.map_err(gql_err)?;
         let reason = d
             .missing_sources
             .iter()

@@ -926,3 +926,92 @@ async fn both_content_entries_give_the_text_after_the_frontmatter_without_a_vers
         assert!(a.get("version").is_none(), "{a}");
     }
 }
+
+/// Without an openspec-mcp endpoint the detail of a request (GraphQL
+/// `requestDetail`, MCP `get_request`) does not fail: it gives the steps
+/// binone keeps, the rows of the title, status and change and of the body,
+/// and null for the lane and for the request's title, change, version and
+/// body, never empty values. GraphQL `request` fails with not_connected.
+#[tokio::test]
+async fn without_an_endpoint_the_detail_gives_steps_and_nulls_and_the_edit_read_fails() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("spec-driven".into()),
+            body: "# b".into(),
+            change_ref: Some("c1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let t = s.svc.submit_request(&d.id, d.version).unwrap();
+    s.svc
+        .store()
+        .replace_steps(
+            &t.id,
+            &[binone::model::Step {
+                request_id: t.id.clone(),
+                key: "write".into(),
+                position: 0,
+                artifact: None,
+                completion: None,
+                status: binone::model::StepStatus::Active,
+            }],
+        )
+        .unwrap();
+    let id = t.id.as_str().to_string();
+    let check = |g: &Value| {
+        assert_eq!(g["steps"][0]["key"], "write", "{g}");
+        assert!(g["lane"].is_null(), "{g}");
+        for k in ["title", "change_ref", "version", "lane", "body"] {
+            assert!(g["request"][k].is_null(), "{k}: {g}");
+        }
+        let rows = g["missing_sources"].as_array().unwrap();
+        for item in ["title, status, change", "body"] {
+            let row = rows
+                .iter()
+                .find(|r| r["item"] == item)
+                .unwrap_or_else(|| panic!("no row of {item}: {g}"));
+            assert_eq!(row["service"], "open_spec", "{g}");
+            assert!(
+                row["detail"].as_str().unwrap().contains("not_connected"),
+                "{g}"
+            );
+        }
+    };
+    let v = gql(
+        &s,
+        &key,
+        "query($i:String!){ requestDetail(id:$i) }",
+        json!({"i": id}),
+    )
+    .await;
+    assert!(v["errors"].is_null(), "{v}");
+    check(&v["data"]["requestDetail"]);
+    let mut m = Mcp::open(&s, &key).await;
+    let (err, g) = m.call("get_request", json!({"id": id})).await;
+    assert!(!err, "{g}");
+    check(&g);
+    let v = gql(
+        &s,
+        &key,
+        "query($i:String!){ request(id:$i){ id title } }",
+        json!({"i": id}),
+    )
+    .await;
+    assert_eq!(
+        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+        "{v}"
+    );
+    assert!(
+        v["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not_connected"),
+        "{v}"
+    );
+}

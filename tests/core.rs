@@ -154,10 +154,29 @@ async fn unconnected_boundaries_and_scheduler() {
         ErrorKind::ExternalUnavailable
     );
     // detail shows what is missing; bantou's history is not "0 entries"
-    // silently. openspec-mcp has no history, so it is not read and not missing.
+    // silently. openspec-mcp has no history, so it is not read for it; its
+    // rows are those of the request it cannot draw (title, status, change and
+    // body).
     let detail = s.get_request(&t.id).await.unwrap();
-    let missing: Vec<_> = detail.missing_sources.iter().map(|m| m.service).collect();
-    assert_eq!(missing, vec![ExternalService::Bantou]);
+    let missing: Vec<_> = detail
+        .missing_sources
+        .iter()
+        .map(|m| (m.service, m.item.clone()))
+        .collect();
+    assert_eq!(
+        missing,
+        vec![
+            (ExternalService::Bantou, None),
+            (
+                ExternalService::OpenSpec,
+                Some(binone::content::LIST_ITEMS.to_string())
+            ),
+            (
+                ExternalService::OpenSpec,
+                Some(binone::content::BODY_ITEM.to_string())
+            ),
+        ]
+    );
     assert!(detail
         .missing_sources
         .iter()
@@ -272,6 +291,41 @@ async fn unconnected_list_todo_change_and_artifact_fail_and_change_nothing() {
         s.store().get_request(&d.id).unwrap().unwrap().lane,
         Lane::new("draft")
     );
+}
+
+/// Without an endpoint the detail of a request does not fail: it gives what
+/// binone keeps (the steps), the rows of the title, status and change and of
+/// the body (each saying there is no endpoint), and no lane (D4).
+#[tokio::test]
+async fn unconnected_detail_gives_steps_and_the_rows_of_what_it_cannot_draw() {
+    let s = svc();
+    let t = todo(&s, "t");
+    let step = Step {
+        request_id: t.id.clone(),
+        key: "write".into(),
+        position: 0,
+        artifact: None,
+        completion: None,
+        status: StepStatus::Active,
+    };
+    s.store()
+        .replace_steps(&t.id, std::slice::from_ref(&step))
+        .unwrap();
+    let d = s.request_detail(&t.id).await.unwrap();
+    assert_eq!(d.steps.len(), 1);
+    assert_eq!(d.steps[0].key, "write");
+    assert_eq!(d.lane, None);
+    assert!(d.request.body_missing);
+    for item in [binone::content::LIST_ITEMS, binone::content::BODY_ITEM] {
+        let row = d
+            .missing_sources
+            .iter()
+            .find(|m| m.item.as_deref() == Some(item))
+            .unwrap_or_else(|| panic!("no row of {item}: {:?}", d.missing_sources));
+        assert_eq!(row.service, ExternalService::OpenSpec);
+        assert_eq!(row.kind, ErrorKind::ExternalUnavailable);
+        assert!(row.detail.contains("not_connected"), "{}", row.detail);
+    }
 }
 
 /// Without an endpoint the server info says requirement, not supported,

@@ -2808,9 +2808,22 @@ fn the_one_row(d: &binone::service::RequestDetail) -> (String, String) {
     assert_eq!(rows.len(), 1, "{:?}", d.missing_sources);
     assert_eq!(rows[0].artifact.as_deref(), Some("proposal"));
     assert_eq!(rows[0].service, binone::error::ExternalService::OpenSpec);
-    // what binone keeps (lane, steps, history) is in the answer
-    assert_eq!(d.lane, d.request.lane);
-    assert!(!d.lane.as_str().is_empty());
+    // what binone keeps (lane, steps, history) is in the answer; without an
+    // endpoint the request cannot be drawn, so there is no lane and the rows
+    // of the title, status and change and of the body say so (D4)
+    if d.missing_sources.iter().any(|m| {
+        m.item.as_deref() == Some(binone::content::LIST_ITEMS) && m.detail.contains("not_connected")
+    }) {
+        assert_eq!(d.lane, None);
+        assert!(d
+            .missing_sources
+            .iter()
+            .any(|m| m.item.as_deref() == Some(binone::content::BODY_ITEM)
+                && m.detail.contains("not_connected")));
+    } else {
+        assert_eq!(d.lane.as_ref(), Some(&d.request.lane));
+        assert!(!d.lane.as_ref().unwrap().as_str().is_empty());
+    }
     let v = serde_json::to_value(d).unwrap();
     assert!(v["steps"].is_array() && v["history"].is_array(), "{v}");
     (
