@@ -135,10 +135,10 @@ async fn unconnected_boundaries_and_scheduler() {
     let t = todo(&s, "t");
 
     // errors are the "unavailable / not connected" kind, not empty results
-    // a request with no change: not found, nothing is sent
+    // reading an artifact: not connected, nothing is sent
     let e = s.get_artifact(&t.id, "proposal").await.unwrap_err();
-    assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
-    assert_eq!(e.kind(), ErrorKind::NotFound);
+    assert!(is_openspec_not_connected(&e), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
     assert_eq!(
         s.register_conversation(&t.id, "c1")
             .await
@@ -238,6 +238,40 @@ async fn unconnected_save_draft_fails_and_keeps_nothing() {
     let e = s.save_draft_routed(edit).await.unwrap_err();
     assert!(is_openspec_not_connected(&e), "{e:?}");
     assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+/// Without an openspec-mcp endpoint the list, the todo change (one, many,
+/// and its check) and the artifact read fail with "not connected", and no
+/// request changes.
+#[tokio::test]
+async fn unconnected_list_todo_change_and_artifact_fail_and_change_nothing() {
+    let s = svc();
+    let d = s.save_draft(draft("d")).unwrap();
+    let before = s.store().all_requests().unwrap();
+    let not_connected = |e: CoreError| {
+        assert!(is_openspec_not_connected(&e), "{e:?}");
+        assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+        assert!(e.to_string().contains("not_connected"), "{e}");
+    };
+    not_connected(
+        s.list_requests_routed(&ListFilter::default())
+            .await
+            .unwrap_err(),
+    );
+    not_connected(s.check_submit_routed(&d.id, d.version).await.unwrap_err());
+    not_connected(s.submit_request_routed(&d.id, d.version).await.unwrap_err());
+    not_connected(
+        s.submit_requests_routed(&[(d.id.clone(), d.version)])
+            .await
+            .unwrap_err(),
+    );
+    not_connected(s.get_artifact(&d.id, "proposal").await.unwrap_err());
+    let after = s.store().all_requests().unwrap();
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    assert_eq!(
+        s.store().get_request(&d.id).unwrap().unwrap().lane,
+        Lane::new("draft")
+    );
 }
 
 /// Without an endpoint the server info says requirement, not supported,

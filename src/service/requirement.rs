@@ -122,6 +122,16 @@ impl Service {
         Ok(index)
     }
 
+    /// Fails with `not_connected` (openspec) when no openspec-mcp endpoint
+    /// is set; operations that need it call this first and send nothing.
+    pub(crate) fn ensure_connected(&self) -> Result<()> {
+        if self.requirements_configured() {
+            Ok(())
+        } else {
+            Err(CoreError::not_connected(ExternalService::OpenSpec))
+        }
+    }
+
     // ---- save ------------------------------------------------------------
 
     /// Save a new or edited draft. New: a requirement is created in
@@ -129,10 +139,8 @@ impl Service {
     /// id. Edit: routed by where the request's content lives. See
     /// [`Service::save_draft`] for the SQLite implementation.
     pub async fn save_draft_routed(&self, input: SaveDraft) -> Result<Request> {
-        if !self.requirements_configured() {
-            // Nothing is sent and nothing is kept in binone's database.
-            return Err(CoreError::not_connected(ExternalService::OpenSpec));
-        }
+        // Nothing is sent and nothing is kept in binone's database.
+        self.ensure_connected()?;
         match input.id.clone() {
             None => self.create_draft_requirement(input).await,
             Some(id) => match self.store.content_store(&id)? {
@@ -424,6 +432,7 @@ impl Service {
         id: &RequestId,
         version: Version,
     ) -> Result<SubmitCheck> {
+        self.ensure_connected()?;
         let j = self
             .judge_all_routed(&[(id.clone(), version)])
             .await?
@@ -435,6 +444,7 @@ impl Service {
     /// first, then binone records the lane; a lane change that cannot be
     /// recorded is followed by an attempt to put the status back to `draft`.
     pub async fn submit_request_routed(&self, id: &RequestId, version: Version) -> Result<Request> {
+        self.ensure_connected()?;
         if self.store.content_store(id)?.is_none() {
             return self.submit_request(id, version);
         }
@@ -526,6 +536,7 @@ impl Service {
         &self,
         items: &[(RequestId, Version)],
     ) -> Result<SubmitBatch> {
+        self.ensure_connected()?;
         let mut stores: Vec<Option<String>> = Vec::new();
         for (id, _) in items {
             stores.push(self.store.content_store(id)?);
@@ -756,6 +767,7 @@ impl Service {
     /// requirement binone has no row for gets its lane from its status and
     /// empty managed fields. Rows kept in SQLite are listed as before.
     pub async fn list_requests_routed(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
+        self.ensure_connected()?;
         if !self.requirements_configured() {
             return self.list_requests(filter);
         }

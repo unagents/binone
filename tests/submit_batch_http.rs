@@ -9,21 +9,34 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+#[path = "common/mock_openspec.rs"]
+mod mock_openspec;
+use mock_openspec::MockV2Server;
+
 struct Server {
     base: String,
     svc: Arc<Service>,
 }
 
+/// A server without an openspec-mcp endpoint.
 async fn start() -> Server {
+    start_on(None).await
+}
+
+/// A server whose openspec-mcp endpoint is the mock `m` (when given).
+async fn start_on(m: Option<&MockV2Server>) -> Server {
     let mut cfg = Config::default();
     cfg.keys.allowed_ranges = vec!["127.0.0.1/32".into()];
+    let mut b = Boundaries::unconnected();
+    if let Some(m) = m {
+        cfg.openspec.endpoint = Some(m.url.clone());
+        cfg.openspec.call_timeout_ms = 1_500;
+        let remote = binone::openspec::from_config(&cfg).unwrap();
+        b.openspec = remote.clone();
+        b.requirements = remote;
+    }
     let svc = Arc::new(
-        Service::new(
-            Arc::new(Store::open_in_memory().unwrap()),
-            Arc::new(cfg),
-            Boundaries::unconnected(),
-        )
-        .unwrap(),
+        Service::new(Arc::new(Store::open_in_memory().unwrap()), Arc::new(cfg), b).unwrap(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -137,18 +150,19 @@ impl Mcp {
 const BATCH: &str = "mutation($items:[SubmitItemInput!]!){ submitRequests(items:$items){ ok results{ id ok code missing message } requests{ id lane version } } }";
 const CHECK: &str = "query($id:String!,$v:Int!){ checkSubmitRequest(id:$id, version:$v){ id ok code missing message } }";
 
-/// A draft kept in binone's SQLite, made directly in the service (the API
-/// does not save without an openspec-mcp endpoint).
+/// A draft made through the service's save, kept as a requirement of the
+/// mock openspec-mcp.
 async fn mk(s: &Server, _key: &str, title: &str, protocol: Option<&str>) -> (String, i64) {
     let d = s
         .svc
-        .save_draft(binone::service::SaveDraft {
+        .save_draft_routed(binone::service::SaveDraft {
             title: title.into(),
             project: "p".into(),
             kind: "task".into(),
             protocol: protocol.map(str::to_string),
             ..Default::default()
         })
+        .await
         .unwrap();
     (d.id.as_str().to_string(), d.version.0)
 }
@@ -165,9 +179,10 @@ fn lanes(s: &Server) -> Vec<(String, i64)> {
     v
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
-    let s = start().await;
+    let mock = MockV2Server::start();
+    let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;
     let (a, av) = mk(&s, &key, "a", Some("spec-driven")).await;
@@ -187,6 +202,13 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     assert_eq!(gd["requests"], json!([]));
     assert_eq!(mj["requests"], json!([]));
     assert_eq!(lanes(&s), before);
+    assert!(mock
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .all(|r| r.status == "draft"));
 
     // dry run: same result from both entries, and no change
     let gc = gql(&s, &key, CHECK, json!({"id": b, "v": bv})).await;
@@ -216,9 +238,10 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     assert_eq!(lanes(&s), before);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn both_entries_turn_all_drafts_into_todos() {
-    let s = start().await;
+    let mock = MockV2Server::start();
+    let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;
     let (a, av) = mk(&s, &key, "a", Some("x")).await;
@@ -238,6 +261,16 @@ async fn both_entries_turn_all_drafts_into_todos() {
         lanes(&s),
         vec![("todo".into(), av + 1), ("todo".into(), bv + 1)]
     );
+    // the requirements in openspec-mcp are open
+    let st: Vec<String> = mock
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .map(|r| r.status.clone())
+        .collect();
+    assert_eq!(st, vec!["open", "open"]);
 
     // MCP, fresh drafts
     let (c, cv) = mk(&s, &key, "c", Some("x")).await;
@@ -265,9 +298,10 @@ async fn both_entries_turn_all_drafts_into_todos() {
     assert_eq!(e["error"]["code"], "invalid_input");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_valid_key_nothing_changes() {
-    let s = start().await;
+    let mock = MockV2Server::start();
+    let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let (a, av) = mk(&s, &key, "a", Some("x")).await;
     let before = lanes(&s);
@@ -293,4 +327,74 @@ async fn without_a_valid_key_nothing_changes() {
         assert_eq!(r.send().await.unwrap().status(), 401);
     }
     assert_eq!(lanes(&s), before);
+}
+
+/// Without an openspec-mcp endpoint the list, the todo change (one, many,
+/// and its check) and the artifact read fail with "not connected" through
+/// both entries, and nothing changes.
+#[tokio::test]
+async fn without_an_endpoint_both_entries_fail_with_not_connected() {
+    let s = start().await;
+    let key = get_key(&s).await;
+    let mut m = Mcp::open(&s, &key).await;
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "a".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("x".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (id, v) = (d.id.as_str().to_string(), d.version.0);
+    let before = lanes(&s);
+    let one = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane } }";
+    let art = r#"query($i:String!){ artifact(requestId:$i, artifactRef:"proposal") }"#;
+    for (q, vars) in [
+        ("{ requests { id } }", json!({})),
+        (CHECK, json!({"id": id, "v": v})),
+        (one, json!({"id": id, "v": v})),
+        (BATCH, json!({"items":[{"id": id, "version": v}]})),
+        (art, json!({"i": id})),
+    ] {
+        let g = gql(&s, &key, q, vars).await;
+        assert_eq!(
+            g["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+            "{q}: {g}"
+        );
+        assert!(
+            g["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{q}: {g}"
+        );
+    }
+    for (tool, args) in [
+        ("list_requests", json!({})),
+        ("check_submit_request", json!({"id": id, "version": v})),
+        ("submit_request", json!({"id": id, "version": v})),
+        (
+            "submit_requests",
+            json!({"items":[{"id": id, "version": v}]}),
+        ),
+        (
+            "get_artifact",
+            json!({"request_id": id, "artifact_ref": "proposal"}),
+        ),
+    ] {
+        let (err, e) = m.call(tool, args).await;
+        assert!(err, "{tool}: {e}");
+        assert_eq!(e["error"]["code"], "external_unavailable", "{tool}: {e}");
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{tool}: {e}"
+        );
+    }
+    assert_eq!(lanes(&s), before);
+    assert_eq!(before, vec![("draft".into(), v)]);
 }

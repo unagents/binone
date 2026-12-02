@@ -229,7 +229,7 @@ async fn mcp_requires_key_and_allowed_origin() {
     assert!(ok.status().is_success(), "{}", ok.status());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn mcp_tools_share_the_service_with_graphql() {
     let s = start().await;
     let key = get_key(&s).await;
@@ -291,6 +291,38 @@ async fn mcp_tools_share_the_service_with_graphql() {
             .contains("not_connected"),
         "{i}"
     );
+    // without an endpoint the list, the todo change and its check, and the
+    // artifact read fail with not_connected
+    for (tool, args) in [
+        ("list_requests", json!({})),
+        ("check_submit_request", json!({"id": "x", "version": 1})),
+        ("submit_request", json!({"id": "x", "version": 1})),
+        (
+            "submit_requests",
+            json!({"items": [{"id": "x", "version": 1}]}),
+        ),
+        (
+            "get_artifact",
+            json!({"request_id": "x", "artifact_ref": "proposal"}),
+        ),
+    ] {
+        let (err, e) = m.call(tool, args).await;
+        assert!(err, "{tool}: {e}");
+        assert_eq!(e["error"]["code"], "external_unavailable", "{tool}: {e}");
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{tool}: {e}"
+        );
+    }
+
+    // the other tools, on a server connected to the mock openspec-mcp
+    let mock = MockServer::start();
+    let s = start_against(&mock).await;
+    let key = get_key(&s).await;
+    let mut m = Mcp::open(&s, &key).await;
     // a request kept in SQLite (made directly) for the other tools
     let d = s
         .svc
@@ -348,9 +380,10 @@ async fn mcp_tools_share_the_service_with_graphql() {
     assert_eq!(p, json!(["p", "proj-a"]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn graphql_covers_the_remaining_operations() {
-    let s = start().await;
+    let mock = MockServer::start();
+    let s = start_against(&mock).await;
     let key = get_key(&s).await;
 
     let v = gql(
@@ -720,8 +753,10 @@ impl Drop for MockServer {
 async fn start_against(m: &MockServer) -> Server {
     let mut rc = RemoteConfig::new(m.url.clone());
     rc.call_timeout = std::time::Duration::from_millis(1_500);
+    let remote = Arc::new(OpenSpecRemote::new(rc));
     let mut b = Boundaries::unconnected();
-    b.openspec = Arc::new(OpenSpecRemote::new(rc));
+    b.openspec = remote.clone();
+    b.requirements = remote;
     start_with(&[], b).await
 }
 
@@ -833,11 +868,8 @@ async fn other_entries_ask_neither_status_nor_show() {
             "body": "b", "change": "add-auth"}}),
     )
     .await;
-    // no openspec-mcp endpoint for requirements: the draft is not saved
-    assert_eq!(
-        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
-        "{v}"
-    );
+    // saving a draft asks neither status nor show either
+    assert!(v["data"]["saveDraft"]["id"].is_string(), "{v}");
     assert_eq!(m.calls(), (0, 0));
     // the detail does ask
     gql(

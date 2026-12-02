@@ -19,6 +19,23 @@ fn service(store: Store) -> Arc<Service> {
     Arc::new(Service::new(Arc::new(store), Arc::new(cfg), Boundaries::unconnected()).unwrap())
 }
 
+#[path = "common/mock_openspec.rs"]
+mod mock_openspec;
+use mock_openspec::MockV2Server;
+
+/// A service whose openspec-mcp endpoint is the mock `m`.
+fn service_on_mock(store: Store, m: &MockV2Server) -> Arc<Service> {
+    let mut cfg = Config::default();
+    cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
+    cfg.openspec.endpoint = Some(m.url.clone());
+    cfg.openspec.call_timeout_ms = 1_500;
+    let mut b = Boundaries::unconnected();
+    let remote = binone::openspec::from_config(&cfg).unwrap();
+    b.openspec = remote.clone();
+    b.requirements = remote;
+    Arc::new(Service::new(Arc::new(store), Arc::new(cfg), b).unwrap())
+}
+
 fn router() -> Router {
     binone::api::router(service(Store::open_in_memory().unwrap()))
 }
@@ -183,9 +200,10 @@ async fn graphql_with_invalid_key_is_401() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn unauthorized_call_does_not_change_state() {
-    let r = router();
+    let mock = MockV2Server::start();
+    let r = binone::api::router(service_on_mock(Store::open_in_memory().unwrap(), &mock));
     let k = get_key(&r).await;
     let m = "mutation($i: SaveDraftInput!){ saveDraft(input:$i){ id } }";
     let (s, _) = send(
@@ -201,7 +219,8 @@ async fn unauthorized_call_does_not_change_state() {
         gql_req(Some(&k), "{ requests { id } }", json!({})),
     )
     .await;
-    assert_eq!(v["data"]["requests"].as_array().unwrap().len(), 0);
+    assert_eq!(v["data"]["requests"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(mock.requirement_count(), 0);
 }
 
 #[tokio::test]
@@ -234,16 +253,17 @@ async fn server_info_returns_version() {
     );
 }
 
-/// A request kept in binone's SQLite, made directly in the service (the
-/// API does not save without an openspec-mcp endpoint).
-fn seed(svc: &Service, title: &str, project: &str, kind: &str, tags: &[&str]) {
-    svc.save_draft(binone::service::SaveDraft {
+/// A request made through the service's save, kept as a requirement of the
+/// mock openspec-mcp.
+async fn seed(svc: &Service, title: &str, project: &str, kind: &str, tags: &[&str]) {
+    svc.save_draft_routed(binone::service::SaveDraft {
         title: title.into(),
         project: project.into(),
         kind: kind.into(),
         tags: tags.iter().map(|t| t.to_string()).collect(),
         ..Default::default()
     })
+    .await
     .unwrap();
 }
 
@@ -283,9 +303,10 @@ async fn draft_save_without_an_endpoint_fails_and_keeps_nothing() {
     assert!(svc.store().all_requests().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn list_filters_or_within_and_across() {
-    let svc = service(Store::open_in_memory().unwrap());
+    let mock = MockV2Server::start();
+    let svc = service_on_mock(Store::open_in_memory().unwrap(), &mock);
     let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
     let p = "203.0.113.3";
@@ -294,8 +315,9 @@ async fn list_filters_or_within_and_across() {
         ("p1", "bug", vec!["b"]),
         ("p2", "feature", vec!["a", "b"]),
     ] {
-        seed(&svc, "t", proj, kind, &tags);
+        seed(&svc, "t", proj, kind, &tags).await;
     }
+    assert_eq!(mock.requirement_count(), 3);
     let q = "query($f: RequestFilter){ requests(filter:$f){ project kind } }";
     let count = |v: &Value| v["data"]["requests"].as_array().unwrap().len();
     let (_, v) = send(
@@ -332,17 +354,18 @@ async fn list_filters_or_within_and_across() {
     assert_eq!(count(&v), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn data_and_keys_survive_reopen() {
+    let mock = MockV2Server::start();
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("t.db");
-    let svc = service(Store::open(&db).unwrap());
+    let svc = service_on_mock(Store::open(&db).unwrap(), &mock);
     let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
-    seed(&svc, "keep", "", "", &[]);
+    seed(&svc, "keep", "", "", &[]).await;
     drop(r);
     drop(svc);
-    let r2 = binone::api::router(service(Store::open(&db).unwrap()));
+    let r2 = binone::api::router(service_on_mock(Store::open(&db).unwrap(), &mock));
     let (s, v) = send(
         &r2,
         "203.0.113.3",

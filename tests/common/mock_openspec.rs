@@ -1306,3 +1306,61 @@ impl ServerHandler for MockFlat {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 }
+
+/// A [`MockV2`] on a real port, in its own runtime (stopped when dropped).
+pub struct MockV2Server {
+    pub url: String,
+    pub state: Arc<Mutex<StateV2>>,
+    pub received: Received,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl MockV2Server {
+    pub fn start() -> MockV2Server {
+        use rmcp::transport::streamable_http_server::{
+            session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(Mutex::new(StateV2::default()));
+        let received = Received::default();
+        let (st, rc) = (state.clone(), received.clone());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let router = axum::Router::new().nest_service(
+                "/mcp",
+                StreamableHttpService::<MockV2, LocalSessionManager>::new(
+                    move || Ok(MockV2::with_state(st.clone(), rc.clone())),
+                    Default::default(),
+                    StreamableHttpServerConfig::default(),
+                ),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        MockV2Server {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            state,
+            received,
+            rt: Some(rt),
+        }
+    }
+
+    /// How many requirements the mock keeps.
+    pub fn requirement_count(&self) -> usize {
+        self.state.lock().unwrap().requirements.len()
+    }
+}
+
+impl Drop for MockV2Server {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
