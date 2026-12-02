@@ -70,9 +70,6 @@ pub trait OpenSpecClient: Send + Sync {
     /// Artifact content of a request (e.g. a proposal) with its version.
     async fn get_artifact(&self, request: &RequestId, artifact_ref: &str) -> Result<Artifact>;
 
-    /// Artifact/status history of a request.
-    async fn history(&self, request: &RequestId) -> Result<Vec<ExternalHistoryEntry>>;
-
     /// Register / fetch the request <-> conversation identifier mapping.
     async fn register_conversation(&self, request: &RequestId, conversation_id: &str)
         -> Result<()>;
@@ -231,9 +228,6 @@ impl BantouClient for UnconnectedBantou {
 #[async_trait]
 impl OpenSpecClient for UnconnectedOpenSpec {
     async fn get_artifact(&self, _: &RequestId, _: &str) -> Result<Artifact> {
-        Err(CoreError::not_connected(ExternalService::OpenSpec))
-    }
-    async fn history(&self, _: &RequestId) -> Result<Vec<ExternalHistoryEntry>> {
         Err(CoreError::not_connected(ExternalService::OpenSpec))
     }
     async fn register_conversation(&self, _: &RequestId, _: &str) -> Result<()> {

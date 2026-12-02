@@ -770,14 +770,6 @@ impl Service {
             })),
             Err(e) => missing.push(missing_source(ExternalService::Bantou, &e)),
         }
-        match self.boundaries.openspec.history(id).await {
-            Ok(v) => history.extend(v.into_iter().map(|e| HistoryEntry {
-                source: e.source,
-                at_ms: e.at_ms,
-                summary: e.summary,
-            })),
-            Err(e) => missing.push(missing_source(ExternalService::OpenSpec, &e)),
-        }
         history.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
         let content_store = self.store.content_store(id)?;
         let mut detail = RequestDetail {

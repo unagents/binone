@@ -159,13 +159,11 @@ async fn unconnected_boundaries_and_scheduler() {
             .kind(),
         ErrorKind::ExternalUnavailable
     );
-    // detail shows what is missing; history is not "0 entries" silently
+    // detail shows what is missing; bantou's history is not "0 entries"
+    // silently. openspec-mcp has no history, so it is not read and not missing.
     let detail = s.get_request(&t.id).await.unwrap();
     let missing: Vec<_> = detail.missing_sources.iter().map(|m| m.service).collect();
-    assert_eq!(
-        missing,
-        vec![ExternalService::Bantou, ExternalService::OpenSpec]
-    );
+    assert_eq!(missing, vec![ExternalService::Bantou]);
     assert!(detail
         .missing_sources
         .iter()

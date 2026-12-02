@@ -393,7 +393,9 @@ async fn graphql_covers_the_remaining_operations() {
     let missing = v["data"]["requestDetail"]["missing_sources"]
         .as_array()
         .unwrap();
-    assert!(missing.iter().any(|m| m["service"] == "open_spec"), "{v}");
+    // bantou cannot be read; openspec-mcp has no history and is not listed
+    assert!(missing.iter().any(|m| m["service"] == "bantou"), "{v}");
+    assert!(!missing.iter().any(|m| m["service"] == "open_spec"), "{v}");
     let v = gql(
         &s,
         &key,
@@ -522,9 +524,10 @@ async fn key_never_appears_in_logs_responses_or_storage() {
     assert!(s.svc.verify_key(&apikey).unwrap());
 }
 
-/// openspec-mcp remote: every operation of the boundary is refused with a
-/// distinguishable error without touching the network, and `get_request`
-/// lists openspec as a missing source instead of "0 history".
+/// openspec-mcp remote: every unsupported operation of the boundary is refused
+/// with a distinguishable error without touching the network. openspec-mcp has
+/// no history, so `get_request` neither asks for it nor lists a row whose
+/// reason is an unsupported operation.
 #[tokio::test]
 async fn openspec_remote_binding_refuses_unsupported_operations_visibly() {
     // nothing listens here: if the unsupported operations touched the network they would fail differently
@@ -552,19 +555,15 @@ async fn openspec_remote_binding_refuses_unsupported_operations_visibly() {
         json!({"i": d.id.as_str()}),
     )
     .await;
-    let m = v["data"]["requestDetail"]["missing_sources"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["service"] == "open_spec")
-        .unwrap_or_else(|| panic!("{v}"));
-    assert_eq!(m["kind"], "external_unavailable");
     assert!(
-        m["detail"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported_by_openspec_mcp"),
-        "{m}"
+        !v["data"]["requestDetail"]["missing_sources"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .any(|m| m["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("unsupported_by_openspec_mcp"))),
+        "{v}"
     );
     assert!(v["data"]["requestDetail"]["history"]
         .as_array()

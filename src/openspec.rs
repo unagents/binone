@@ -38,7 +38,7 @@
 //! insertion point for headers added at connect time (the names and shape of
 //! the schema-discovery header are not decided here).
 
-use crate::boundary::{Artifact, ExternalHistoryEntry, OpenSpecClient};
+use crate::boundary::{Artifact, OpenSpecClient};
 use crate::config::{Config, OpenSpecSection};
 use crate::error::{CoreError, ExternalService, Result, UnavailableReason};
 use crate::model::RequestId;
@@ -67,19 +67,17 @@ pub enum Operation {
     InstructionGet,
     ArtifactRegister,
     ArtifactGet,
-    VersionIdentify,
     ConversationLinkRegister,
     ConversationLinkGet,
 }
 
 /// Every unsupported operation.
-pub const UNSUPPORTED_OPERATIONS: [Operation; 8] = [
+pub const UNSUPPORTED_OPERATIONS: [Operation; 7] = [
     Operation::SchemaGet,
     Operation::SchemaRegister,
     Operation::InstructionGet,
     Operation::ArtifactRegister,
     Operation::ArtifactGet,
-    Operation::VersionIdentify,
     Operation::ConversationLinkRegister,
     Operation::ConversationLinkGet,
 ];
@@ -92,7 +90,6 @@ impl Operation {
             Self::InstructionGet => "instruction_get",
             Self::ArtifactRegister => "artifact_register",
             Self::ArtifactGet => "artifact_get",
-            Self::VersionIdentify => "version_identify",
             Self::ConversationLinkRegister => "conversation_link_register",
             Self::ConversationLinkGet => "conversation_link_get",
         }
@@ -106,7 +103,6 @@ impl Operation {
             Self::InstructionGet => "an instruction tool (only list/new/status are exposed)",
             Self::ArtifactRegister => "an artifact registration entry",
             Self::ArtifactGet => "an artifact read tool",
-            Self::VersionIdentify => "version identification of changes / artifacts",
             Self::ConversationLinkRegister | Self::ConversationLinkGet => {
                 "a request/conversation-id link"
             }
@@ -1337,9 +1333,6 @@ fn unsupported<T>(op: Operation) -> Result<T> {
 impl OpenSpecClient for OpenSpecRemote {
     async fn get_artifact(&self, _: &RequestId, _: &str) -> Result<Artifact> {
         unsupported(Operation::ArtifactGet)
-    }
-    async fn history(&self, _: &RequestId) -> Result<Vec<ExternalHistoryEntry>> {
-        unsupported(Operation::VersionIdentify)
     }
     async fn register_conversation(&self, _: &RequestId, _: &str) -> Result<()> {
         unsupported(Operation::ConversationLinkRegister)
