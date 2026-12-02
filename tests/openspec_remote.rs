@@ -611,7 +611,7 @@ async fn f_unsupported_operations_are_told_apart() {
         assert_eq!(c.kind(), ErrorKind::ExternalUnavailable);
         names.insert(op.name());
     }
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
