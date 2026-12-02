@@ -3,6 +3,7 @@ import {
   addTag,
   approvalShown,
   artifactArea,
+  describeArtifactUnreadable,
   currentStep,
   describeBodyUnreadable,
   describeMissingSource,
@@ -225,5 +226,44 @@ describe("artifactArea", () => {
       expect(artifactArea(base({ artifacts: [entry({ status, present: false })] }))).toEqual({ kind: "absent", name: "proposal", status });
     }
     expect(artifactArea(base())).toEqual({ kind: "absent", name: "proposal", status: null });
+  });
+});
+
+describe("an artifact that cannot be read", () => {
+  const row = { item: "artifact", artifact: "proposal", service: "open_spec", kind: "external_unavailable", detail: "connection refused", reason: "unavailable" } as const;
+
+  it("says openspec-mcp is not reached for unavailable, with the detail as it is", () => {
+    const text = describeArtifactUnreadable(row);
+    expect(text).toContain("届かない");
+    expect(text).toContain("proposal");
+    expect(text).toContain("connection refused");
+  });
+
+  it("says openspec-mcp answered but it could not be read for unreadable, never that it is not reached", () => {
+    const refused = { ...row, kind: "invalid_input", reason: "unreadable", detail: "change 'c-9' not found" } as const;
+    const text = describeArtifactUnreadable(refused);
+    expect(text).toContain("答えましたが");
+    expect(text).not.toContain("届かない");
+    expect(text).toContain("change 'c-9' not found");
+  });
+
+  it("says the server sent no artifacts when there is no row", () => {
+    expect(describeArtifactUnreadable(null)).toContain("サーバーが成果物の情報を返していません");
+  });
+
+  it("gives the same sentence in the list at the top, and names the proposal", () => {
+    for (const reason of ["unavailable", "unreadable"]) {
+      const source = { ...row, reason };
+      const listed = describeMissingSource(source);
+      expect(listed.reason).toBe(describeArtifactUnreadable(source));
+      expect(`${listed.name} ${listed.reason}`).toContain("proposal");
+    }
+  });
+
+  it("does not warn in the artifact area for a body row only", () => {
+    const body = { item: "body", service: "open_spec", kind: "external_unavailable", detail: "x", reason: "unavailable" } as const;
+    expect(missingArtifactSources([body])).toEqual([]);
+    const area = artifactArea({ request: { change_ref: "c-1" } as RequestDetail["request"], missing_sources: [body], artifacts: [] });
+    expect(area.kind).toBe("absent");
   });
 });

@@ -253,6 +253,11 @@ const SERVICE_NAMES: Record<string, string> = { bantou: "bantou", open_spec: "op
  * the two never disagree; without one, the cause is told from the kind of the failure.
  */
 export function describeMissingSource(source: MissingSource): { name: string; reason: string; detail: string } {
+  // An artifact row: the same sentence as the artifact area, which already carries the detail.
+  if (source.item === ARTIFACT_ITEM) {
+    const service = SERVICE_NAMES[source.service] ?? source.service;
+    return { name: source.artifact ? `${service}（${source.artifact}）` : service, reason: describeArtifactUnreadable(source), detail: "" };
+  }
   // The reasons are the body's: on another item (the title...) they would say the body is unreadable.
   const reason =
     (source.item === "body" ? missingReasonText(source.reason) : undefined) ??
@@ -309,6 +314,24 @@ export function missingArtifactSources(sources: readonly MissingSource[], name: 
   return sources.filter((s) => s.item === ARTIFACT_ITEM && s.artifact === name);
 }
 
+/**
+ * Why an artifact could not be read, as one sentence (D7). `null`: the server sent no `artifacts` at all. A row:
+ * by its reason (`unavailable`: openspec-mcp not reached; `unreadable`: it answered but it could not be read),
+ * with the row's detail as it is. The same sentence is used in the artifact area and in the list at the top.
+ */
+export function describeArtifactUnreadable(source: MissingSource | null): string {
+  if (!source) return "サーバーが成果物の情報を返していません（この版のサーバーは成果物を読みません）";
+  const name = source.artifact || "成果物";
+  const head =
+    source.reason === "unavailable"
+      ? `openspec-mcp に届かないため、${name} を読めません`
+      : source.reason === "unreadable"
+        ? `openspec-mcp は答えましたが、${name} を読めませんでした`
+        : `${name} を読めません`;
+  const detail = source.detail?.trim();
+  return detail ? `${head}（${detail}）` : head;
+}
+
 /** Whether the frame and the card show an approval: only with the state approved and a day, as written. */
 export type ApprovalShown = { shown: true; approvedAt: string } | { shown: false };
 
@@ -363,3 +386,4 @@ export function describeSaveTarget(info: Partial<ServerInfo> | null): string | n
   }
   return info.contentBackend === "sqlite" ? "保存先: サーバーの中" : `保存先: ${info.contentBackend}`;
 }
+
