@@ -352,6 +352,67 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
             "tool `update` (status `{status}`) changed the title"
         );
     }
+    frontmatter_round_trip(r, name).await;
+}
+
+/// Design Risk 1: a requirement whose body starts with a frontmatter block
+/// (the four items binone reads and one it does not, `aliases`) is created,
+/// read with `show`, updated with one line of the block changed, and read
+/// again. Each `show` must give back the body that was sent, byte for byte;
+/// otherwise both texts are printed and the test fails.
+async fn frontmatter_round_trip(r: &OpenSpecRemote, name: &str) {
+    let store = store_name();
+    let sent = format!(
+        "---\nprotocol: binone/1\nproject: binone\nkind: feature\ntags: [ui, perf]\naliases: [live-check]\n---\n# {name}-frontmatter\n\nMade by binone's live test (frontmatter round trip); safe to delete.\n"
+    );
+    let id = r
+        .create_requirement(&NewRequirement {
+            title: format!("{name}-frontmatter"),
+            body: sent.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("tool `create` (requirement with a frontmatter block): {e}"));
+    println!("frontmatter round trip: created requirement id {id}");
+    let read_back = |label: &'static str, sent: String, id: String| {
+        let store = store.clone();
+        async move {
+            let docs = r
+                .show_requirement_by_id_in(&store, &id)
+                .await
+                .unwrap_or_else(|e| panic!("tool `show` by id {id} ({label}): {e}"));
+            let got = docs
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("tool `show` by id {id} ({label}) did not return it"))
+                .body
+                .clone();
+            if got == sent {
+                println!("frontmatter round trip ({label}): body matches what was sent, byte for byte (id {id})");
+            } else {
+                println!("frontmatter round trip ({label}): body differs (id {id})");
+                println!("--- sent ---\n{sent:?}\n--- returned ---\n{got:?}");
+                panic!("tool `show` ({label}) returned another body than the one sent");
+            }
+        }
+    };
+    read_back("after create", sent.clone(), id.clone()).await;
+    let changed = sent.replace("kind: feature\n", "kind: bug\n");
+    assert_ne!(changed, sent);
+    let got = r
+        .update_requirement(
+            &id,
+            &RequirementUpdate {
+                body: Some(changed.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("tool `update` (requirement {id}, body with a changed frontmatter line): {e}")
+        });
+    assert_eq!(got, id, "tool `update` answered a different id");
+    read_back("after update", changed, id.clone()).await;
 }
 
 /// A requirement made with no change is read back with `show` by its `id`
