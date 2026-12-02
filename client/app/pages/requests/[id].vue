@@ -45,6 +45,10 @@ const previewOpen = ref(false);
 function openPreview() {
   previewOpen.value = true;
 }
+// When the frame goes away, close the preview so it does not open by itself when the frame comes back.
+watch(present, (p) => {
+  if (!p) previewOpen.value = false;
+});
 const bodyUnreadable = computed(() => (detail.value ? isDetailBodyUnreadable(detail.value) : false));
 const bodyUnreadableText = computed(() => describeBodyUnreadable(detail.value?.missing_sources));
 const editable = computed(() => (detail.value ? canEditDraft(detail.value) : false));

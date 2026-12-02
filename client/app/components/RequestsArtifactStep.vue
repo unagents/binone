@@ -11,8 +11,8 @@ const emit = defineEmits<{ open: [] }>();
   <div class="rounded-lg border border-default p-3" data-testid="artifact-step">
     <div class="flex flex-wrap items-center gap-2">
       <span class="font-mono text-sm text-highlighted" data-testid="artifact-step-name">{{ name }}</span>
-      <UBadge v-if="approval.shown" color="success" variant="subtle" size="sm" data-testid="artifact-approval">{{ approvalText(approval.approvedAt) }}</UBadge>
+      <UBadge v-if="approval.shown" color="success" variant="subtle" size="sm" data-testid="artifact-step-approval">{{ approvalText(approval.approvedAt) }}</UBadge>
     </div>
-    <UButton class="mt-2" size="sm" variant="outline" icon="i-lucide-eye" data-testid="artifact-step-open" @click="emit('open')">{{ name }} を開く</UButton>
+    <UButton class="mt-2" size="sm" variant="outline" icon="i-lucide-eye" data-testid="artifact-step-open" @click="emit('open')">{{ name }} の preview を開く</UButton>
   </div>
 </template>

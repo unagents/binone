@@ -16,7 +16,7 @@ const emit = defineEmits<{ open: [] }>();
     @click="emit('open')"
   >
     <span class="flex items-center gap-1 font-mono text-sm text-highlighted"><UIcon name="i-lucide-file-text" />{{ name }}</span>
-    <UBadge v-if="approval.shown" color="success" variant="subtle" size="sm" data-testid="artifact-approval">{{ approvalText(approval.approvedAt) }}</UBadge>
+    <UBadge v-if="approval.shown" color="success" variant="subtle" size="sm" data-testid="artifact-card-approval">{{ approvalText(approval.approvedAt) }}</UBadge>
     <span class="text-xs text-muted">押すと中身を開きます</span>
   </button>
 </template>

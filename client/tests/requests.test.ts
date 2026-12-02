@@ -182,7 +182,7 @@ describe("artifactArea", () => {
   const entry = (over: Partial<ArtifactEntry> = {}): ArtifactEntry => ({ name: "proposal", status: "done", present: true, approval: { state: "none" }, ...over });
   const base = (over: Partial<RequestDetail> = {}) => ({ request, missing_sources: [], artifacts: [], ...over }) as Pick<RequestDetail, "request" | "missing_sources" | "artifacts">;
 
-  it("1: no artifacts in the answer is unreadable without a row, even with a row and a present proposal", () => {
+  it("1: no artifacts in the answer is unreadable without a row, even with a row", () => {
     expect(artifactArea({ request, missing_sources: [] })).toEqual({ kind: "unreadable", name: "proposal", source: null });
     expect(artifactArea({ request, missing_sources: [row] }).kind).toBe("unreadable");
     expect((artifactArea({ request, missing_sources: [row] }) as { source: unknown }).source).toBeNull();
