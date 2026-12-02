@@ -1967,20 +1967,11 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() 
         (r["title"].as_str(), r["body"].as_str()),
         (Some("T"), Some("BODY"))
     );
-    // what is stored
-    let g = gql(
-        &h,
-        &k,
-        "query($i:String!){ request(id:$i){ title body tags } }",
-        json!({"i": id}),
-    )
-    .await;
-    assert_eq!(g["data"]["request"]["title"], "T");
-    assert_eq!(g["data"]["request"]["body"], "BODY");
-    assert_eq!(g["data"]["request"]["tags"], json!(["y"]));
+    // what is stored (GraphQL `request` reads requirements only, D4)
     let (_, d) = mcp.call("get_request", json!({"id": id})).await;
     assert_eq!(d["request"]["title"], "T");
     assert_eq!(d["request"]["body"], "BODY");
+    assert_eq!(d["request"]["tags"], json!(["y"]));
 }
 
 // ------------------------------------------------ input items are checked
@@ -3504,4 +3495,117 @@ async fn the_update_time_is_answered_as_the_version() {
     assert_eq!(row.version, Version(1_796_238_803_662));
     let d = s.get_request(&r.id).await.unwrap();
     assert_eq!(d.request.version, Version(1_796_238_803_662));
+}
+
+// ------------------------------------------------ one request read from its requirement (D4)
+
+const ONE_READ_FIELDS: &str =
+    "id title body bodyMissing bodyMissingReason lane change project kind tags protocol version";
+
+/// [`located_setup`] with a 2.1.0 `show` (by id), served over HTTP.
+async fn one_read_setup() -> (Mockd, Http, String) {
+    let (m, s) = located_setup(&[]);
+    m.state.lock().unwrap().show_by_id = true;
+    let h = serve(s).await;
+    let k = key(&h).await;
+    (m, h, k)
+}
+
+async fn read_one(h: &Http, k: &str, id: &str) -> Value {
+    gql(
+        h,
+        k,
+        &format!("query($i:String!){{ request(id:$i){{ {ONE_READ_FIELDS} }} }}"),
+        json!({"i": id}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_made_outside_binone_is_read_with_its_frontmatter_items() {
+    let (m, h, k) = one_read_setup().await;
+    let at = m.state.lock().unwrap().put_requirement(
+        "main",
+        "REQ-1",
+        "made outside",
+        "open",
+        Some("add-auth"),
+        "---\nprotocol: spec-driven\nproject: alpha\nkind: bug\ntags: [x, y]\n---\n## Body\n\ntext\n",
+    );
+    let v = read_one(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    let r = &v["data"]["request"];
+    assert_eq!(r["title"], "made outside", "{v}");
+    assert_eq!(r["lane"], Lane::TODO, "{v}");
+    assert_eq!(r["change"], "add-auth", "{v}");
+    assert_eq!(r["protocol"], "spec-driven", "{v}");
+    assert_eq!(r["project"], "alpha", "{v}");
+    assert_eq!(r["kind"], "bug", "{v}");
+    assert_eq!(r["tags"], json!(["x", "y"]), "{v}");
+    assert_eq!(r["body"], "## Body\n\ntext\n", "{v}");
+    assert_eq!(r["bodyMissing"], false, "{v}");
+    assert_eq!(r["version"], at, "{v}");
+    // a draft is in the lane draft
+    m.state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-2", "d", "draft", None, "b");
+    let v = read_one(&h, &k, "REQ-2").await;
+    assert_eq!(v["data"]["request"]["lane"], Lane::DRAFT, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_without_a_readable_block_has_no_items_and_its_whole_text() {
+    let (m, h, k) = one_read_setup().await;
+    let plain = "## Body\n\nno block\n";
+    let not_mapping = "---\n- a\n- b\n---\nafter\n";
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("main", "REQ-1", "plain", "draft", None, plain);
+        st.put_requirement("main", "REQ-2", "list block", "draft", None, not_mapping);
+    }
+    for (id, text) in [("REQ-1", plain), ("REQ-2", not_mapping)] {
+        let v = read_one(&h, &k, id).await;
+        assert!(v["errors"].is_null(), "{v}");
+        let r = &v["data"]["request"];
+        assert_eq!(r["body"], text, "{v}");
+        assert_eq!(r["protocol"], Value::Null, "{v}");
+        assert_eq!(r["project"], "", "{v}");
+        assert_eq!(r["kind"], "", "{v}");
+        assert_eq!(r["tags"], json!([]), "{v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_removed_outside_binone_is_not_found() {
+    let (m, h, k) = one_read_setup().await;
+    m.state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-1", "t", "draft", None, "b");
+    let v = read_one(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    m.state.lock().unwrap().remove_requirement("REQ-1");
+    let v = read_one(&h, &k, "REQ-1").await;
+    assert_eq!(v["data"], Value::Null, "{v}");
+    assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_requirement_whose_show_cannot_be_read_has_a_null_body_and_a_reason() {
+    let (m, h, k) = one_read_setup().await;
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("main", "REQ-1", "listed", "open", Some("add-auth"), "b");
+        st.show_hang = true;
+    }
+    let v = read_one(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    let r = &v["data"]["request"];
+    assert_eq!(r["title"], "listed", "{v}");
+    assert_eq!(r["change"], "add-auth", "{v}");
+    assert_eq!(r["lane"], Lane::TODO, "{v}");
+    assert_eq!(r["body"], Value::Null, "{v}");
+    assert_eq!(r["bodyMissing"], true, "{v}");
+    assert_eq!(r["bodyMissingReason"], "unavailable", "{v}");
 }

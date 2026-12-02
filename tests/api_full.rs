@@ -857,7 +857,8 @@ async fn other_entries_ask_neither_status_nor_show() {
         json!({"i": id}),
     )
     .await;
-    assert_eq!(v["data"]["request"]["id"], id.as_str(), "{v}");
+    // a request only in binone's database is not a requirement (D4)
+    assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
     let v = gql(&s, &key, "{ requests { id } }", json!({})).await;
     assert_eq!(v["data"]["requests"][0]["id"], id.as_str(), "{v}");
     let v = gql(

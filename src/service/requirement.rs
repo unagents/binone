@@ -14,6 +14,7 @@ use crate::content::{
     lane_for_status, status_for_lane, store_for, stores_to_list, BODY_ITEM, LIST_ITEMS,
     STATUS_DRAFT, STATUS_OPEN,
 };
+use crate::openspec::RequirementDoc;
 use std::collections::HashMap;
 
 /// Where a request's requirement is (design D3).
@@ -1129,6 +1130,99 @@ impl Service {
             }
         }
         Listing::Found
+    }
+
+    /// One request read from its requirement (D4): the store from
+    /// [`Service::locate_requirement`], then one `show` by id; title, state,
+    /// change, update time and body come from that answer, the managed items
+    /// and the body from its frontmatter block, the lane from the state. No
+    /// row of binone's database is needed. Fails when the request cannot be
+    /// found (not found) or its store cannot be told; when `show` cannot be
+    /// read the request is the list's row with no body, and the reason.
+    pub async fn read_requirement(
+        &self,
+        id: &RequestId,
+    ) -> Result<(Request, Option<MissingReason>)> {
+        let (store, item) = match self.locate_requirement(id.as_str()).await? {
+            Located::Found { store, item } => (store, item),
+            Located::Missing => return Err(CoreError::NotFound(format!("request {id}"))),
+            Located::Undecided { unread, reason } => {
+                return Err(undecided_err(id, &unread, reason))
+            }
+        };
+        let listed = RequirementDoc {
+            id: item.id.clone(),
+            title: item.title.clone(),
+            status: item.status.clone(),
+            change: item.change.clone(),
+            updated_at: item.updated_at,
+            body: String::new(),
+        };
+        // A peer whose `show` takes `id` is asked by id; any other by the
+        // change, when the requirement has one (as `get_request` does).
+        let by_id = matches!(self.boundaries.requirements.show_takes_id().await, Ok(true));
+        let result = if by_id {
+            self.boundaries
+                .requirements
+                .show_requirement_by_id(&store, id.as_str())
+                .await
+        } else {
+            match item.change.clone().filter(|c| !c.is_empty()) {
+                Some(change) => {
+                    self.boundaries
+                        .requirements
+                        .show_requirements(&store, &change)
+                        .await
+                }
+                None => {
+                    let r = Some(MissingReason::ChangeNotSet);
+                    return Ok((self.requirement_request(id, listed, r), r));
+                }
+            }
+        };
+        let (doc, missing) = match result {
+            Ok(docs) => match docs.into_iter().find(|d| d.id == id.as_str()) {
+                Some(d) => (d, None),
+                None => (listed, Some(MissingReason::NotFound)),
+            },
+            Err(OpenspecError::NotSupported { .. }) => {
+                (listed, Some(MissingReason::ShowUnsupported))
+            }
+            Err(OpenspecError::ToolFailed(_)) => (listed, Some(MissingReason::NotFound)),
+            Err(_) => (listed, Some(MissingReason::Unavailable)),
+        };
+        Ok((self.requirement_request(id, doc, missing), missing))
+    }
+
+    /// The request read from requirement `doc`; no body when it is
+    /// `missing`.
+    fn requirement_request(
+        &self,
+        id: &RequestId,
+        doc: RequirementDoc,
+        missing: Option<MissingReason>,
+    ) -> Request {
+        let text = crate::frontmatter::read_request(&doc.body);
+        let at = doc.updated_at.unwrap_or(0);
+        Request {
+            id: id.clone(),
+            title: doc.title.unwrap_or_default(),
+            project: text.managed.project,
+            kind: text.managed.kind,
+            tags: text.managed.tags,
+            protocol: nonempty(Some(text.managed.protocol)),
+            change_ref: nonempty(doc.change),
+            lane: lane_for_status(doc.status.as_deref()),
+            body: if missing.is_some() {
+                String::new()
+            } else {
+                text.body
+            },
+            version: Version(at),
+            created_ms: at,
+            updated_ms: at,
+            body_missing: missing.is_some(),
+        }
     }
 
     /// The answer of a save: what was sent, unless the peer reads bodies by

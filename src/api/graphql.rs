@@ -327,14 +327,11 @@ impl Query {
     async fn request(&self, ctx: &Context<'_>, id: String) -> Result<GqlRequest> {
         let s = svc(ctx)?;
         s.ensure_connected().map_err(gql_err)?;
-        let d = s.get_request(&RequestId::new(id)).await.map_err(gql_err)?;
-        let reason = d
-            .missing_sources
-            .iter()
-            .find(|m| m.item.as_deref() == Some(crate::content::BODY_ITEM))
-            .and_then(|m| m.reason)
-            .map(|r| r.as_str().to_string());
-        Ok(gql_read(d.request, reason))
+        let (r, reason) = s
+            .read_requirement(&RequestId::new(id))
+            .await
+            .map_err(gql_err)?;
+        Ok(gql_read(r, reason.map(|r| r.as_str().to_string())))
     }
 
     /// Full detail as JSON: steps, waits, intakes, allowed operations, merged
