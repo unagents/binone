@@ -186,7 +186,15 @@ impl Mock {
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let names = self.changes.lock().unwrap().clone();
-        status_result(&names, &[], &[], &self.received, a.args.unwrap_or_default()).await
+        status_result(
+            &names,
+            &[],
+            &[],
+            &[],
+            &self.received,
+            a.args.unwrap_or_default(),
+        )
+        .await
     }
 }
 
@@ -194,11 +202,13 @@ impl Mock {
 /// `(change, artifact)` of every document the called store has: an artifact
 /// with a document is `done` (only `proposal` is told so here; the mocks
 /// without documents pass none, so it stays `ready`). An artifact named in
-/// `omit` is left out of the JSON answer.
+/// `omit` is left out of the JSON answer. `words` holds `(artifact, word)`:
+/// that artifact is given that word instead of its own.
 async fn status_result(
     names: &[String],
     written: &[(String, String)],
     omit: &[String],
+    words: &[(String, String)],
     received: &Received,
     args: Vec<String>,
 ) -> CallToolResult {
@@ -245,6 +255,11 @@ async fn status_result(
         });
         if let Some(items) = v["artifacts"].as_array_mut() {
             items.retain(|i| !omit.iter().any(|o| i["id"] == o.as_str()));
+            for i in items.iter_mut() {
+                if let Some((_, w)) = words.iter().find(|(a, _)| i["id"] == a.as_str()) {
+                    i["status"] = w.as_str().into();
+                }
+            }
         }
         ok(v.to_string(), progress)
     } else {
@@ -380,6 +395,9 @@ pub struct StateV2 {
     pub status_unreadable: bool,
     /// Ids of artifacts `status` leaves out of its answer.
     pub status_omit: Vec<String>,
+    /// `(artifact, word)`: `status` gives that artifact that word (one it
+    /// does not otherwise use, for instance) instead of its own.
+    pub status_words: Vec<(String, String)>,
     /// The `store` of every `status` received, in order.
     pub status_stores: Vec<String>,
     /// `show` is received and never answered.
@@ -887,7 +905,7 @@ impl MockV2 {
     /// `done` (the file is there), else `ready`.
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        let (names, written, omit, refused, unreadable) = {
+        let (names, written, omit, words, refused, unreadable) = {
             let mut st = self.state.lock().unwrap();
             st.status_stores.push(a.store.clone());
             let names: Vec<String> = st.changes.iter().map(|(n, _)| n.clone()).collect();
@@ -901,6 +919,7 @@ impl MockV2 {
                 names,
                 written,
                 st.status_omit.clone(),
+                st.status_words.clone(),
                 st.status_refused,
                 st.status_unreadable,
             )
@@ -909,6 +928,7 @@ impl MockV2 {
             &names,
             &written,
             &omit,
+            &words,
             &self.received,
             a.args.unwrap_or_default(),
         )
@@ -1122,7 +1142,15 @@ impl MockMid {
 
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        status_result(&[], &[], &[], &self.received, a.args.unwrap_or_default()).await
+        status_result(
+            &[],
+            &[],
+            &[],
+            &[],
+            &self.received,
+            a.args.unwrap_or_default(),
+        )
+        .await
     }
 }
 

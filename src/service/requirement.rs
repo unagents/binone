@@ -842,7 +842,13 @@ impl Service {
     /// by id when its `show` takes `id`, else by change when the requirement has one. When
     /// the body cannot be read it is a source that could not be read, with a
     /// [`MissingReason`]; an empty body is never made up.
-    pub(super) async fn apply_requirement_content(&self, detail: &mut RequestDetail, store: &str) {
+    /// Fill `detail` with the content read from openspec-mcp. Returns
+    /// whether the request was found in the requirement list of `store`.
+    pub(super) async fn apply_requirement_content(
+        &self,
+        detail: &mut RequestDetail,
+        store: &str,
+    ) -> Listing {
         detail.content = ContentBackend::Requirement;
         detail.request.body_missing = true;
         detail.request.body = String::new();
@@ -862,7 +868,7 @@ impl Service {
                     reason: None,
                     artifact: None,
                 });
-                return;
+                return Listing::Unlistable;
             }
         };
         let Some(q) = found else {
@@ -879,7 +885,7 @@ impl Service {
                 reason: None,
                 artifact: None,
             });
-            return;
+            return Listing::Absent;
         };
         detail.request.title = q.title.clone().unwrap_or_default();
         detail.request.change_ref = q.change.clone();
@@ -906,7 +912,7 @@ impl Service {
                     MissingReason::ChangeNotSet,
                     CHANGE_UNSET_DETAIL.into(),
                 ));
-                return;
+                return Listing::Found;
             };
             (
                 self.boundaries
@@ -952,6 +958,7 @@ impl Service {
                 ))
             }
         }
+        Listing::Found
     }
 
     /// The answer of a save: what was sent, unless the peer reads bodies by
@@ -966,6 +973,18 @@ impl Service {
             Err(_) => sent,
         }
     }
+}
+
+/// Whether a request kept as a requirement was found in the requirement list
+/// of its store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Listing {
+    /// Listed: its title, state and change were read.
+    Found,
+    /// The list was read and the request is not in it.
+    Absent,
+    /// The list could not be read.
+    Unlistable,
 }
 
 /// Said when a requirement has no change and `show` reads by change only.

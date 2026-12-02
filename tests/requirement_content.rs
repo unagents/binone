@@ -2529,3 +2529,152 @@ async fn a_body_save_that_cannot_list_succeeds_with_the_title_as_unread_in_both_
     assert_eq!(saved["title"], read["title"], "{saved} vs {read}");
     assert_eq!(saved["title"], "");
 }
+
+// ---------------------------------------------------------------- artifacts of the change
+
+/// The mock knows the change `change` (so `status` answers for it).
+fn put_change(m: &Mockd, change: &str) {
+    m.state
+        .lock()
+        .unwrap()
+        .changes
+        .push((change.into(), "spec-driven".into()));
+}
+
+/// The mock's store `store` has the proposal document of `change`, `text`.
+fn put_document(m: &Mockd, store: &str, change: &str, text: &str) {
+    let mut st = m.state.lock().unwrap();
+    st.docs
+        .retain(|d| !(d.store == store && d.change == change && d.artifact == "proposal"));
+    st.docs.push(mock_openspec::Doc {
+        id: format!("doc-{change}"),
+        store: store.into(),
+        artifact: "proposal".into(),
+        change: change.into(),
+        capability: None,
+        body: text.into(),
+        updated_at: 1_700_000_000_000,
+    });
+}
+
+/// A request kept as a requirement in store `alpha`, whose change `change`
+/// the mock knows.
+async fn made_in_change(m: &Mockd, s: &Service, title: &str, change: &str) -> RequestId {
+    put_change(m, change);
+    made_with_change(m, s, title, change).await
+}
+
+/// `(name, status, present, approval state)` of each element of `artifacts`.
+fn states(d: &binone::service::RequestDetail) -> Vec<(String, String, bool, String)> {
+    d.artifacts
+        .iter()
+        .map(|a| {
+            let v = serde_json::to_value(a.approval.state).unwrap();
+            (
+                a.name.clone(),
+                a.status.clone(),
+                a.present,
+                v.as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn s4(n: &str, st: &str, present: bool, approval: &str) -> (String, String, bool, String) {
+    (n.into(), st.into(), present, approval.into())
+}
+
+fn artifact_rows(d: &binone::service::RequestDetail) -> Vec<&binone::service::MissingSource> {
+    d.missing_sources
+        .iter()
+        .filter(|m| m.item.as_deref() == Some(binone::content::ARTIFACT_ITEM))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_detail_says_the_document_is_there_only_when_status_says_done() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    // no document yet: `ready`, not there, no approval
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "ready", false, "none")]);
+    assert!(artifact_rows(&d).is_empty());
+    // the document is written in the request's store: `done`, there
+    put_document(&m, "alpha", "add-auth", "## Why\n");
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
+    assert!(artifact_rows(&d).is_empty());
+    // read in the request's store (not the default one), once per answer
+    assert_eq!(
+        m.state.lock().unwrap().status_stores,
+        vec!["alpha", "alpha"]
+    );
+    // only the reported artifact is listed (status also has `design`)
+    assert_eq!(d.artifacts.len(), 1);
+    // a document in another store does not count
+    let other = made_in_change(&m, &s, "other", "add-other").await;
+    put_document(&m, "default", "add-other", "## Why\n");
+    let d = s.request_detail(&other).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "ready", false, "none")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_status_gives_is_returned_as_it_is() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    for word in ["blocked", "drafting-now"] {
+        m.state.lock().unwrap().status_words = vec![("proposal".into(), word.into())];
+        let d = s.request_detail(&id).await.unwrap();
+        assert_eq!(states(&d), vec![s4("proposal", word, false, "none")]);
+        assert!(artifact_rows(&d).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_without_the_artifact_gives_no_element_and_no_row() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    m.state.lock().unwrap().status_omit = vec!["proposal".into()];
+    let d = s.request_detail(&id).await.unwrap();
+    assert!(d.artifacts.is_empty());
+    assert!(artifact_rows(&d).is_empty());
+    assert!(m.received.has("status:add-auth"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_without_a_change_does_not_ask_status() {
+    let (m, s) = with_mock(Form::V2);
+    let r = made(&s, "mine", "alpha").await;
+    let d = s.request_detail(&r.id).await.unwrap();
+    assert!(d.artifacts.is_empty());
+    assert!(artifact_rows(&d).is_empty());
+    assert!(!m.received.any("status"));
+}
+
+/// A request kept in SQLite reads its change in the store of its project.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_kept_in_sqlite_is_read_in_the_store_of_its_project() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let plain = Service::new(
+        store.clone(),
+        Arc::new(config_for(None)),
+        Boundaries::unconnected(),
+    )
+    .unwrap();
+    let mut input = draft("old", "beta");
+    input.change_ref = Some("add-old".into());
+    let old = plain.save_draft_routed(input).await.unwrap();
+    let m = Mockd::start(Form::V2);
+    let cfg = config_for(Some(&m.url));
+    let remote = binone::openspec::from_config(&cfg).unwrap();
+    let mut b = Boundaries::unconnected();
+    b.openspec = remote.clone();
+    b.requirements = remote;
+    let s = Service::new(store, Arc::new(cfg), b).unwrap();
+    put_change(&m, "add-old");
+    put_document(&m, "beta", "add-old", "## Why\n");
+    let d = s.request_detail(&old.id).await.unwrap();
+    assert_eq!(d.content, ContentBackend::Sqlite);
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
+    assert_eq!(m.state.lock().unwrap().status_stores, vec!["beta"]);
+}

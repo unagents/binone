@@ -8,6 +8,7 @@ use crate::config::{validate_lanes, Config};
 use crate::content::{ContentBackend, ContentInfo};
 use crate::openspec::{NewRequirement, OpenspecError, RequirementSummary, RequirementUpdate};
 
+mod detail;
 mod requirement;
 use crate::error::{CoreError, ErrorKind, ExternalService, RefusalCode, Result, SubmitRefusal};
 use crate::keys::ApiKey;
@@ -814,7 +815,18 @@ impl Service {
 
     /// Detail with merged history. External sources that cannot be read are
     /// listed in `missing_sources`; their absence is never shown as "0 entries".
+    /// It reads no artifact of the request's change (`artifacts` is empty);
+    /// [`Service::request_detail`] does.
     pub async fn get_request(&self, id: &RequestId) -> Result<RequestDetail> {
+        Ok(self.read_detail(id).await?.0)
+    }
+
+    /// [`Service::get_request`], and for a request kept as a requirement its
+    /// store and whether it was found in the requirement list of that store.
+    async fn read_detail(
+        &self,
+        id: &RequestId,
+    ) -> Result<(RequestDetail, Option<(String, requirement::Listing)>)> {
         let request = self.load(id)?;
         let waits = self.store.waits(id)?;
         let mut history: Vec<HistoryEntry> = self
@@ -854,10 +866,14 @@ impl Service {
             artifacts: Vec::new(),
             request,
         };
-        if let Some(store) = content_store {
-            self.apply_requirement_content(&mut detail, &store).await;
-        }
-        Ok(detail)
+        let listing = match content_store {
+            Some(store) => {
+                let l = self.apply_requirement_content(&mut detail, &store).await;
+                Some((store, l))
+            }
+            None => None,
+        };
+        Ok((detail, listing))
     }
 
     pub async fn get_artifact(&self, id: &RequestId, artifact_ref: &str) -> Result<Artifact> {
