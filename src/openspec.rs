@@ -1347,6 +1347,21 @@ impl OpenSpecClient for OpenSpecRemote {
     async fn get_conversation(&self, _: &RequestId) -> Result<Option<String>> {
         unsupported(Operation::ConversationLinkGet)
     }
+    async fn change_status(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<ChangeStatus, OpenspecError> {
+        self.status_of_change(store, change).await
+    }
+    async fn document_text(
+        &self,
+        store: &str,
+        change: &str,
+        artifact: &str,
+    ) -> std::result::Result<String, OpenspecError> {
+        Ok(self.show_document_in(store, change, artifact).await?.body)
+    }
 }
 
 #[async_trait]

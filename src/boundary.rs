@@ -9,7 +9,8 @@
 use crate::error::{CoreError, ExternalService, Result};
 use crate::model::{QuestionId, RequestId};
 use crate::openspec::{
-    NewRequirement, OpenspecError, RequirementDoc, RequirementSummary, RequirementUpdate,
+    ChangeStatus, NewRequirement, OpenspecError, RequirementDoc, RequirementSummary,
+    RequirementUpdate,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,33 @@ pub trait OpenSpecClient: Send + Sync {
     async fn register_conversation(&self, request: &RequestId, conversation_id: &str)
         -> Result<()>;
     async fn get_conversation(&self, request: &RequestId) -> Result<Option<String>>;
+
+    /// The `status` of the change `change`, read in the store `store`.
+    ///
+    /// The failure tells the caller which case it is: not reached, not
+    /// connected or no answer in time ([`OpenspecError::Unavailable`],
+    /// [`OpenspecError::ConnectionLost`], [`OpenspecError::Timeout`]);
+    /// openspec-mcp refused ([`OpenspecError::ToolFailed`], with its text); an
+    /// answer that cannot be read ([`OpenspecError::BadAnswer`]); the tool or
+    /// an input is not offered, so nothing was sent
+    /// ([`OpenspecError::NotSupported`]).
+    async fn change_status(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<ChangeStatus, OpenspecError>;
+
+    /// The text of the one document the change `change` has of the artifact
+    /// `artifact` (e.g. `"proposal"`), read in the store `store` with `show`.
+    /// It is returned as `show` gave it, a frontmatter block at its head
+    /// included: nothing is cut off here. Failures as for
+    /// [`OpenSpecClient::change_status`].
+    async fn document_text(
+        &self,
+        store: &str,
+        change: &str,
+        artifact: &str,
+    ) -> std::result::Result<String, OpenspecError>;
 }
 
 /// Where the content of a request (title, body, state, change) lives when
@@ -213,6 +241,21 @@ impl OpenSpecClient for UnconnectedOpenSpec {
     }
     async fn get_conversation(&self, _: &RequestId) -> Result<Option<String>> {
         Err(CoreError::not_connected(ExternalService::OpenSpec))
+    }
+    async fn change_status(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<ChangeStatus, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
+    }
+    async fn document_text(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<String, OpenspecError> {
+        Err(OpenspecError::Unavailable("no endpoint is set".into()))
     }
 }
 

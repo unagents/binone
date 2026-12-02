@@ -198,6 +198,26 @@ async fn unconnected_boundaries_and_scheduler() {
     assert_eq!(store.actions(&t.id).unwrap().len(), 1); // only the user's register
 }
 
+/// The two reads of openspec-mcp a request's detail uses say "not connected"
+/// (never an empty status or an empty document) when no endpoint is set.
+#[tokio::test]
+async fn unconnected_reads_of_a_change_say_not_connected() {
+    use binone::openspec::OpenspecError;
+    let b = Boundaries::unconnected();
+    let not_connected =
+        |e: OpenspecError| matches!(&e, OpenspecError::Unavailable(m) if m == "no endpoint is set");
+    let e = b.openspec.change_status("default", "c1").await.unwrap_err();
+    assert!(not_connected(e.clone()), "{e:?}");
+    assert_eq!(e.kind(), "external_unavailable");
+    let e = b
+        .openspec
+        .document_text("default", "c1", "proposal")
+        .await
+        .unwrap_err();
+    assert!(not_connected(e.clone()), "{e:?}");
+    assert_eq!(e.kind(), "external_unavailable");
+}
+
 #[tokio::test]
 async fn scheduler_task_runs_and_stops() {
     let s = svc();
