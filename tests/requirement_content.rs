@@ -544,6 +544,72 @@ async fn a_lost_answer_in_a_batch_puts_back_the_unknown_one_too() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_got_no_answer_is_not_sent_again() {
+    let (m, s) = with_mock(Form::V2);
+    // a create that got no answer is sent once
+    let e = s
+        .save_draft_routed(draft("hang", "alpha"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+    assert_eq!(m.received.tags("create"), vec!["create:requirement"]);
+    // a single todo that got no answer: one `open`, then one `draft` to put it back
+    let a = submit_ready(&s, "a").await;
+    m.state
+        .lock()
+        .unwrap()
+        .hang_status
+        .push((a.id.to_string(), "open".into()));
+    let e = s.submit_request_routed(&a.id, a.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
+    let seq: Vec<_> = m
+        .updates()
+        .into_iter()
+        .map(|u| (u.id, u.params, u.status.unwrap()))
+        .collect();
+    assert_eq!(
+        seq,
+        vec![
+            (a.id.to_string(), vec!["status".to_string()], "open".into()),
+            (a.id.to_string(), vec!["status".to_string()], "draft".into()),
+        ]
+    );
+    // a batch: the one that got no answer is put back, and its `open` is not sent again
+    let (b, c) = (submit_ready(&s, "b").await, submit_ready(&s, "c").await);
+    m.state
+        .lock()
+        .unwrap()
+        .hang_status
+        .push((c.id.to_string(), "open".into()));
+    let before = m.updates().len();
+    let out = s.submit_requests_routed(&pairs(&[&b, &c])).await.unwrap();
+    assert!(!out.ok);
+    assert!(out.unreverted.is_empty());
+    let mut seq: Vec<_> = m.updates()[before..]
+        .iter()
+        .map(|u| (u.id.clone(), u.status.clone().unwrap()))
+        .collect();
+    let opens: Vec<_> = seq.drain(..2).collect();
+    assert_eq!(
+        opens,
+        vec![
+            (b.id.to_string(), "open".to_string()),
+            (c.id.to_string(), "open".to_string()),
+        ]
+    );
+    seq.sort();
+    let mut back = vec![
+        (b.id.to_string(), "draft".to_string()),
+        (c.id.to_string(), "draft".to_string()),
+    ];
+    back.sort();
+    assert_eq!(seq, back, "each is put back once and nothing is sent again");
+    for r in [&b, &c] {
+        assert_eq!(m.requirement(r.id.as_str()).status, "draft");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stale_version_in_a_batch_is_refused_and_nothing_is_sent() {
     let (m, s) = with_mock(Form::V2);
     let a = submit_ready(&s, "a").await;
