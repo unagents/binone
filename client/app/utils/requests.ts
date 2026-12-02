@@ -387,3 +387,16 @@ export function describeSaveTarget(info: Partial<ServerInfo> | null): string | n
   return info.contentBackend === "sqlite" ? "保存先: サーバーの中" : `保存先: ${info.contentBackend}`;
 }
 
+/**
+ * What the preview shows, from the state of fetching an artifact's content: still fetching, the content, or a
+ * failure. An empty text is a failure (could not be read), never empty content.
+ */
+export type PreviewView = { kind: "loading" } | { kind: "content"; text: string } | { kind: "failed"; error: unknown };
+
+export function previewView(state: { pending: boolean; data: Pick<Artifact, "content"> | null | undefined; error: unknown }): PreviewView {
+  if (state.pending) return { kind: "loading" };
+  if (state.error) return { kind: "failed", error: state.error };
+  const text = state.data?.content;
+  if (typeof text === "string" && text.trim() !== "") return { kind: "content", text };
+  return { kind: "failed", error: new Error("中身を読めませんでした（空の答えが返りました）") };
+}

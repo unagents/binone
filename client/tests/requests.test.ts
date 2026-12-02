@@ -4,6 +4,7 @@ import {
   approvalShown,
   artifactArea,
   describeArtifactUnreadable,
+  previewView,
   currentStep,
   describeBodyUnreadable,
   describeMissingSource,
@@ -265,5 +266,28 @@ describe("an artifact that cannot be read", () => {
     expect(missingArtifactSources([body])).toEqual([]);
     const area = artifactArea({ request: { change_ref: "c-1" } as RequestDetail["request"], missing_sources: [body], artifacts: [] });
     expect(area.kind).toBe("absent");
+  });
+});
+
+describe("previewView", () => {
+  it("is loading while fetching, with no content", () => {
+    expect(previewView({ pending: true, data: null, error: null })).toEqual({ kind: "loading" });
+  });
+
+  it("is a failure with the cause when the fetch failed, with no content", () => {
+    const error = new Error("unreadable");
+    const view = previewView({ pending: false, data: null, error });
+    expect(view).toEqual({ kind: "failed", error });
+    expect("text" in view).toBe(false);
+  });
+
+  it("is the content, unchanged, when a text came", () => {
+    const text = "# Why\n\n本文\n";
+    expect(previewView({ pending: false, data: { content: text }, error: null })).toEqual({ kind: "content", text });
+  });
+
+  it("is never content for an empty text", () => {
+    expect(previewView({ pending: false, data: { content: "" }, error: null }).kind).toBe("failed");
+    expect(previewView({ pending: false, data: { content: "  \n" }, error: null }).kind).toBe("failed");
   });
 });
