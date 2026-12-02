@@ -21,14 +21,14 @@ use std::sync::{Arc, Mutex};
 
 #[path = "common/mock_openspec.rs"]
 mod mock_openspec;
-use mock_openspec::{Mock, MockMid, MockV2, Received, Requirement, StateV2, UpdateHook};
+use mock_openspec::{Mock, MockFlat, MockV2, Received, Requirement, StateV2, UpdateHook};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     V1,
     V2,
-    /// Has `create` and `update`, but their input does not name `status`.
-    Mid,
+    /// `list` and `status` as `V2`; `create` and `update` do not name `params`.
+    Flat,
 }
 
 /// A mock openspec-mcp on a real port, in its own runtime.
@@ -42,12 +42,16 @@ struct Mockd {
 
 impl Mockd {
     fn start(form: Form) -> Mockd {
+        Mockd::start_with(form, Arc::new(Mutex::new(StateV2::default())))
+    }
+
+    /// Starts a mock that keeps its requirements in `state`.
+    fn start_with(form: Form, state: Arc<Mutex<StateV2>>) -> Mockd {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let state = Arc::new(Mutex::new(StateV2::default()));
         let st = state.clone();
         let received = Received::default();
         let rc = received.clone();
@@ -76,10 +80,10 @@ impl Mockd {
                         StreamableHttpServerConfig::default(),
                     ),
                 ),
-                Form::Mid => axum::Router::new().nest_service(
+                Form::Flat => axum::Router::new().nest_service(
                     "/mcp",
-                    StreamableHttpService::<MockMid, LocalSessionManager>::new(
-                        move || Ok(MockMid::new(rc.clone())),
+                    StreamableHttpService::<MockFlat, LocalSessionManager>::new(
+                        move || Ok(MockFlat::with_state(st.clone(), rc.clone())),
                         Default::default(),
                         StreamableHttpServerConfig::default(),
                     ),
@@ -130,12 +134,17 @@ fn config_for(url: Option<&str>) -> Config {
 }
 
 fn service(cfg: Config) -> Arc<Service> {
+    service_on(Arc::new(Store::open_in_memory().unwrap()), cfg)
+}
+
+/// A service on `store` (two services can share one store).
+fn service_on(store: Arc<Store>, cfg: Config) -> Arc<Service> {
     let mut b = Boundaries::unconnected();
     if let Some(remote) = binone::openspec::from_config(&cfg) {
         b.openspec = remote.clone();
         b.requirements = remote;
     }
-    Arc::new(Service::new(Arc::new(Store::open_in_memory().unwrap()), Arc::new(cfg), b).unwrap())
+    Arc::new(Service::new(store, Arc::new(cfg), b).unwrap())
 }
 
 fn with_mock(form: Form) -> (Mockd, Arc<Service>) {
@@ -929,25 +938,64 @@ async fn a_document_in_a_store_other_than_the_default_is_read() {
 
 // ---------------------------------------------------------------- inputs
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_input_item_the_peer_does_not_name_is_not_sent() {
-    let m = Mockd::start(Form::Mid);
-    let s = service(config_for(Some(&m.url)));
-    // create sends `params`, which this peer's `create` does not name
-    let e = s.save_draft_routed(draft("t", "alpha")).await.unwrap_err();
-    match &e {
-        CoreError::ContentUnsupported { missing } => {
-            assert!(
-                missing
-                    .iter()
-                    .any(|x| x.contains("params") && x.contains("create")),
-                "{missing:?}"
-            )
-        }
-        other => panic!("{other:?}"),
+fn unsupported_missing(e: &CoreError) -> &[String] {
+    match e {
+        CoreError::ContentUnsupported { missing } => missing,
+        other => panic!("expected unsupported_by_openspec_mcp, got {other:?}"),
     }
-    assert!(!m.received.any("create"), "nothing was sent");
-    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_params_is_sent_no_write_and_every_request_stays() {
+    // the requests are made through a peer of the newer form
+    let (v2, s) = with_mock(Form::V2);
+    let (a, b) = (made(&s, "a", "alpha").await, made(&s, "b", "alpha").await);
+    // the same requirements behind a peer whose create / update do not name `params`
+    let flat = Mockd::start_with(Form::Flat, v2.state.clone());
+    let f = service_on(s.store().clone(), config_for(Some(&flat.url)));
+    // a new draft
+    let e = f.save_draft_routed(draft("c", "alpha")).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+    assert_eq!(e.extras().unwrap()["reason"], "unsupported_by_openspec_mcp");
+    assert!(
+        unsupported_missing(&e)
+            .iter()
+            .any(|x| x.contains("params") && x.contains("create")),
+        "{e:?}"
+    );
+    // an edit of an existing one
+    let mut edit = edit_of(&a);
+    edit.body = "new body".into();
+    edit.title_unchanged = true;
+    let e = f.save_draft_routed(edit).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+    assert!(
+        unsupported_missing(&e)
+            .iter()
+            .any(|x| x.contains("params") && x.contains("update")),
+        "{e:?}"
+    );
+    // one todo, and a batch of two
+    let e = f.submit_request_routed(&a.id, a.version).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+    assert!(!unsupported_missing(&e).is_empty());
+    let batch = f.submit_requests_routed(&pairs(&[&a, &b])).await;
+    match &batch {
+        Ok(out) => assert!(!out.ok, "{out:?}"),
+        Err(e) => assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}"),
+    }
+    // nothing was sent and everything is as it was
+    assert!(!flat.received.any("create"), "no create was sent");
+    assert!(!flat.received.any("update"), "no update was sent");
+    assert_eq!(f.store().all_requests().unwrap().len(), 2);
+    for (r, t) in [(&a, "a"), (&b, "b")] {
+        let q = v2.requirement(r.id.as_str());
+        assert_eq!((q.title.as_str(), q.status.as_str()), (t, "draft"));
+        assert_eq!(q.body, format!("body of {t}\n"));
+        let row = f.store().get_request(&r.id).unwrap().unwrap();
+        assert_eq!(row.lane.as_str(), Lane::DRAFT);
+        assert_eq!(row.version, Version(1));
+    }
 }
 
 // ---------------------------------------------------------------- 1.0.0

@@ -1210,41 +1210,46 @@ impl ServerHandler for MockOdd {
     }
 }
 
-// ------------------------------------------------- a form between the two
+// ------------------------------------------------- the form before `params`
 
-/// `create` of an openspec-mcp whose input lacks `status` (it has the tools of
-/// the newer form but not every input item).
+/// `create` of an openspec-mcp from before 4.0.0: a requirement's items on the
+/// top level, no `params`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct CreateMidArgs {
+pub struct CreateFlatArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
-    pub body: Option<String>,
     pub title: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<String>,
     pub change: Option<String>,
 }
 
-/// `update` of the same: no `status`.
+/// `update` of the same: the items on the top level, no `params`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct UpdateMidArgs {
+pub struct UpdateFlatArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
     pub id: Option<String>,
+    pub status: Option<String>,
     pub change: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
 }
 
-/// Tools `list` (newer form), `create`, `update` and `status`, where `create`
-/// and `update` do not name `status`. Every call it gets is recorded.
+/// Tools `list` and `status` as [`MockV2`] (on its state), and `create` and
+/// `update` whose input schema does not name `params`. A `create` or `update`
+/// it gets is recorded and changes nothing.
 #[derive(Clone)]
-pub struct MockMid {
+pub struct MockFlat {
+    pub inner: MockV2,
     pub received: Received,
     pub tool_router: ToolRouter<Self>,
 }
 
-impl MockMid {
-    pub fn new(received: Received) -> Self {
-        MockMid {
+impl MockFlat {
+    pub fn with_state(state: Arc<Mutex<StateV2>>, received: Received) -> Self {
+        MockFlat {
+            inner: MockV2::with_state(state, received.clone()),
             received,
             tool_router: Self::tool_router(),
         }
@@ -1252,21 +1257,21 @@ impl MockMid {
 }
 
 #[tool_router]
-impl MockMid {
+impl MockFlat {
     #[tool(description = "list changes or requirements")]
     async fn list(&self, Parameters(a): Parameters<ListArgsV2>) -> CallToolResult {
         self.received.push("list", a.artifact.as_deref());
-        ok(serde_json::json!({ "requirements": [] }).to_string(), "")
+        self.inner.list_inner(a)
     }
 
-    #[tool(description = "create (no status item)")]
-    async fn create(&self, Parameters(a): Parameters<CreateMidArgs>) -> CallToolResult {
+    #[tool(description = "create (items on the top level)")]
+    async fn create(&self, Parameters(a): Parameters<CreateFlatArgs>) -> CallToolResult {
         self.received.push("create", a.artifact.as_deref());
         id_text("00000000-0000-0000-0000-000000000001")
     }
 
-    #[tool(description = "update (no status item)")]
-    async fn update(&self, Parameters(a): Parameters<UpdateMidArgs>) -> CallToolResult {
+    #[tool(description = "update (items on the top level)")]
+    async fn update(&self, Parameters(a): Parameters<UpdateFlatArgs>) -> CallToolResult {
         self.received.push("update", a.id.as_deref());
         id_text(a.id.as_deref().unwrap_or_default())
     }
@@ -1286,7 +1291,7 @@ impl MockMid {
 }
 
 #[tool_handler]
-impl ServerHandler for MockMid {
+impl ServerHandler for MockFlat {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
