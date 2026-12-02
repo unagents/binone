@@ -910,20 +910,24 @@ impl OpenSpecRemote {
         self.update_requirement_in(&self.cfg.store, id, u).await
     }
 
-    /// [`OpenSpecRemote::update_requirement`] in the store `store`.
+    /// [`OpenSpecRemote::update_requirement`] in the store `store`. `store`,
+    /// `artifact` and `id` go on the top level; only the items that have a
+    /// value go in `params` (openspec-mcp 4.0.0).
     pub async fn update_requirement_in(
         &self,
         store: &str,
         id: &str,
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError> {
+        let mut p = Args::new();
+        put(&mut p, "status", &u.status);
+        put(&mut p, "change", &u.change);
+        put(&mut p, "title", &u.title);
+        put(&mut p, "body", &u.body);
         let mut a = Args::new();
         a.insert("artifact".into(), "requirement".into());
         a.insert("id".into(), id.into());
-        put(&mut a, "status", &u.status);
-        put(&mut a, "change", &u.change);
-        put(&mut a, "title", &u.title);
-        put(&mut a, "body", &u.body);
+        a.insert("params".into(), Value::Object(p));
         self.state_call_in(store, "update", a).await
     }
 

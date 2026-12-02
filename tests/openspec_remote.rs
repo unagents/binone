@@ -958,6 +958,85 @@ async fn k_v2_every_method_works_and_filter_matches() {
     assert_ne!(c.kind(), ErrorKind::ExternalOutcomeUnknown);
 }
 
+/// `update` of a requirement sends `store`, `artifact` and `id` on the top
+/// level and only the items that have a value in `params`: body only keeps
+/// the title, status `open` only keeps the rest, status `draft` goes back alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn k_v2_update_sends_only_the_given_items_in_params() {
+    let srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    let id = r
+        .create_requirement(&NewRequirement {
+            title: "Login".into(),
+            body: "people log in".into(),
+            status: Some("draft".into()),
+            change: Some("add-auth".into()),
+        })
+        .await
+        .unwrap();
+    let doc = |srv: &Server| {
+        let st = srv.state.lock().unwrap();
+        let x = st.requirements.iter().find(|x| x.id == id).unwrap();
+        (
+            x.title.clone(),
+            x.status.clone(),
+            x.change.clone(),
+            x.body.clone(),
+        )
+    };
+    let last = |srv: &Server| {
+        let st = srv.state.lock().unwrap();
+        let c = st.updates.last().unwrap().clone();
+        (c.inputs, c.params)
+    };
+    let top = ["store", "artifact", "id", "params"]
+        .map(String::from)
+        .to_vec();
+
+    // body only: the title stays
+    let body = RequirementUpdate {
+        body: Some("people sign in".into()),
+        ..Default::default()
+    };
+    assert_eq!(r.update_requirement(&id, &body).await.unwrap(), id);
+    assert_eq!(last(&srv), (top.clone(), vec!["body".to_string()]));
+    assert_eq!(
+        doc(&srv),
+        (
+            "Login".to_string(),
+            "draft".to_string(),
+            Some("add-auth".to_string()),
+            "people sign in".to_string()
+        )
+    );
+
+    // status `open` only: the other items stay
+    let open = RequirementUpdate {
+        status: Some("open".into()),
+        ..Default::default()
+    };
+    r.update_requirement(&id, &open).await.unwrap();
+    assert_eq!(last(&srv), (top.clone(), vec!["status".to_string()]));
+    assert_eq!(
+        doc(&srv),
+        (
+            "Login".to_string(),
+            "open".to_string(),
+            Some("add-auth".to_string()),
+            "people sign in".to_string()
+        )
+    );
+
+    // back to `draft`: `params` has `status` only
+    let back = RequirementUpdate {
+        status: Some("draft".into()),
+        ..Default::default()
+    };
+    r.update_requirement(&id, &back).await.unwrap();
+    assert_eq!(last(&srv), (top, vec!["status".to_string()]));
+    assert_eq!(doc(&srv).1, "draft");
+}
+
 /// The v2 mock answers a missing or wrong input with `isError: true` (the
 /// specification's input checks), seen through a raw client.
 #[tokio::test(flavor = "multi_thread")]
@@ -1083,22 +1162,37 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":"nope","title":"x"}),
+            json!({"store":"s","artifact":"requirement","id":"nope","params":{"title":"x"}}),
             "no requirement",
         ),
         (
             "update",
             json!({"store":"s","artifact":"requirement","id":id}),
-            "update needs at least one of status, change, title, body",
+            "params",
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":id,"status":""}),
+            json!({"store":"s","artifact":"requirement","id":id,"params":{}}),
+            "params needs at least one of status, change, title, body",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"schema":"x"}}),
+            "schema",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"schema":"x","title":"y"}}),
+            "schema",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"status":""}}),
             "status, title and change must not be empty",
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":id,"change":"c1","title":""}),
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"change":"c1","title":""}}),
             "status, title and change must not be empty",
         ),
         (
@@ -1160,12 +1254,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
             "change",
             vec!["store", "name", "description", "goal", "schema"],
         ),
-        (
-            "update",
-            vec![
-                "store", "artifact", "id", "status", "change", "title", "body",
-            ],
-        ),
+        ("update", vec!["store", "artifact", "id", "params"]),
         ("show", vec!["store", "change", "artifact", "capability"]),
         ("status", vec!["store", "args"]),
     ];

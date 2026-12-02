@@ -1983,7 +1983,7 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
     };
     let none = upd(RequirementUpdate::default()).await.unwrap_err();
     assert!(
-        format!("{none}").contains("update needs at least one of status, change, title, body"),
+        format!("{none}").contains("params needs at least one of status, change, title, body"),
         "{none}"
     );
     for u in [

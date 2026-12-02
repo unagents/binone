@@ -394,10 +394,24 @@ pub struct UpdateArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
     pub id: Option<String>,
-    pub status: Option<String>,
-    pub change: Option<String>,
-    pub title: Option<String>,
-    pub body: Option<String>,
+    /// The items to change (`status`, `change`, `title`, `body`).
+    pub params: Option<serde_json::Value>,
+}
+
+impl UpdateArgs {
+    /// The top-level items this input carried.
+    fn given(&self) -> Vec<String> {
+        [
+            ("store", self.store.is_some()),
+            ("artifact", self.artifact.is_some()),
+            ("id", self.id.is_some()),
+            ("params", self.params.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(k, _)| k.to_string())
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -497,11 +511,24 @@ impl std::fmt::Debug for UpdateHook {
     }
 }
 
+/// The items of an `update` of a requirement once `params` is read.
+struct UpdateIn {
+    store: Option<String>,
+    status: Option<String>,
+    change: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+}
+
 /// One `update` the mock took in: the items it carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCall {
     pub store: String,
     pub id: String,
+    /// The top-level items of the input.
+    pub inputs: Vec<String>,
+    /// The names of the items in `params`, in the order sent.
+    pub params: Vec<String>,
     pub status: Option<String>,
     pub change: Option<String>,
     pub title: Option<String>,
@@ -811,9 +838,28 @@ impl MockV2 {
             Ok(i) => i.to_string(),
             Err(e) => return e,
         };
-        if a.status.is_none() && a.change.is_none() && a.title.is_none() && a.body.is_none() {
-            return failed("update needs at least one of status, change, title, body".into());
+        let inputs = a.given();
+        let given: Vec<String> = match &a.params {
+            Some(serde_json::Value::Object(m)) => m.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let p = match requirement_params(&a.params) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if p.schema.is_some() {
+            return failed("schema is not an item of a requirement".into());
         }
+        if p.status.is_none() && p.change.is_none() && p.title.is_none() && p.body.is_none() {
+            return failed("params needs at least one of status, change, title, body".into());
+        }
+        let a = UpdateIn {
+            store: a.store,
+            status: p.status,
+            change: p.change,
+            title: p.title,
+            body: p.body,
+        };
         let empty = |v: &Option<String>| v.as_deref() == Some("");
         if empty(&a.status) || empty(&a.title) || empty(&a.change) {
             return failed("status, title and change must not be empty".into());
@@ -831,6 +877,8 @@ impl MockV2 {
             st.updates.push(UpdateCall {
                 store: store.clone(),
                 id: id.clone(),
+                inputs: inputs.clone(),
+                params: given.clone(),
                 status: a.status.clone(),
                 change: a.change.clone(),
                 title: a.title.clone(),
@@ -844,6 +892,8 @@ impl MockV2 {
             h(&UpdateCall {
                 store: store.clone(),
                 id: id.clone(),
+                inputs: inputs.clone(),
+                params: given.clone(),
                 status: a.status.clone(),
                 change: a.change.clone(),
                 title: a.title.clone(),
