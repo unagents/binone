@@ -6,7 +6,9 @@
 import { OPERATION_NAMES, type OperationName } from "~/utils/api/operations";
 import type { ApiError, ApiErrorKind } from "~/utils/api/errors";
 import type {
+  ArtifactEntry,
   LaneDef,
+  MissingSource,
   Notification,
   Request,
   RequestDetail,
@@ -70,7 +72,37 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     sample("req_4", "設定の画面の文言", "binone", "task", ["ui"], "draft", now - 26 * 60 * MINUTE),
     // The body is kept in openspec-mcp, which cannot show it: the screens say so, with the reason.
     { ...sample("req_5", "bantou の接続を見直す", "bantou", "feature", [], "done", now - 3 * 24 * 60 * MINUTE), body: null, bodyMissing: true },
+    // Requests with a change, for the artifact area (each set below by id).
+    { ...sample("req_6", "通知の既読を同期する", "binone", "feature", [], "doing", now - 10 * MINUTE), change: "sync-read-marks" },
+    { ...sample("req_7", "依頼の検索に絞り込みを足す", "binone", "feature", [], "doing", now - 20 * MINUTE), change: "add-request-filter" },
+    { ...sample("req_8", "設定の保存先を選べるようにする", "binone", "feature", [], "prepare", now - 30 * MINUTE), change: "choose-save-target" },
+    { ...sample("req_9", "memory の索引を作り直す", "memory", "feature", [], "prepare", now - 40 * MINUTE), change: "rebuild-memory-index" },
+    { ...sample("req_10", "bantou の報告の形を揃える", "bantou", "feature", [], "doing", now - 50 * MINUTE), change: "align-report-shape" },
   ];
+  const entry = (status: string, approval: ArtifactEntry["approval"] = { state: "none" }): ArtifactEntry => ({ name: "proposal", status, present: status === "done", approval });
+  /** The artifacts of the requests with a change; every other request has none. */
+  const artifactsOf: Record<string, ArtifactEntry[]> = {
+    req_6: [entry("done")],
+    req_7: [entry("done", { state: "approved", approved_at: "2026-12-01" })],
+    req_8: [entry("ready")],
+    req_9: [],
+    req_10: [entry("done")],
+  };
+  /** Rows of an artifact that could not be read. */
+  const artifactRows: Record<string, MissingSource[]> = {
+    req_9: [{ item: "artifact", artifact: "proposal", service: "open_spec", kind: "external_unavailable", detail: "connection refused (127.0.0.1:47700)", reason: "unavailable" }],
+  };
+  /** The content of an artifact, after its frontmatter (the server takes it off). */
+  const contentOf: Record<string, string> = {
+    req_6: "## Why\n\n通知を別の端末で読んでも、既読にならない。\n\n## What Changes\n\n- 既読の印を server に保存し、各端末が読む。\n",
+    req_7: "## Why\n\n依頼が増え、一覧から探しにくい。\n\n## What Changes\n\n- 依頼の一覧に、レーンとタグで絞り込む操作を足す。\n",
+  };
+  function readContent(id: string, ref: string) {
+    const text = ref === "proposal" ? contentOf[id] : undefined;
+    if (id === "req_10") fail("external_unavailable", "openspec-mcp could not read the document (show failed)");
+    if (text === undefined) fail("not_found", "no artifact in the sample data");
+    return { artifact_ref: ref, content: text };
+  }
   const settings: SettingsView = {
     settings: { lanes: lanes(), kinds: ["feature", "task", "bug"], scheduler_interval_secs: 30, bantou_endpoint: null, memory_endpoint: null },
     allowed_ranges: ["192.168.0.0/24"],
@@ -116,8 +148,9 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
       history: [{ source: "binone", at_ms: r.createdMs, summary: "登録" }],
       missing_sources: r.bodyMissing
         ? [{ item: "body", service: "open_spec", kind: "external_unavailable", detail: "openspec-mcp has no tool that reads the body of a requirement", reason: "show_unsupported" }]
-        : [],
+        : [...(artifactRows[r.id] ?? [])],
       external_notes: [],
+      artifacts: [...(artifactsOf[r.id] ?? [])],
     };
   }
 
@@ -137,7 +170,7 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     requests: (a) => filtered(a.filter as RequestFilter | null | undefined),
     request: (a) => find(String(a.id)),
     requestDetail: (a) => detail(find(String(a.id))),
-    artifact: () => fail("not_found", "no artifact in the sample data"),
+    artifact: (a) => readContent(String(a.requestId), String(a.artifactRef)),
     conversation: () => null,
     notifications: (a) => notifications.slice(0, typeof a.limit === "number" ? a.limit : undefined),
     projects: () => [...projects],

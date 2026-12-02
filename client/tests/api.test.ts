@@ -96,6 +96,43 @@ describe("createLoader", () => {
 
 describe("the sample server", () => {
   const call = (server: ReturnType<typeof createSampleServer>, op: string, args?: unknown) => server("api_call", { op, args });
+  type Detail = { artifacts: unknown[]; missing_sources: unknown[] };
+  it("returns a present proposal without approval for req_6, and an approved one with its day for req_7", async () => {
+    const server = createSampleServer();
+    const six = (await call(server, "requestDetail", { id: "req_6" })) as Detail;
+    expect(six.artifacts).toEqual([{ name: "proposal", status: "done", present: true, approval: { state: "none" } }]);
+    const seven = (await call(server, "requestDetail", { id: "req_7" })) as Detail;
+    expect(seven.artifacts).toEqual([{ name: "proposal", status: "done", present: true, approval: { state: "approved", approved_at: "2026-12-01" } }]);
+  });
+  it("returns the content of those two, without frontmatter", async () => {
+    const server = createSampleServer();
+    for (const requestId of ["req_6", "req_7"]) {
+      const got = (await call(server, "artifact", { requestId, artifactRef: "proposal" })) as { content: string };
+      expect(got.content.length).toBeGreaterThan(0);
+      expect(got.content.split("\n")[0]).not.toBe("---");
+    }
+  });
+  it("returns a proposal not there yet for the ready request", async () => {
+    const got = (await call(createSampleServer(), "requestDetail", { id: "req_8" })) as Detail;
+    expect(got.artifacts).toEqual([{ name: "proposal", status: "ready", present: false, approval: { state: "none" } }]);
+  });
+  it("returns empty artifacts and the proposal's row for the unreadable request", async () => {
+    const got = (await call(createSampleServer(), "requestDetail", { id: "req_9" })) as Detail;
+    expect(got.artifacts).toEqual([]);
+    expect(got.missing_sources).toEqual([expect.objectContaining({ item: "artifact", artifact: "proposal", reason: "unavailable" })]);
+  });
+  it("fails the content of the request whose document cannot be read", async () => {
+    const server = createSampleServer();
+    const got = (await call(server, "requestDetail", { id: "req_10" })) as Detail;
+    expect(got.artifacts).toEqual([{ name: "proposal", status: "done", present: true, approval: { state: "none" } }]);
+    await expect(call(server, "artifact", { requestId: "req_10", artifactRef: "proposal" })).rejects.toMatchObject({ kind: "external_unavailable" });
+  });
+  it("keeps the existing requests' artifacts empty", async () => {
+    const server = createSampleServer();
+    for (const id of ["req_1", "req_2", "req_3", "req_4", "req_5"]) {
+      expect(((await call(server, "requestDetail", { id })) as Detail).artifacts).toEqual([]);
+    }
+  });
   it("answers the connection commands", async () => {
     const server = createSampleServer();
     expect(await server("restore")).toMatchObject({ state: "connected" });
