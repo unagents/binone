@@ -620,3 +620,198 @@ async fn mcp_without_a_valid_key_changes_no_state() {
         .is_empty());
     assert!(s.svc.list_projects().unwrap().is_empty());
 }
+
+#[path = "common/mock_openspec.rs"]
+mod mock_openspec;
+
+#[path = "common/frontmatter.rs"]
+mod frontmatter_data;
+
+/// A mock openspec-mcp of the newer form on a real port, in its own runtime
+/// (dropped with it).
+struct MockServer {
+    url: String,
+    state: Arc<Mutex<mock_openspec::StateV2>>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl MockServer {
+    fn start() -> MockServer {
+        use mock_openspec::{MockV2, Received};
+        use rmcp::transport::streamable_http_server::{
+            session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(Mutex::new(mock_openspec::StateV2::default()));
+        let st = state.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let router = axum::Router::new().nest_service(
+                "/mcp",
+                StreamableHttpService::<MockV2, LocalSessionManager>::new(
+                    move || Ok(MockV2::with_state(st.clone(), Received::default())),
+                    Default::default(),
+                    StreamableHttpServerConfig::default(),
+                ),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        MockServer {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            state,
+            rt: Some(rt),
+        }
+    }
+
+    /// `(status calls, show calls)` received so far.
+    fn calls(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        (st.status_stores.len(), st.shows.len())
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// A server whose openspec-mcp boundary is the mock; its requests are kept
+/// in SQLite (the requirement boundary stays unconnected).
+async fn start_against(m: &MockServer) -> Server {
+    let mut rc = RemoteConfig::new(m.url.clone());
+    rc.call_timeout = std::time::Duration::from_millis(1_500);
+    let mut b = Boundaries::unconnected();
+    b.openspec = Arc::new(OpenSpecRemote::new(rc));
+    start_with(&[], b).await
+}
+
+/// A request of project `alpha` with the change `change` (kept in SQLite).
+fn request_in_change(s: &Server, change: &str) -> String {
+    s.svc
+        .save_draft(binone::service::SaveDraft {
+            title: format!("about {change}"),
+            project: "alpha".into(),
+            kind: "task".into(),
+            body: "b".into(),
+            change_ref: Some(change.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .id
+        .as_str()
+        .to_string()
+}
+
+fn artifact_rows(detail: &Value) -> Vec<Value> {
+    detail["missing_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["item"] == "artifact")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_detail_entries_give_the_same_artifacts_and_rows() {
+    let m = MockServer::start();
+    {
+        let mut st = m.state.lock().unwrap();
+        st.changes.push(("add-auth".into(), "spec-driven".into()));
+        st.docs.push(mock_openspec::Doc {
+            id: "doc-1".into(),
+            store: "alpha".into(),
+            artifact: "proposal".into(),
+            change: "add-auth".into(),
+            capability: None,
+            body: format!("{}## Why\n", frontmatter_data::approved_on("2026-12-01")),
+            updated_at: 1,
+        });
+    }
+    let s = start_against(&m).await;
+    let key = get_key(&s).await;
+    let mut mcp = Mcp::open(&s, &key).await;
+    let approved = request_in_change(&s, "add-auth");
+    // a change openspec-mcp does not have: status refuses it
+    let refused = request_in_change(&s, "no-such-change");
+
+    for id in [&approved, &refused] {
+        let v = gql(
+            &s,
+            &key,
+            "query($i:String!){ requestDetail(id:$i) }",
+            json!({"i": id}),
+        )
+        .await;
+        let g = &v["data"]["requestDetail"];
+        let (err, d) = mcp.call("get_request", json!({"id": id})).await;
+        assert!(!err, "{d}");
+        assert_eq!(g["artifacts"], d["artifacts"], "{id}");
+        assert_eq!(artifact_rows(g), artifact_rows(&d), "{id}");
+    }
+    let (_, d) = mcp.call("get_request", json!({"id": approved})).await;
+    assert_eq!(
+        d["artifacts"],
+        json!([{"name": "proposal", "status": "done", "present": true,
+            "approval": {"state": "approved", "approved_at": "2026-12-01"}}])
+    );
+    assert!(artifact_rows(&d).is_empty());
+    let (_, d) = mcp.call("get_request", json!({"id": refused})).await;
+    assert_eq!(d["artifacts"], json!([]));
+    let rows = artifact_rows(&d);
+    assert_eq!(rows.len(), 1, "{d}");
+    assert_eq!(rows[0]["artifact"], "proposal");
+    assert_eq!(rows[0]["reason"], "unreadable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_entries_ask_neither_status_nor_show() {
+    let m = MockServer::start();
+    m.state
+        .lock()
+        .unwrap()
+        .changes
+        .push(("add-auth".into(), "spec-driven".into()));
+    let s = start_against(&m).await;
+    let key = get_key(&s).await;
+    let id = request_in_change(&s, "add-auth");
+    let v = gql(
+        &s,
+        &key,
+        "query($i:String!){ request(id:$i) { id title } }",
+        json!({"i": id}),
+    )
+    .await;
+    assert_eq!(v["data"]["request"]["id"], id.as_str(), "{v}");
+    let v = gql(&s, &key, "{ requests { id } }", json!({})).await;
+    assert_eq!(v["data"]["requests"][0]["id"], id.as_str(), "{v}");
+    let v = gql(
+        &s,
+        &key,
+        r#"mutation($i:SaveDraftInput!){ saveDraft(input:$i) { id } }"#,
+        json!({"i": {"title": "new", "project": "alpha", "kind": "task",
+            "body": "b", "change": "add-auth"}}),
+    )
+    .await;
+    assert!(v["data"]["saveDraft"]["id"].is_string(), "{v}");
+    assert_eq!(m.calls(), (0, 0));
+    // the detail does ask
+    gql(
+        &s,
+        &key,
+        "query($i:String!){ requestDetail(id:$i) }",
+        json!({"i": id}),
+    )
+    .await;
+    assert_eq!(m.calls().0, 1);
+}

@@ -338,14 +338,21 @@ impl Query {
     }
 
     /// Full detail as JSON: steps, waits, intakes, allowed operations, merged
-    /// history, and `missing_sources` (information that could not be read).
+    /// history, `missing_sources` (information that could not be read), and
+    /// `artifacts`: the artifacts of the request's change as openspec-mcp's
+    /// `status` reports them (only the proposal), each with `name`, `status`
+    /// (openspec-mcp's word as it is), `present` (`status` said `done`: the
+    /// file is there; not completion, not approval) and `approval` (`state`
+    /// `approved` with `approved_at` `YYYY-MM-DD`, or `state` `none`). When
+    /// that cannot be read, `artifacts` is empty and `missing_sources` has a
+    /// row with `item` `artifact` and `artifact` naming it.
     async fn request_detail(
         &self,
         ctx: &Context<'_>,
         id: String,
     ) -> Result<Json<serde_json::Value>> {
         let d = svc(ctx)?
-            .get_request(&RequestId::new(id))
+            .request_detail(&RequestId::new(id))
             .await
             .map_err(gql_err)?;
         let mut v = serde_json::to_value(d)
