@@ -62,9 +62,9 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
   An operation whose tool or input the endpoint does not offer is not sent. It fails with an error that reads
   `openspec-mcp 未対応: tool `create` ...` (kind `unsupported_by_openspec_mcp`, detail lists the offered tools). If the
   input schema of `list` names neither `artifact` nor `args`, the newer form is tried and a refusal is reported the same way.
-- Operations that need something no form has (schema, instruction, artifact register/get, version identification,
-  conversation link) are refused with an error that says `unsupported_by_openspec_mcp`; they are never reported as
-  "no history" or "done".
+- Operations that need something no form has (schema, instruction, artifact register/get, conversation link) are
+  refused with an error that says `unsupported_by_openspec_mcp`; they are never reported as empty or "done".
+  openspec-mcp keeps no history, so binone does not ask it for one: a request's history is binone's and bantou's.
 - No header is sent by default. `OpenSpecRemote::with_header_hook` is the place to add headers when a connection is made.
 
 ### Checking against a real openspec-mcp (manual)

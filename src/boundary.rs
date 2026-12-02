@@ -34,7 +34,8 @@ pub struct DispatchReceipt {
     pub remote_ref: Option<String>,
 }
 
-/// A history entry obtained from an external source.
+/// A history entry obtained from bantou (openspec-mcp keeps no history and is
+/// not asked for one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalHistoryEntry {
     pub source: String,

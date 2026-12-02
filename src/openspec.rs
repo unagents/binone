@@ -31,8 +31,8 @@
 //! - Every connect and every call has a time limit.
 //! - Operations that need something openspec-mcp does not have yet are refused
 //!   with `ExternalUnavailable { reason: Refused }` whose detail starts with
-//!   `unsupported_by_openspec_mcp`. They are never turned into "no history"
-//!   or "done".
+//!   `unsupported_by_openspec_mcp`. They are never turned into an empty
+//!   answer or "done". openspec-mcp keeps no history, so none is asked for.
 //!
 //! No header is sent by default. [`OpenSpecRemote::with_header_hook`] is the
 //! insertion point for headers added at connect time (the names and shape of
