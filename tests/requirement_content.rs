@@ -1053,29 +1053,18 @@ async fn against_the_1_0_0_form_saving_is_not_supported_and_not_done_in_sqlite()
 // ---------------------------------------------------------------- no endpoint
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_an_endpoint_content_stays_in_sqlite() {
+async fn without_an_endpoint_nothing_is_saved() {
     let s = service(config_for(None));
     let info = s.content_info().await;
-    assert_eq!(info.backend, ContentBackend::Sqlite);
-    assert!(info.supported);
-    let r = made(&s, "plain", "alpha").await;
-    let row = s.store().get_request(&r.id).unwrap().unwrap();
-    assert_eq!(
-        (row.title.as_str(), row.body.as_str()),
-        ("plain", "body of plain")
-    );
-    assert_eq!(s.store().content_store(&r.id).unwrap(), None);
-    let t = s.submit_request_routed(&r.id, r.version).await.unwrap();
-    assert_eq!(t.lane.as_str(), Lane::TODO);
-    let d = s.get_request(&r.id).await.unwrap();
-    assert_eq!(d.content, ContentBackend::Sqlite);
-    assert!(!d.request.body_missing);
-    assert_eq!(d.request.body, "body of plain");
-    let rows = s
-        .list_requests_routed(&ListFilter::default())
+    assert_eq!(info.backend, ContentBackend::Requirement);
+    assert!(!info.supported);
+    let e = s
+        .save_draft_routed(draft("plain", "alpha"))
         .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert!(e.to_string().contains("not_connected"), "{e}");
+    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1087,7 +1076,7 @@ async fn a_request_kept_in_sqlite_before_the_endpoint_was_set_stays_there() {
         Boundaries::unconnected(),
     )
     .unwrap();
-    let old = made(&plain, "old", "alpha").await;
+    let old = plain.save_draft(draft("old", "alpha")).unwrap();
     let m = Mockd::start(Form::V2);
     let cfg = config_for(Some(&m.url));
     let remote = binone::openspec::from_config(&cfg).unwrap();
@@ -1758,7 +1747,7 @@ async fn unsupported_and_unknown_outcome_are_distinguishable_in_both_entries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn server_info_names_sqlite_without_an_endpoint() {
+async fn server_info_names_requirement_without_an_endpoint() {
     let s = service(config_for(None));
     let h = serve(s).await;
     let k = key(&h).await;
@@ -1769,11 +1758,12 @@ async fn server_info_names_sqlite_without_an_endpoint() {
         json!({}),
     )
     .await;
-    assert_eq!(g["data"]["serverInfo"]["contentBackend"], "sqlite");
-    assert_eq!(g["data"]["serverInfo"]["contentSupported"], true);
+    assert_eq!(g["data"]["serverInfo"]["contentBackend"], "requirement");
+    assert_eq!(g["data"]["serverInfo"]["contentSupported"], false);
     let mut mcp = Mcp::open(&h, &k).await;
     let (_, t) = mcp.call("server_info", json!({})).await;
-    assert_eq!(t["content_backend"], "sqlite");
+    assert_eq!(t["content_backend"], "requirement");
+    assert_eq!(t["content_supported"], false);
 }
 
 // ---------------------------------------------------------------- review fixes
@@ -1892,8 +1882,8 @@ async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_a_conflict()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_omitted_title_and_body_keep_the_stored_ones_in_sqlite_too() {
-    let s = service(config_for(None));
-    let r = s.save_draft_routed(draft("T", "alpha")).await.unwrap();
+    let (_m, s) = with_mock(Form::V2);
+    let r = s.save_draft(draft("T", "alpha")).unwrap();
     let r2 = s
         .save_draft_routed(SaveDraft {
             id: Some(r.id.clone()),
@@ -1916,21 +1906,20 @@ async fn an_omitted_title_and_body_keep_the_stored_ones_in_sqlite_too() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() {
-    let s = service(config_for(None));
+    let (_m, s) = with_mock(Form::V2);
+    let r = s
+        .save_draft(SaveDraft {
+            title: "T".into(),
+            body: "BODY".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (id, v) = (r.id.as_str().to_string(), r.version.0);
     let h = serve(s).await;
     let k = key(&h).await;
     let mut mcp = Mcp::open(&h, &k).await;
-    let g = gql(
-        &h,
-        &k,
-        "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version } }",
-        json!({"i":{"title":"T","body":"BODY","project":"p","kind":"task"}}),
-    )
-    .await;
-    let (id, v) = (
-        g["data"]["saveDraft"]["id"].as_str().unwrap().to_string(),
-        g["data"]["saveDraft"]["version"].as_i64().unwrap(),
-    );
     // GraphQL: tags only
     let g = gql(
         &h,
@@ -2795,7 +2784,7 @@ async fn a_request_kept_in_sqlite_is_read_in_the_store_of_its_project() {
     .unwrap();
     let mut input = draft("old", "beta");
     input.change_ref = Some("add-old".into());
-    let old = plain.save_draft_routed(input).await.unwrap();
+    let old = plain.save_draft(input).unwrap();
     let m = Mockd::start(Form::V2);
     let cfg = config_for(Some(&m.url));
     let remote = binone::openspec::from_config(&cfg).unwrap();
@@ -2875,7 +2864,7 @@ async fn a_status_that_does_not_come_gives_an_unavailable_row() {
     let plain = service(config_for(None));
     let mut input = draft("plain", "beta");
     input.change_ref = Some("add-plain".into());
-    let r = plain.save_draft_routed(input).await.unwrap();
+    let r = plain.save_draft(input).unwrap();
     let d = plain.request_detail(&r.id).await.unwrap();
     let (reason, detail) = the_one_row(&d);
     assert_eq!(reason, "unavailable");
@@ -3194,7 +3183,7 @@ async fn a_content_that_cannot_be_read_is_a_failure_not_an_empty_text() {
     .unwrap();
     let mut input = draft("away", "beta");
     input.change_ref = Some("add-away".into());
-    let r = plain.save_draft_routed(input).await.unwrap();
+    let r = plain.save_draft(input).unwrap();
     let cfg = config_for(Some("http://127.0.0.1:1/mcp"));
     let remote = binone::openspec::from_config(&cfg).unwrap();
     let mut b = Boundaries::unconnected();

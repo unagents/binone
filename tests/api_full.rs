@@ -263,15 +263,48 @@ async fn mcp_tools_share_the_service_with_graphql() {
     // settings and the MCP config are GraphQL-only
     assert!(!names.iter().any(|n| n.contains("settings")));
 
-    let (err, d) = m
+    // without an openspec-mcp endpoint a draft is not saved anywhere
+    let (err, e) = m
         .call(
             "save_draft",
             json!({"title":"t","project":"p","kind":"task","protocol":"spec-driven","body":"# b"}),
         )
         .await;
-    assert!(!err, "{d}");
-    let id = d["id"].as_str().unwrap().to_string();
-    let ver = d["version"].as_i64().unwrap();
+    assert!(err, "{e}");
+    assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not_connected"),
+        "{e}"
+    );
+    assert!(s.svc.store().all_requests().unwrap().is_empty());
+    let (err, i) = m.call("server_info", json!({})).await;
+    assert!(!err, "{i}");
+    assert_eq!(i["content_backend"], "requirement", "{i}");
+    assert_eq!(i["content_supported"], false, "{i}");
+    assert!(
+        i["content_detail"]
+            .as_str()
+            .unwrap()
+            .contains("not_connected"),
+        "{i}"
+    );
+    // a request kept in SQLite (made directly) for the other tools
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: "t".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: Some("spec-driven".into()),
+            body: "# b".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = d.id.as_str().to_string();
+    let ver = d.version.0;
 
     // a stale submit is a conflict, with the same code GraphQL uses
     let (err, e) = m
@@ -800,7 +833,11 @@ async fn other_entries_ask_neither_status_nor_show() {
             "body": "b", "change": "add-auth"}}),
     )
     .await;
-    assert!(v["data"]["saveDraft"]["id"].is_string(), "{v}");
+    // no openspec-mcp endpoint for requirements: the draft is not saved
+    assert_eq!(
+        v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+        "{v}"
+    );
     assert_eq!(m.calls(), (0, 0));
     // the detail does ask
     gql(

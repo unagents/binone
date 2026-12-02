@@ -188,98 +188,81 @@ impl Mcp {
 
 const SAVE: &str = "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version title body project kind tags protocol change } }";
 
+/// A request kept in binone's SQLite, made directly in the service.
+fn seed(s: &Server) -> binone::model::Request {
+    s.svc
+        .save_draft(binone::service::SaveDraft {
+            title: "T".into(),
+            body: "BODY".into(),
+            project: "p".into(),
+            kind: "task".into(),
+            tags: vec!["a".into()],
+            protocol: Some("spec-driven".into()),
+            change_ref: Some("c1".into()),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// The stored row is still the seeded one, and no row was added.
+fn unchanged(s: &Server, d: &binone::model::Request) {
+    let all = s.svc.store().all_requests().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].version, d.version);
+    assert_eq!((all[0].title.as_str(), all[0].body.as_str()), ("T", "BODY"));
+    assert_eq!(all[0].tags, vec!["a".to_string()]);
+}
+
+/// Without an openspec-mcp endpoint, `saveDraft` saves nothing: a new draft
+/// and an edit of an existing row both fail with "not connected".
 #[tokio::test]
 async fn graphql_omitted_fields_stay_as_saved_without_openspec() {
     let s = start().await;
     let key = get_key(&s).await;
-    let v = gql(
-        &s,
-        &key,
-        SAVE,
-        json!({"i":{"title":"T","body":"BODY","project":"p","kind":"task","tags":["a"],"protocol":"spec-driven","change":"c1"}}),
-    )
-    .await;
-    let d = &v["data"]["saveDraft"];
-    assert!(d.is_object(), "{v}");
-    // managed field only: tags changed, everything else omitted
-    let v = gql(
-        &s,
-        &key,
-        SAVE,
-        json!({"i":{"id":d["id"],"version":d["version"],"tags":["a","b"]}}),
-    )
-    .await;
-    let u = &v["data"]["saveDraft"];
-    assert_eq!(u["title"], "T", "{v}");
-    assert_eq!(u["body"], "BODY");
-    assert_eq!(u["project"], "p");
-    assert_eq!(u["kind"], "task");
-    assert_eq!(u["protocol"], "spec-driven");
-    assert_eq!(u["change"], "c1");
-    assert_eq!(u["tags"], json!(["a", "b"]));
-    // the stored row is the same (not only the answer)
-    let g = s
-        .svc
-        .get_request(&binone::model::RequestId::new(d["id"].as_str().unwrap()))
-        .await
-        .unwrap();
-    assert_eq!(
-        (g.request.title.as_str(), g.request.body.as_str()),
-        ("T", "BODY")
-    );
-    // an explicit empty value does clear
-    let v = gql(
-        &s,
-        &key,
-        SAVE,
-        json!({"i":{"id":d["id"],"version":u["version"],"title":"","body":"","tags":[],"protocol":"","change":""}}),
-    )
-    .await;
-    let c = &v["data"]["saveDraft"];
-    assert_eq!(c["title"], "", "{v}");
-    assert_eq!(c["body"], "");
-    assert_eq!(c["tags"], json!([]));
-    assert!(c["protocol"].is_null() && c["change"].is_null(), "{v}");
-    assert_eq!(c["project"], "p");
+    let d = seed(&s);
+    for i in [
+        json!({"title":"T2","body":"BODY","project":"p","kind":"task","tags":["a"],"protocol":"spec-driven","change":"c1"}),
+        json!({"id":d.id.as_str(),"version":d.version.0,"tags":["a","b"]}),
+        json!({"id":d.id.as_str(),"version":d.version.0,"title":"","body":"","tags":[],"protocol":"","change":""}),
+    ] {
+        let v = gql(&s, &key, SAVE, json!({ "i": i })).await;
+        assert_eq!(
+            v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+            "{v}"
+        );
+        assert!(
+            v["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{v}"
+        );
+    }
+    unchanged(&s, &d);
 }
 
+/// The same through MCP `save_draft`.
 #[tokio::test]
 async fn mcp_omitted_fields_stay_as_saved_without_openspec() {
     let s = start().await;
     let key = get_key(&s).await;
+    let d = seed(&s);
     let mut m = Mcp::open(&s, &key).await;
-    let (err, d) = m
-        .call(
-            "save_draft",
-            json!({"title":"T","body":"BODY","project":"p","kind":"task","tags":["a"],"protocol":"spec-driven","change":"c1"}),
-        )
-        .await;
-    assert!(!err, "{d}");
-    let (err, u) = m
-        .call(
-            "save_draft",
-            json!({"id":d["id"],"version":d["version"],"tags":["a","b"]}),
-        )
-        .await;
-    assert!(!err, "{u}");
-    assert_eq!(u["title"], "T");
-    assert_eq!(u["body"], "BODY");
-    assert_eq!(u["project"], "p");
-    assert_eq!(u["kind"], "task");
-    assert_eq!(u["protocol"], "spec-driven");
-    assert_eq!(u["tags"], json!(["a", "b"]));
-    let (_, g) = m.call("get_request", json!({"id":d["id"]})).await;
-    assert_eq!(g["request"]["title"], "T", "{g}");
-    assert_eq!(g["request"]["body"], "BODY");
-    let (err, c) = m
-        .call(
-            "save_draft",
-            json!({"id":d["id"],"version":u["version"],"title":"","body":""}),
-        )
-        .await;
-    assert!(!err, "{c}");
-    assert_eq!(
-        (c["title"].as_str(), c["body"].as_str()),
-        (Some(""), Some(""))
-    );
+    for a in [
+        json!({"title":"T2","body":"BODY","project":"p","kind":"task","tags":["a"],"protocol":"spec-driven","change":"c1"}),
+        json!({"id":d.id.as_str(),"version":d.version.0,"tags":["a","b"]}),
+        json!({"id":d.id.as_str(),"version":d.version.0,"title":"","body":""}),
+    ] {
+        let (err, e) = m.call("save_draft", a).await;
+        assert!(err, "{e}");
+        assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{e}"
+        );
+    }
+    unchanged(&s, &d);
 }

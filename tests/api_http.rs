@@ -211,96 +211,82 @@ async fn server_info_returns_version() {
     let (s, v) = send(
         &r,
         "203.0.113.3",
-        gql_req(Some(&k), "query { serverInfo { version } }", json!({})),
+        gql_req(
+            Some(&k),
+            "query { serverInfo { version contentBackend contentSupported contentMissingTools contentDetail } }",
+            json!({}),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v["data"]["serverInfo"]["version"], "0.1.0");
+    let i = &v["data"]["serverInfo"];
+    assert_eq!(i["version"], "0.1.0");
+    // no openspec-mcp endpoint: requirement, cannot save, says why
+    assert_eq!(i["contentBackend"], "requirement", "{v}");
+    assert_eq!(i["contentSupported"], false, "{v}");
+    assert_eq!(i["contentMissingTools"], json!([]), "{v}");
+    assert!(
+        i["contentDetail"]
+            .as_str()
+            .unwrap()
+            .contains("not_connected"),
+        "{v}"
+    );
+}
+
+/// A request kept in binone's SQLite, made directly in the service (the
+/// API does not save without an openspec-mcp endpoint).
+fn seed(svc: &Service, title: &str, project: &str, kind: &str, tags: &[&str]) {
+    svc.save_draft(binone::service::SaveDraft {
+        title: title.into(),
+        project: project.into(),
+        kind: kind.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    })
+    .unwrap();
 }
 
 const SAVE: &str =
     "mutation($i: SaveDraftInput!){ saveDraft(input:$i){ id version lane title tags protocol } }";
 
+/// Without an openspec-mcp endpoint, `saveDraft` (new or edited) fails with
+/// "not connected" and adds no request to binone's database.
 #[tokio::test]
-async fn draft_save_update_submit_list() {
-    let r = router();
+async fn draft_save_without_an_endpoint_fails_and_keeps_nothing() {
+    let svc = service(Store::open_in_memory().unwrap());
+    let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
     let p = "203.0.113.3";
-    let (_, v) = send(
-        &r,
-        p,
-        gql_req(
-            Some(&k),
-            SAVE,
-            json!({"i": {"title": "a", "project": "p1", "kind": "feature", "tags": ["x"]}}),
-        ),
-    )
-    .await;
-    let d = &v["data"]["saveDraft"];
-    assert_eq!(d["lane"], "draft");
-    assert_eq!(d["version"], 1);
-    let id = d["id"].as_str().unwrap().to_string();
-
-    // submit without protocol is rejected
-    let sub = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane version } }";
-    let (_, v) = send(&r, p, gql_req(Some(&k), sub, json!({"id": id, "v": 1}))).await;
-    assert_eq!(v["errors"][0]["extensions"]["code"], "INVALID_INPUT");
-
-    // update with the read version
-    let (_, v) = send(&r, p, gql_req(Some(&k), SAVE, json!({"i": {"id": id, "version": 1, "title": "b", "project": "p1", "kind": "feature", "tags": ["x"], "protocol": "spec-driven"}}))).await;
-    assert_eq!(v["data"]["saveDraft"]["version"], 2);
-
-    // stale version -> CONFLICT
-    let (_, v) = send(
-        &r,
-        p,
-        gql_req(
-            Some(&k),
-            SAVE,
-            json!({"i": {"id": id, "version": 1, "title": "c"}}),
-        ),
-    )
-    .await;
-    assert_eq!(v["errors"][0]["extensions"]["code"], "CONFLICT");
-    let (_, v) = send(&r, p, gql_req(Some(&k), sub, json!({"id": id, "v": 1}))).await;
-    assert_eq!(v["errors"][0]["extensions"]["code"], "CONFLICT");
-
-    // submit -> todo
-    let (_, v) = send(&r, p, gql_req(Some(&k), sub, json!({"id": id, "v": 2}))).await;
-    assert_eq!(v["data"]["submitRequest"]["lane"], "todo");
-
-    // a todo is no longer editable (operation not allowed in this lane)
-    let (_, v) = send(
-        &r,
-        p,
-        gql_req(
-            Some(&k),
-            SAVE,
-            json!({"i": {"id": id, "version": 3, "title": "d"}}),
-        ),
-    )
-    .await;
-    assert_eq!(v["errors"][0]["extensions"]["code"], "CONFLICT");
-
-    // unknown id
-    let (_, v) = send(&r, p, gql_req(Some(&k), sub, json!({"id": "zzz", "v": 1}))).await;
-    assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND");
-
-    let (_, v) = send(
-        &r,
-        p,
-        gql_req(Some(&k), "{ requests { id lane title } }", json!({})),
-    )
-    .await;
-    let list = v["data"]["requests"].as_array().unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["lane"], "todo");
-    assert_eq!(list[0]["title"], "b");
+    for i in [
+        json!({"title": "a", "project": "p1", "kind": "feature", "tags": ["x"]}),
+        json!({"id": "r-1", "version": 1, "title": "b", "project": "p1"}),
+    ] {
+        let (s, v) = send(&r, p, gql_req(Some(&k), SAVE, json!({ "i": i }))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            v["errors"][0]["extensions"]["code"], "EXTERNAL_UNAVAILABLE",
+            "{v}"
+        );
+        assert!(
+            v["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_connected"),
+            "{v}"
+        );
+        assert!(
+            v["data"].is_null() || v["data"]["saveDraft"].is_null(),
+            "{v}"
+        );
+    }
+    assert!(svc.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn list_filters_or_within_and_across() {
-    let r = router();
+    let svc = service(Store::open_in_memory().unwrap());
+    let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
     let p = "203.0.113.3";
     for (proj, kind, tags) in [
@@ -308,16 +294,7 @@ async fn list_filters_or_within_and_across() {
         ("p1", "bug", vec!["b"]),
         ("p2", "feature", vec!["a", "b"]),
     ] {
-        send(
-            &r,
-            p,
-            gql_req(
-                Some(&k),
-                SAVE,
-                json!({"i": {"title": "t", "project": proj, "kind": kind, "tags": tags}}),
-            ),
-        )
-        .await;
+        seed(&svc, "t", proj, kind, &tags);
     }
     let q = "query($f: RequestFilter){ requests(filter:$f){ project kind } }";
     let count = |v: &Value| v["data"]["requests"].as_array().unwrap().len();
@@ -359,15 +336,12 @@ async fn list_filters_or_within_and_across() {
 async fn data_and_keys_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("t.db");
-    let r = binone::api::router(service(Store::open(&db).unwrap()));
+    let svc = service(Store::open(&db).unwrap());
+    let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
-    send(
-        &r,
-        "203.0.113.3",
-        gql_req(Some(&k), SAVE, json!({"i": {"title": "keep"}})),
-    )
-    .await;
+    seed(&svc, "keep", "", "", &[]);
     drop(r);
+    drop(svc);
     let r2 = binone::api::router(service(Store::open(&db).unwrap()));
     let (s, v) = send(
         &r2,

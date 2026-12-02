@@ -48,11 +48,13 @@ impl Service {
     /// `requirement` this asks openspec-mcp which tools it offers.
     pub async fn content_info(&self) -> ContentInfo {
         if !self.requirements_configured() {
+            // Without an endpoint nothing is saved (requests are not kept in
+            // binone's database).
             return ContentInfo {
-                backend: ContentBackend::Sqlite,
-                supported: true,
+                backend: ContentBackend::Requirement,
+                supported: false,
                 missing_tools: vec![],
-                detail: None,
+                detail: Some("not_connected: no openspec-mcp endpoint is set".into()),
             };
         }
         match self.boundaries.requirements.missing_tools().await {
@@ -127,9 +129,12 @@ impl Service {
     /// id. Edit: routed by where the request's content lives. See
     /// [`Service::save_draft`] for the SQLite implementation.
     pub async fn save_draft_routed(&self, input: SaveDraft) -> Result<Request> {
+        if !self.requirements_configured() {
+            // Nothing is sent and nothing is kept in binone's database.
+            return Err(CoreError::not_connected(ExternalService::OpenSpec));
+        }
         match input.id.clone() {
-            None if self.requirements_configured() => self.create_draft_requirement(input).await,
-            None => self.save_draft(input),
+            None => self.create_draft_requirement(input).await,
             Some(id) => match self.store.content_store(&id)? {
                 Some(store) => self.update_draft_requirement(input, &id, &store).await,
                 None => self.save_draft(input),

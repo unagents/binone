@@ -210,6 +210,47 @@ async fn unconnected_reads_of_a_change_say_not_connected() {
     assert_eq!(e.kind(), "external_unavailable");
 }
 
+/// True when `e` is "openspec-mcp is not connected".
+fn is_openspec_not_connected(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::ExternalUnavailable {
+            service: ExternalService::OpenSpec,
+            reason: binone::error::UnavailableReason::NotConnected,
+            ..
+        }
+    )
+}
+
+/// Without an openspec-mcp endpoint a draft (new or edited) is not saved,
+/// and no request row is added to binone's database.
+#[tokio::test]
+async fn unconnected_save_draft_fails_and_keeps_nothing() {
+    let s = svc();
+    let e = s.save_draft_routed(draft("new")).await.unwrap_err();
+    assert!(is_openspec_not_connected(&e), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
+    assert!(e.to_string().contains("not_connected"), "{e}");
+    assert!(s.store().all_requests().unwrap().is_empty());
+    let mut edit = draft("edit");
+    edit.id = Some(RequestId::new("r-1"));
+    edit.base_version = Some(Version(1));
+    let e = s.save_draft_routed(edit).await.unwrap_err();
+    assert!(is_openspec_not_connected(&e), "{e:?}");
+    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+/// Without an endpoint the server info says requirement, not supported,
+/// and why.
+#[tokio::test]
+async fn unconnected_server_info_says_requirement_and_not_connected() {
+    let c = svc().content_info().await;
+    assert_eq!(c.backend, binone::content::ContentBackend::Requirement);
+    assert!(!c.supported);
+    assert!(c.missing_tools.is_empty());
+    assert!(c.detail.unwrap().contains("not_connected"));
+}
+
 #[tokio::test]
 async fn scheduler_task_runs_and_stops() {
     let s = svc();

@@ -134,23 +134,23 @@ impl Mcp {
     }
 }
 
-const SAVE: &str = "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version lane } }";
 const BATCH: &str = "mutation($items:[SubmitItemInput!]!){ submitRequests(items:$items){ ok results{ id ok code missing message } requests{ id lane version } } }";
 const CHECK: &str = "query($id:String!,$v:Int!){ checkSubmitRequest(id:$id, version:$v){ id ok code missing message } }";
 
-async fn mk(s: &Server, key: &str, title: &str, protocol: Option<&str>) -> (String, i64) {
-    let v = gql(
-        s,
-        key,
-        SAVE,
-        json!({"i":{"title":title,"project":"p","kind":"task","protocol":protocol}}),
-    )
-    .await;
-    let d = &v["data"]["saveDraft"];
-    (
-        d["id"].as_str().unwrap().into(),
-        d["version"].as_i64().unwrap(),
-    )
+/// A draft kept in binone's SQLite, made directly in the service (the API
+/// does not save without an openspec-mcp endpoint).
+async fn mk(s: &Server, _key: &str, title: &str, protocol: Option<&str>) -> (String, i64) {
+    let d = s
+        .svc
+        .save_draft(binone::service::SaveDraft {
+            title: title.into(),
+            project: "p".into(),
+            kind: "task".into(),
+            protocol: protocol.map(str::to_string),
+            ..Default::default()
+        })
+        .unwrap();
+    (d.id.as_str().to_string(), d.version.0)
 }
 
 fn lanes(s: &Server) -> Vec<(String, i64)> {
