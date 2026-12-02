@@ -2801,3 +2801,130 @@ async fn an_unreadable_status_gives_an_unreadable_row() {
     assert_eq!(reason, "unreadable");
     assert!(detail.contains("cannot be read"), "{detail}");
 }
+
+#[path = "common/frontmatter.rs"]
+mod frontmatter_data;
+
+/// The text after the frontmatter in the documents of these tests.
+const AFTER_BLOCK: &str = "## Why\n\nunique-text-of-the-document\n";
+
+/// The `show` calls of the reported artifact the mock received: `store`s.
+fn document_reads(m: &Mockd) -> Vec<String> {
+    m.state
+        .lock()
+        .unwrap()
+        .shows
+        .iter()
+        .filter(|(_, a)| a == "proposal")
+        .map(|(s, _)| s.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_document_gives_the_approval_and_its_day() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    let block = frontmatter_data::approved_on("2026-12-01");
+    put_document(&m, "alpha", "add-auth", &format!("{block}{AFTER_BLOCK}"));
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "approved")]);
+    assert_eq!(
+        d.artifacts[0].approval.approved_at.as_deref(),
+        Some("2026-12-01")
+    );
+    assert!(artifact_rows(&d).is_empty());
+    // status and show once each, both in the request's store (not the default)
+    assert_eq!(m.state.lock().unwrap().status_stores, vec!["alpha"]);
+    assert_eq!(document_reads(&m), vec!["alpha"]);
+    // neither the text nor the frontmatter is in the answer
+    let text = serde_json::to_string(&d).unwrap();
+    assert!(!text.contains("unique-text-of-the-document"), "{text}");
+    assert!(!text.contains("---"), "{text}");
+    assert!(!text.contains(block.trim_end()), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anything_but_both_items_is_no_approval_and_the_document_stays_there() {
+    use frontmatter_data as f;
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    for (what, head) in [
+        ("only the word", f::approval_only()),
+        ("only the day", f::day_only("2026-12-01")),
+        ("neither", f::block(&[("owner", "me")])),
+        ("no frontmatter", String::new()),
+        ("not YAML", f::not_yaml()),
+    ] {
+        put_document(&m, "alpha", "add-auth", &format!("{head}{AFTER_BLOCK}"));
+        let d = s.request_detail(&id).await.unwrap();
+        assert_eq!(
+            states(&d),
+            vec![s4("proposal", "done", true, "none")],
+            "{what}"
+        );
+        assert!(d.artifacts[0].approval.approved_at.is_none(), "{what}");
+        assert!(artifact_rows(&d).is_empty(), "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_show_that_fails_is_no_approval_and_no_row() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    put_document(
+        &m,
+        "alpha",
+        "add-auth",
+        &format!(
+            "{}{AFTER_BLOCK}",
+            frontmatter_data::approved_on("2026-12-01")
+        ),
+    );
+    m.state.lock().unwrap().show_hang = true;
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
+    assert!(artifact_rows(&d).is_empty(), "{:?}", d.missing_sources);
+    assert_eq!(document_reads(&m), vec!["alpha"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn show_is_not_asked_when_the_document_is_not_there_or_cannot_be_told() {
+    let (m, s) = with_mock(Form::V2);
+    // `ready`
+    let ready = made_in_change(&m, &s, "ready", "add-ready").await;
+    s.request_detail(&ready).await.unwrap();
+    // no change
+    let unset = made(&s, "unset", "alpha").await;
+    s.request_detail(&unset.id).await.unwrap();
+    // status refused (the document is there)
+    let refused = made_in_change(&m, &s, "refused", "add-refused").await;
+    put_document(&m, "alpha", "add-refused", AFTER_BLOCK);
+    m.state.lock().unwrap().status_refused = true;
+    let d = s.request_detail(&refused).await.unwrap();
+    assert_eq!(artifact_rows(&d).len(), 1);
+    assert!(document_reads(&m).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_again_gives_the_approval_written_since() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    put_document(&m, "alpha", "add-auth", AFTER_BLOCK);
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
+    put_document(
+        &m,
+        "alpha",
+        "add-auth",
+        &format!(
+            "{}{AFTER_BLOCK}",
+            frontmatter_data::approved_on("2026-12-02")
+        ),
+    );
+    let d = s.request_detail(&id).await.unwrap();
+    assert_eq!(states(&d), vec![s4("proposal", "done", true, "approved")]);
+    assert_eq!(
+        d.artifacts[0].approval.approved_at.as_deref(),
+        Some("2026-12-02")
+    );
+}

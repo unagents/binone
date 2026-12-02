@@ -400,6 +400,8 @@ pub struct StateV2 {
     pub status_words: Vec<(String, String)>,
     /// The `store` of every `status` received, in order.
     pub status_stores: Vec<String>,
+    /// `(store, artifact)` of every `show` by change received, in order.
+    pub shows: Vec<(String, String)>,
     /// `show` is received and never answered.
     pub show_hang: bool,
     /// Be 2.1.0: `show` takes `id` (required: `store`, `artifact`) and the
@@ -841,7 +843,12 @@ impl MockV2 {
             Ok(x) => x.to_string(),
             Err(e) => return e,
         };
-        if self.state.lock().unwrap().show_hang {
+        let hang = {
+            let mut st = self.state.lock().unwrap();
+            st.shows.push((store.clone(), artifact.clone()));
+            st.show_hang
+        };
+        if hang {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
         let st = self.state.lock().unwrap();

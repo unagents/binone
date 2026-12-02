@@ -7,6 +7,7 @@
 use super::requirement::Listing;
 use super::*;
 use crate::content::{store_for, ARTIFACT_ITEM};
+use crate::frontmatter;
 use crate::openspec::OpenspecError;
 
 /// The artifact the detail reports, by its name in openspec-mcp (a value: the
@@ -81,7 +82,8 @@ impl Service {
     }
 
     /// The artifacts `status` reports for `change` in `store` (the reported
-    /// one only). Present only when its word is `done`.
+    /// one only). Present only when its word is `done`; then its document is
+    /// read once with `show` in the same store for its approval (D9).
     /// When `status` cannot be read: the row that says why.
     async fn artifacts_of(
         &self,
@@ -94,18 +96,40 @@ impl Service {
             .change_status(store, change)
             .await
             .map_err(status_row)?;
-        Ok(status
+        let Some(found) = status
             .artifacts
             .into_iter()
-            .filter(|a| a.id == REPORTED_ARTIFACT)
-            .take(1)
-            .map(|a| ArtifactState {
-                present: a.status == PRESENT_WORD,
-                name: a.id,
-                status: a.status,
-                approval: Approval::none(),
-            })
-            .collect())
+            .find(|a| a.id == REPORTED_ARTIFACT)
+        else {
+            return Ok(Vec::new());
+        };
+        let present = found.status == PRESENT_WORD;
+        let approval = if present {
+            self.approval_of(store, change, &found.id).await
+        } else {
+            Approval::none()
+        };
+        Ok(vec![ArtifactState {
+            present,
+            name: found.id,
+            status: found.status,
+            approval,
+        }])
+    }
+
+    /// The approval in the frontmatter of the document of `artifact`. Any
+    /// failure of `show` is no approval: it is not a row (D9). The text read
+    /// is not put in the answer (D3).
+    async fn approval_of(&self, store: &str, change: &str, artifact: &str) -> Approval {
+        match self
+            .boundaries
+            .openspec
+            .document_text(store, change, artifact)
+            .await
+        {
+            Ok(text) => frontmatter::part(&text).approval,
+            Err(_) => Approval::none(),
+        }
     }
 }
 
