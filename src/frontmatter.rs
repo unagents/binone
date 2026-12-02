@@ -18,6 +18,16 @@ pub const APPROVED_WORD: &str = "approved";
 /// The item that holds the day of approval, `YYYY-MM-DD` (a day that exists).
 pub const APPROVED_AT_KEY: &str = "approved_at";
 
+/// The items of a request that binone manages in its frontmatter block
+/// (D1). Their names are kept here only (design Risk 5).
+pub const PROTOCOL_KEY: &str = "protocol";
+/// See [`PROTOCOL_KEY`].
+pub const PROJECT_KEY: &str = "project";
+/// See [`PROTOCOL_KEY`].
+pub const KIND_KEY: &str = "kind";
+/// See [`PROTOCOL_KEY`]; a list of strings.
+pub const TAGS_KEY: &str = "tags";
+
 /// The line that opens and closes a frontmatter block.
 const FENCE: &str = "---";
 
@@ -116,4 +126,181 @@ fn is_day(s: &str) -> bool {
         _ => return false,
     };
     (1..=days).contains(&d)
+}
+
+/// The managed items of a request (D1); an empty value is "not written".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Managed {
+    pub protocol: String,
+    pub project: String,
+    pub kind: String,
+    pub tags: Vec<String>,
+}
+
+/// A request's text cut at its frontmatter block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestText {
+    /// The managed items read from the block; all empty when there is none.
+    pub managed: Managed,
+    /// The text after the block, unchanged; the whole text when it has no
+    /// block that reads as a YAML mapping.
+    pub body: String,
+}
+
+/// Read the managed items of a request's text (D1, D2 when reading). The
+/// block is found as [`part`] finds it; only a block that reads as a YAML
+/// mapping is cut off. Never fails.
+pub fn read_request(text: &str) -> RequestText {
+    let Some((block, rest)) = block_of(text) else {
+        return RequestText {
+            managed: Managed::default(),
+            body: text.to_string(),
+        };
+    };
+    match mapping_of(block) {
+        Some(items) => RequestText {
+            managed: managed_of(&items),
+            body: rest.to_string(),
+        },
+        None => RequestText {
+            managed: Managed::default(),
+            body: text.to_string(),
+        },
+    }
+}
+
+/// The block as a YAML mapping; `None` when it does not read as one.
+fn mapping_of(block: &str) -> Option<yaml_rust2::yaml::Hash> {
+    let docs = YamlLoader::load_from_str(block).ok()?;
+    match docs.into_iter().next() {
+        Some(Yaml::Hash(items)) => Some(items),
+        _ => None,
+    }
+}
+
+/// A scalar as the string it reads as; `None` for anything else.
+fn scalar_text(v: &Yaml) -> Option<String> {
+    match v {
+        Yaml::String(s) | Yaml::Real(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn managed_of(items: &yaml_rust2::yaml::Hash) -> Managed {
+    let get = |key: &str| items.get(&Yaml::String(key.into()));
+    let text = |key: &str| get(key).and_then(scalar_text).unwrap_or_default();
+    let tags = match get(TAGS_KEY) {
+        Some(Yaml::Array(vs)) => vs
+            .iter()
+            .filter_map(scalar_text)
+            .filter(|t| !t.is_empty())
+            .collect(),
+        Some(v) => scalar_text(v)
+            .filter(|t| !t.is_empty())
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    Managed {
+        protocol: text(PROTOCOL_KEY),
+        project: text(PROJECT_KEY),
+        kind: text(KIND_KEY),
+        tags,
+    }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+
+    fn tags(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn reads_the_four_items_and_leaves_the_body() {
+        let t = read_request(
+            "---\nprotocol: spec-driven\nproject: binone\nkind: feature\ntags: [ui, perf]\naliases: [x]\n---\n# Title\n\nbody\n",
+        );
+        assert_eq!(
+            t.managed,
+            Managed {
+                protocol: "spec-driven".into(),
+                project: "binone".into(),
+                kind: "feature".into(),
+                tags: tags(&["ui", "perf"]),
+            }
+        );
+        assert_eq!(t.body, "# Title\n\nbody\n");
+    }
+
+    #[test]
+    fn a_number_reads_as_its_text() {
+        let t = read_request("---\nproject: 2026\n---\nb");
+        assert_eq!(t.managed.project, "2026");
+    }
+
+    #[test]
+    fn one_string_is_one_tag() {
+        let t = read_request("---\ntags: ui\n---\nb");
+        assert_eq!(t.managed.tags, tags(&["ui"]));
+    }
+
+    #[test]
+    fn a_list_of_tags() {
+        let t = read_request("---\ntags:\n  - ui\n  - perf\n---\nb");
+        assert_eq!(t.managed.tags, tags(&["ui", "perf"]));
+    }
+
+    #[test]
+    fn missing_items_are_empty() {
+        let t = read_request("---\naliases: [x]\n---\nb");
+        assert_eq!(t.managed, Managed::default());
+        assert_eq!(t.body, "b");
+    }
+
+    #[test]
+    fn values_of_another_form_are_empty() {
+        let t = read_request("---\ntags: {a: 1}\nkind: [a]\nproject: {b: 2}\n---\nb");
+        assert_eq!(t.managed, Managed::default());
+        assert_eq!(t.body, "b");
+    }
+
+    #[test]
+    fn no_block_is_all_body() {
+        let text = "# Title\nkind: feature\n";
+        let t = read_request(text);
+        assert_eq!(t.managed, Managed::default());
+        assert_eq!(t.body, text);
+    }
+
+    #[test]
+    fn an_unclosed_block_is_all_body() {
+        let text = "---\nkind: feature\n# Title\n";
+        let t = read_request(text);
+        assert_eq!(t.managed, Managed::default());
+        assert_eq!(t.body, text);
+    }
+
+    #[test]
+    fn a_block_that_is_no_mapping_stays_in_the_body() {
+        for text in [
+            "---\nkind: [a\n---\nb",
+            "---\n- a\n- b\n---\nb",
+            "---\njust text\n---\nb",
+        ] {
+            let t = read_request(text);
+            assert_eq!(t.managed, Managed::default(), "{text:?}");
+            assert_eq!(t.body, text);
+        }
+    }
+
+    #[test]
+    fn other_items_are_not_read() {
+        let t = read_request("---\naliases: [a, b]\nkind: bug\n---\nb");
+        assert_eq!(t.managed.kind, "bug");
+        assert!(t.managed.tags.is_empty());
+    }
 }
