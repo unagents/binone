@@ -400,3 +400,8 @@ export function previewView(state: { pending: boolean; data: Pick<Artifact, "con
   if (typeof text === "string" && text.trim() !== "") return { kind: "content", text };
   return { kind: "failed", error: new Error("中身を読めませんでした（空の答えが返りました）") };
 }
+
+/** The words of a shown approval, one place for the frame and the card (the day as the server wrote it). */
+export function approvalText(approvedAt: string): string {
+  return `承認済み（承認日 ${approvedAt}）`;
+}
