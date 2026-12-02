@@ -76,8 +76,14 @@ endpoint offers the newer `list` (ignored by default):
 `BINONE_LIVE_OPENSPEC_ENDPOINT=http://<host>:<port>/mcp cargo test --test live_openspec -- --ignored --nocapture`.
 It prints the tool names, the counts and the items it could read, and says which tool / argument / item differs.
 If `list` returns 0 changes, `status` is not called and the last output line says `status は未確認`.
+With `BINONE_LIVE_OPENSPEC_STATUS_CHANGE=<change>` (a change that has a proposal.md) it also checks that `status` of
+that change says `done` for `proposal` (binone reads `done` as "the file is there"); without it, one line says that
+check is `NOT RUN`.
 Creating and changing is tested only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1`. With the newer form it creates one
-requirement, updates its title and checks that the requirement list shows it (the id is printed); with the 1.0.0 form
+requirement, updates its title and checks that the requirement list shows it (the id is printed), then creates the
+change `binone-live-test-<time>` and its proposal, whose text starts with a frontmatter block (`---` lines around YAML),
+and checks that `status` says `done` for `proposal` and that `show` returns the text as written, the block at its head
+(openspec-mcp accepts a frontmatter and gives it back); with the 1.0.0 form
 it creates the change `binone-live-test-<time>` with `new` and calls `status` on that name. There is no delete tool.
 If the endpoint lacks what a check needs, one line says `NOT RUN` and nothing is created.
 Without the endpoint variable the test panics instead of passing.
@@ -88,7 +94,8 @@ Environment variables of the live test:
 |---|---|
 | `BINONE_LIVE_OPENSPEC_ENDPOINT` | Streamable HTTP endpoint (required) |
 | `BINONE_LIVE_OPENSPEC_STORE` | store id passed to every call (default: `default`) |
-| `BINONE_LIVE_OPENSPEC_ALLOW_NEW` | `1` runs the create / update check (`new` on a 1.0.0 endpoint) |
+| `BINONE_LIVE_OPENSPEC_ALLOW_NEW` | `1` runs the create / update check (`new` on a 1.0.0 endpoint) and, on the newer form, the `status` and frontmatter checks of a change it creates |
+| `BINONE_LIVE_OPENSPEC_STATUS_CHANGE` | a change with a proposal.md; the read-only check asks its `status` and expects `done` for `proposal` (unset: `NOT RUN`) |
 
 Arguments binone sends to the 1.0.0 form (every tool takes `{store, args}`; `args` is what follows the CLI command):
 

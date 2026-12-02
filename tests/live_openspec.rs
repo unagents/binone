@@ -10,19 +10,28 @@
 //!   is empty, `status` is skipped: the last output line then says
 //!   `status は未確認`. When the endpoint offers the newer form of `list`
 //!   (input `artifact`), the requirement list (read only, no body) is read
-//!   too; when it does not, one line says that check was NOT RUN.
+//!   too; when it does not, one line says that check was NOT RUN. With
+//!   `BINONE_LIVE_OPENSPEC_STATUS_CHANGE=<change>` (a change that has a
+//!   proposal.md) it also checks that `status` of that change says `done` for
+//!   `proposal`; without it, one line says that check was NOT RUN.
 //! - `live_openspec_new`: runs only with `BINONE_LIVE_OPENSPEC_ALLOW_NEW=1`.
 //!   With the newer form (`create`, `change`, `update` offered) it creates one
 //!   requirement titled `binone-live-test-<unix time>`, updates its title, and
 //!   checks that the requirement list shows it with the new title; the id is
-//!   printed. With the 1.0.0 form (`new` offered) it creates one change named
+//!   printed. It then creates the change `binone-live-test-<unix time>` and
+//!   its proposal, whose text starts with a frontmatter block (`---` lines
+//!   around YAML), and checks that `status` says `done` for `proposal` and that
+//!   `show` returns the text as written, the block at its head (openspec-mcp
+//!   accepts a frontmatter and gives it back). With the 1.0.0 form (`new` offered) it creates one change named
 //!   `binone-live-test-<unix time>`, checks it shows up in the list, then calls
 //!   `status` on that name. There is no delete tool: the id / name is printed so
 //!   it can be removed by hand.
 //!
 //! Environment: `BINONE_LIVE_OPENSPEC_ENDPOINT` (required),
 //! `BINONE_LIVE_OPENSPEC_STORE` (store id; default `default`),
-//! `BINONE_LIVE_OPENSPEC_ALLOW_NEW` (`1` to run the `new` check).
+//! `BINONE_LIVE_OPENSPEC_ALLOW_NEW` (`1` to run the `new` check),
+//! `BINONE_LIVE_OPENSPEC_STATUS_CHANGE` (a change with a proposal.md, for the
+//! `status` check of the read-only test).
 //! Without a real openspec-mcp: `cargo run --example mock_openspec` prints an endpoint.
 //!
 //! A difference from what binone expects is printed as a sentence that names the
@@ -31,14 +40,26 @@
 #![allow(deprecated)] // `new_change`: the 1.0.0 form is still checked
 
 use binone::openspec::{
-    ChangeSummary, ListForm, NewRequirement, OpenSpecRemote, OpenspecError, RemoteConfig,
-    RequirementUpdate, ToolOutput, EXPECTED_TOOLS,
+    ChangeSummary, ListForm, NewArtifact, NewChange, NewRequirement, OpenSpecRemote, OpenspecError,
+    RemoteConfig, RequirementUpdate, ToolOutput, EXPECTED_TOOLS,
 };
 
 const STORE_VAR: &str = "BINONE_LIVE_OPENSPEC_STORE";
 
 const ENDPOINT_VAR: &str = "BINONE_LIVE_OPENSPEC_ENDPOINT";
 const ALLOW_NEW_VAR: &str = "BINONE_LIVE_OPENSPEC_ALLOW_NEW";
+/// A change whose `status` must say `done` for the artifact [`CHECKED_ARTIFACT`].
+const STATUS_CHANGE_VAR: &str = "BINONE_LIVE_OPENSPEC_STATUS_CHANGE";
+/// The artifact the `status` and frontmatter checks look at.
+const CHECKED_ARTIFACT: &str = "proposal";
+
+/// What `status` says for the artifact `artifact` of `s` (`None`: not in the answer).
+fn state_of<'a>(s: &'a binone::openspec::ChangeStatus, artifact: &str) -> Option<&'a str> {
+    s.artifacts
+        .iter()
+        .find(|a| a.id == artifact)
+        .map(|a| a.status.as_str())
+}
 
 /// The store the live calls use (as `remote` sets it).
 fn store_name() -> String {
@@ -171,6 +192,29 @@ async fn live_openspec_read_only() {
         }
     }
 
+    // `status` of a change known to have a proposal.md: the file is there, so `done`
+    match std::env::var(STATUS_CHANGE_VAR) {
+        Ok(change) if !change.is_empty() => {
+            let s = r
+                .status_of_change(&store_name(), &change)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("tool `status` of `{change}` ({STATUS_CHANGE_VAR}): the call failed: {e}")
+                });
+            match state_of(&s, CHECKED_ARTIFACT) {
+                Some("done") => println!(
+                    "status check: `{change}` has {CHECKED_ARTIFACT} `done` (its {CHECKED_ARTIFACT}.md is there)"
+                ),
+                other => problems.push(format!(
+                    "tool `status` of `{change}` ({STATUS_CHANGE_VAR}): {CHECKED_ARTIFACT} is {other:?}, binone reads `done` as \"the file is there\""
+                )),
+            }
+        }
+        _ => println!(
+            "status check of a change with a {CHECKED_ARTIFACT}.md: NOT RUN ({STATUS_CHANGE_VAR} is not set; nothing was checked)"
+        ),
+    }
+
     r.shutdown().await;
     for p in &problems {
         println!("MISMATCH: {p}");
@@ -208,6 +252,7 @@ async fn live_openspec_new() {
     if check.has_new_form() {
         new_form(&r, &name).await;
         show_by_id(&r, &name).await;
+        written_document(&r, &name).await;
     } else if check.has_legacy_new() {
         legacy_new(&r, &name).await;
     } else {
@@ -300,6 +345,68 @@ async fn show_by_id(r: &OpenSpecRemote, name: &str) {
         .unwrap_or_else(|| panic!("tool `show` by id {id} did not return it"));
     println!("show by id: id {id} read, body {:?}", d.body);
     assert_eq!(d.body.trim_end_matches('\n'), body);
+}
+
+/// A change `name` and its proposal are created; the proposal's text starts
+/// with a frontmatter block. `status` must then say `done` for `proposal`, and
+/// `show` must return the text as written, the block at its head.
+async fn written_document(r: &OpenSpecRemote, name: &str) {
+    let store = store_name();
+    let made = r
+        .create_change(&NewChange {
+            name: name.to_string(),
+            description: Some("made by binone's live test; safe to delete".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("tool `change` (name {name}): {e}"));
+    println!("create change: `{made}` (no delete tool: remove it by hand if wanted)");
+    let text = format!(
+        "---\nlive_check: binone\nmade_for: frontmatter\n---\n# {name}\n\nMade by binone's live test; safe to delete.\n"
+    );
+    let id = r
+        .create_artifact(&NewArtifact {
+            artifact: CHECKED_ARTIFACT.into(),
+            change: name.to_string(),
+            body: text.clone(),
+            capability: None,
+        })
+        .await
+        .unwrap_or_else(|e| {
+            panic!("tool `create` ({CHECKED_ARTIFACT} of `{name}`, text with a frontmatter block): {e}")
+        });
+    println!(
+        "create {CHECKED_ARTIFACT} of `{name}`: id {id}, its text starts with a frontmatter block"
+    );
+
+    let s = r
+        .status_of_change(&store, name)
+        .await
+        .unwrap_or_else(|e| panic!("tool `status` of `{name}`: {e}"));
+    let state = state_of(&s, CHECKED_ARTIFACT);
+    assert_eq!(
+        state,
+        Some("done"),
+        "tool `status` of `{name}` after its {CHECKED_ARTIFACT} was written: binone reads `done` as \"the file is there\""
+    );
+    println!("status check: `{name}` has {CHECKED_ARTIFACT} `done` after it was written");
+
+    let doc = r
+        .show_document_in(&store, name, CHECKED_ARTIFACT)
+        .await
+        .unwrap_or_else(|e| panic!("tool `show` ({CHECKED_ARTIFACT} of `{name}`): {e}"));
+    assert!(
+        doc.body.starts_with("---\n"),
+        "tool `show` ({CHECKED_ARTIFACT} of `{name}`) did not return the frontmatter block at its head: {:?}",
+        doc.body
+    );
+    assert_eq!(
+        doc.body, text,
+        "tool `show` ({CHECKED_ARTIFACT} of `{name}`) returned another text than the one written"
+    );
+    println!(
+        "frontmatter check: ok (`create` accepted a {CHECKED_ARTIFACT} with a frontmatter block, `show` returned it unchanged, the block at its head)"
+    );
 }
 
 /// The 1.0.0 form: a change is made with `new`, and shows up in the list and in `status`.
