@@ -1889,7 +1889,7 @@ async fn a_lost_sqlite_write_after_a_batch_reports_what_stayed_open() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_a_conflict() {
+async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_not_found() {
     let (m, s, dir) = with_mock_on_file();
     let (a, b) = (submit_ready(&s, "a").await, submit_ready(&s, "b").await);
     lose_row_on_open(&m, &dir, &b.id, &a.id);
