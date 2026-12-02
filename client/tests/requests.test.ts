@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   addTag,
+  approvalShown,
+  artifactArea,
   currentStep,
   describeBodyUnreadable,
   describeMissingSource,
@@ -16,7 +18,7 @@ import {
   submitProblems,
   toDraftInput,
 } from "../app/utils/requests";
-import type { Request, Step } from "../app/types/binone";
+import type { ArtifactEntry, Request, RequestDetail, Step } from "../app/types/binone";
 
 const request: Request = {
   id: "req_1",
@@ -159,12 +161,69 @@ describe("a missing source with a reason", () => {
 });
 
 describe("missingArtifactSources", () => {
-  it("keeps only the source that holds artifacts", () => {
+  it("keeps only the rows of the proposal, not every openspec row", () => {
     const sources = [
       { service: "bantou", kind: "external_unavailable", detail: "a" },
       { service: "open_spec", kind: "invalid_input", detail: "b" },
+      { item: "body", service: "open_spec", kind: "external_unavailable", detail: "c", reason: "unavailable" },
+      { item: "artifact", artifact: "proposal", service: "open_spec", kind: "external_unavailable", detail: "d", reason: "unavailable" },
     ] as const;
-    expect(missingArtifactSources([...sources]).map((s) => s.service)).toEqual(["open_spec"]);
+    expect(missingArtifactSources([...sources]).map((s) => s.detail)).toEqual(["d"]);
+    expect(missingArtifactSources([...sources].slice(0, 3))).toEqual([]);
     expect(missingArtifactSources([])).toEqual([]);
+  });
+});
+
+describe("artifactArea", () => {
+  const request = { change_ref: "c-1" } as RequestDetail["request"];
+  const row = { item: "artifact", artifact: "proposal", service: "open_spec", kind: "external_unavailable", detail: "down", reason: "unavailable" } as const;
+  const entry = (over: Partial<ArtifactEntry> = {}): ArtifactEntry => ({ name: "proposal", status: "done", present: true, approval: { state: "none" }, ...over });
+  const base = (over: Partial<RequestDetail> = {}) => ({ request, missing_sources: [], artifacts: [], ...over }) as Pick<RequestDetail, "request" | "missing_sources" | "artifacts">;
+
+  it("1: no artifacts in the answer is unreadable without a row, even with a row and a present proposal", () => {
+    expect(artifactArea({ request, missing_sources: [] })).toEqual({ kind: "unreadable", name: "proposal", source: null });
+    expect(artifactArea({ request, missing_sources: [row] }).kind).toBe("unreadable");
+    expect((artifactArea({ request, missing_sources: [row] }) as { source: unknown }).source).toBeNull();
+  });
+
+  it("2: the proposal's row is unreadable with the row as the source, over a present proposal", () => {
+    const area = artifactArea(base({ missing_sources: [row], artifacts: [entry()] }));
+    expect(area).toEqual({ kind: "unreadable", name: "proposal", source: row });
+  });
+
+  it("a row with the generic mark of another artifact is not the proposal's row", () => {
+    const other = { ...row, artifact: "other" };
+    expect(artifactArea(base({ missing_sources: [other], artifacts: [entry()] })).kind).toBe("present");
+    const body = { ...row, item: "body", artifact: undefined };
+    expect(artifactArea(base({ missing_sources: [body], artifacts: [entry()] })).kind).toBe("present");
+  });
+
+  it("3: a present proposal is present whatever the approval, without the status word", () => {
+    const area = artifactArea(base({ artifacts: [entry()] }));
+    expect(area).toEqual({ kind: "present", name: "proposal", approval: { shown: false } });
+    expect(JSON.stringify(area)).not.toContain("done");
+    expect(artifactArea(base({ request: { change_ref: null } as RequestDetail["request"], artifacts: [entry()] })).kind).toBe("present");
+  });
+
+  it("shows the approval only when approved with a day, as written", () => {
+    const approved = artifactArea(base({ artifacts: [entry({ approval: { state: "approved", approved_at: "2026-12-01" } })] }));
+    expect(approved).toEqual({ kind: "present", name: "proposal", approval: { shown: true, approvedAt: "2026-12-01" } });
+    expect(JSON.stringify(approved)).not.toContain("done");
+    const noDay = { state: "approved" } as unknown as ArtifactEntry["approval"];
+    expect(approvalShown(entry({ approval: noDay }))).toEqual({ shown: false });
+    expect(approvalShown(entry({ approval: { state: "none" } }))).toEqual({ shown: false });
+    expect(approvalShown({} as ArtifactEntry)).toEqual({ shown: false });
+  });
+
+  it("4: no change is unset", () => {
+    expect(artifactArea(base({ request: { change_ref: null } as RequestDetail["request"] })).kind).toBe("unset");
+    expect(artifactArea(base({ request: { change_ref: "" } as RequestDetail["request"] })).kind).toBe("unset");
+  });
+
+  it("5: otherwise absent, with the status word as it is, or none without the proposal", () => {
+    for (const status of ["ready", "blocked", "something_new"]) {
+      expect(artifactArea(base({ artifacts: [entry({ status, present: false })] }))).toEqual({ kind: "absent", name: "proposal", status });
+    }
+    expect(artifactArea(base())).toEqual({ kind: "absent", name: "proposal", status: null });
   });
 });

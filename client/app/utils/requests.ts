@@ -1,6 +1,6 @@
 // The request screens' pure parts: the draft form, what the list shows, what the status shows.
 // Nothing here talks to the server; the screens call these and the API separately.
-import type { DraftInput, HistoryEntry, LaneDef, MissingSource, Request, RequestDetail, ServerInfo, Step } from "~/types/binone";
+import type { Artifact, ArtifactEntry, DraftInput, HistoryEntry, LaneDef, MissingSource, Request, RequestDetail, ServerInfo, Step } from "~/types/binone";
 
 /** The editable fields of a draft, as the form holds them. */
 export interface DraftForm {
@@ -295,12 +295,57 @@ export function canEditDraft(detail: Pick<RequestDetail, "allowed_operations">):
   return detail.allowed_operations.includes("save_draft");
 }
 
+/** The artifact the artifact area of the status screen looks at (a value, not a name in the code). */
+export const AREA_ARTIFACT = "proposal";
+
+/** The generic mark of an artifact row in `missing_sources`; which artifact is in the row's `artifact`. */
+export const ARTIFACT_ITEM = "artifact";
+
 /**
- * The missing sources that hold artifacts. Artifacts live in openspec, so that is the one that
- * counts; when it is missing the artifact area must not read as "none yet".
+ * The rows of `missing_sources` for one artifact (by its name). Only those warn in the artifact area: a row of
+ * the body or of another item says nothing about the artifact.
  */
-export function missingArtifactSources(sources: readonly MissingSource[]): MissingSource[] {
-  return sources.filter((s) => s.service === "open_spec");
+export function missingArtifactSources(sources: readonly MissingSource[], name: string = AREA_ARTIFACT): MissingSource[] {
+  return sources.filter((s) => s.item === ARTIFACT_ITEM && s.artifact === name);
+}
+
+/** Whether the frame and the card show an approval: only with the state approved and a day, as written. */
+export type ApprovalShown = { shown: true; approvedAt: string } | { shown: false };
+
+export function approvalShown(entry: Pick<ArtifactEntry, "approval"> | null | undefined): ApprovalShown {
+  const approval = entry?.approval;
+  if (approval?.state === "approved" && typeof approval.approved_at === "string" && approval.approved_at !== "") {
+    return { shown: true, approvedAt: approval.approved_at };
+  }
+  return { shown: false };
+}
+
+/**
+ * What the artifact area shows for one artifact:
+ * - `present`: the file is there (frame and card), with whether an approval is shown. No status word.
+ * - `absent`: not there yet, with the status word as it is when openspec-mcp gave one.
+ * - `unset`: the request has no change.
+ * - `unreadable`: could not be read; `source` is the row of the artifact, or `null` when the server sent no
+ *   `artifacts` at all (a server older than that field).
+ */
+export type ArtifactArea =
+  | { kind: "present"; name: string; approval: ApprovalShown }
+  | { kind: "absent"; name: string; status: string | null }
+  | { kind: "unset"; name: string }
+  | { kind: "unreadable"; name: string; source: MissingSource | null };
+
+/** The artifact area by the reading order of D7: the first rule that holds wins. */
+export function artifactArea(
+  detail: Pick<RequestDetail, "request" | "missing_sources" | "artifacts">,
+  name: string = AREA_ARTIFACT,
+): ArtifactArea {
+  if (!Array.isArray(detail.artifacts)) return { kind: "unreadable", name, source: null };
+  const row = missingArtifactSources(detail.missing_sources ?? [], name)[0];
+  if (row) return { kind: "unreadable", name, source: row };
+  const entry = detail.artifacts.find((a) => a.name === name);
+  if (entry?.present) return { kind: "present", name, approval: approvalShown(entry) };
+  if (!detail.request.change_ref) return { kind: "unset", name };
+  return { kind: "absent", name, status: entry ? entry.status : null };
 }
 
 /**
