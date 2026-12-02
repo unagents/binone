@@ -296,6 +296,9 @@ pub struct CreateArgs {
     pub body: Option<String>,
     pub change: Option<String>,
     pub capability: Option<String>,
+    /// The schema (top level). A requirement belongs to no schema: giving it
+    /// for a requirement is an error.
+    pub schema: Option<String>,
     /// The items of a requirement (`title`, `body`, `status`, `change`).
     pub params: Option<serde_json::Value>,
 }
@@ -309,6 +312,7 @@ impl CreateArgs {
             ("body", self.body.is_some()),
             ("change", self.change.is_some()),
             ("capability", self.capability.is_some()),
+            ("schema", self.schema.is_some()),
             ("params", self.params.is_some()),
         ]
         .into_iter()
@@ -326,8 +330,10 @@ pub struct RequirementParams {
     pub body: Option<String>,
     pub status: Option<String>,
     pub change: Option<String>,
-    pub schema: Option<String>,
 }
+
+/// What openspec-mcp says when `schema` is given for a requirement.
+const NO_SCHEMA: &str = "A requirement belongs to no schema: giving `schema` for it is an error.";
 
 /// One `create` of a requirement the mock took in: its top-level items and `params`.
 #[derive(Debug, Clone, PartialEq)]
@@ -394,6 +400,9 @@ pub struct UpdateArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
     pub id: Option<String>,
+    /// The schema (top level). A requirement belongs to no schema: giving it
+    /// for a requirement is an error.
+    pub schema: Option<String>,
     /// The items to change (`status`, `change`, `title`, `body`).
     pub params: Option<serde_json::Value>,
 }
@@ -405,6 +414,7 @@ impl UpdateArgs {
             ("store", self.store.is_some()),
             ("artifact", self.artifact.is_some()),
             ("id", self.id.is_some()),
+            ("schema", self.schema.is_some()),
             ("params", self.params.is_some()),
         ]
         .into_iter()
@@ -722,13 +732,13 @@ impl MockV2 {
             if a.body.is_some() || a.change.is_some() || a.capability.is_some() {
                 return failed("a requirement takes its items in params".into());
             }
+            if a.schema.is_some() {
+                return failed(NO_SCHEMA.into());
+            }
             let p = match requirement_params(&a.params) {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            if p.schema.is_some() {
-                return failed("schema is not an item of a requirement".into());
-            }
             let title = match need(&p.title, "params.title") {
                 Ok(t) => t.to_string(),
                 Err(e) => return e,
@@ -838,6 +848,9 @@ impl MockV2 {
             Ok(i) => i.to_string(),
             Err(e) => return e,
         };
+        if a.schema.is_some() {
+            return failed(NO_SCHEMA.into());
+        }
         let inputs = a.given();
         let given: Vec<String> = match &a.params {
             Some(serde_json::Value::Object(m)) => m.keys().cloned().collect(),
@@ -847,9 +860,6 @@ impl MockV2 {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if p.schema.is_some() {
-            return failed("schema is not an item of a requirement".into());
-        }
         if p.status.is_none() && p.change.is_none() && p.title.is_none() && p.body.is_none() {
             return failed("params needs at least one of status, change, title, body".into());
         }

@@ -980,10 +980,10 @@ async fn a_peer_without_params_is_sent_no_write_and_every_request_stays() {
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
     assert!(!unsupported_missing(&e).is_empty());
     let batch = f.submit_requests_routed(&pairs(&[&a, &b])).await;
-    match &batch {
-        Ok(out) => assert!(!out.ok, "{out:?}"),
-        Err(e) => assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}"),
-    }
+    let e = batch.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert_eq!(e.extras().unwrap()["reason"], "unsupported_by_openspec_mcp");
+    assert!(!unsupported_missing(&e).is_empty(), "{e:?}");
     // nothing was sent and everything is as it was
     assert!(!flat.received.any("create"), "no create was sent");
     assert!(!flat.received.any("update"), "no update was sent");

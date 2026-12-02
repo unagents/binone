@@ -514,7 +514,9 @@ impl Service {
     /// (and the failed one, when its outcome is unknown) are returned to
     /// `draft`; items that could not be returned are in `unreverted`. The
     /// result is `ok: false` with the per-item codes `content_update_failed`,
-    /// `rolled_back`, `rollback_failed`, `not_attempted`.
+    /// `rolled_back`, `rollback_failed`, `not_attempted`. When the first
+    /// update stops before sending because openspec-mcp does not offer what
+    /// it needs, nothing was sent and the result is `Err(ContentUnsupported)`.
     pub async fn submit_requests_routed(
         &self,
         items: &[(RequestId, Version)],
@@ -563,6 +565,12 @@ impl Service {
             }
         }
         if let Some((k, e)) = failed {
+            // Nothing was sent yet and the update stopped before sending
+            // (openspec-mcp does not offer what it needs): as for one todo,
+            // the answer is that openspec-mcp cannot be used.
+            if done.is_empty() && matches!(e, OpenspecError::NotSupported { .. }) {
+                return Err(content_err(e, serde_json::Value::Null));
+            }
             return Ok(self
                 .undo_batch(items, &stores, &done, k, e, STATUS_OPEN)
                 .await);

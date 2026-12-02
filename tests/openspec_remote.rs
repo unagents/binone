@@ -1186,6 +1186,16 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
             "schema",
         ),
         (
+            "create",
+            json!({"store":"s","artifact":"requirement","schema":"x","params":{"title":"t","body":"b"}}),
+            "belongs to no schema",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"schema":"x","params":{"title":"y"}}),
+            "belongs to no schema",
+        ),
+        (
             "update",
             json!({"store":"s","artifact":"requirement","id":id,"params":{"status":""}}),
             "status, title and change must not be empty",
