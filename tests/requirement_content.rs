@@ -867,14 +867,14 @@ async fn a_document_in_a_store_other_than_the_default_is_read() {
 async fn an_input_item_the_peer_does_not_name_is_not_sent() {
     let m = Mockd::start(Form::Mid);
     let s = service(config_for(Some(&m.url)));
-    // create sends `status`, which this peer's `create` does not name
+    // create sends `params`, which this peer's `create` does not name
     let e = s.save_draft_routed(draft("t", "alpha")).await.unwrap_err();
     match &e {
         CoreError::ContentUnsupported { missing } => {
             assert!(
                 missing
                     .iter()
-                    .any(|x| x.contains("status") && x.contains("create")),
+                    .any(|x| x.contains("params") && x.contains("create")),
                 "{missing:?}"
             )
         }
@@ -1935,8 +1935,7 @@ async fn odd_create_peer(answer: &str) -> String {
     struct A {
         store: Option<String>,
         artifact: Option<String>,
-        title: Option<String>,
-        body: Option<String>,
+        params: Option<serde_json::Value>,
     }
     #[tool_router]
     impl Odd {

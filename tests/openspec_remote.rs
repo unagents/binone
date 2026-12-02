@@ -818,6 +818,26 @@ async fn k_v2_every_method_works_and_filter_matches() {
     assert!(first.updated_at.is_some());
     let second = all.iter().find(|x| x.id == id2).unwrap();
     assert_eq!(second.change.as_deref(), Some("add-auth"));
+    // the input: `store`, `artifact` and `params` on the top level, the items in `params`
+    {
+        let st = srv.state.lock().unwrap();
+        let calls = &st.create_calls;
+        assert_eq!(calls.len(), 2);
+        for c in calls {
+            assert_eq!(c.inputs, ["store", "artifact", "params"]);
+        }
+        assert_eq!(
+            calls[0].params,
+            serde_json::json!({"title": "Login", "body": "people log in"})
+        );
+        assert_eq!(
+            calls[1].params,
+            serde_json::json!({
+                "title": "Logout", "body": "people log out",
+                "status": "open", "change": "add-auth"
+            })
+        );
+    }
 
     // filter: match, no match, a key no item has, a key only some items have
     let ids = |v: Vec<binone::openspec::RequirementSummary>| {
@@ -972,7 +992,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
     // good calls first: so that "unknown id" etc. have something to differ from
     let (e, id) = call(
         "create",
-        json!({"store":"s","artifact":"requirement","title":"t","body":"b"}),
+        json!({"store":"s","artifact":"requirement","params":{"title":"t","body":"b"}}),
     )
     .await;
     assert!(!e);
@@ -1005,7 +1025,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "create",
-            json!({"artifact":"requirement","title":"t","body":"b"}),
+            json!({"artifact":"requirement","params":{"title":"t","body":"b"}}),
             "store",
         ),
         (
@@ -1015,13 +1035,23 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "create",
-            json!({"store":"s","artifact":"requirement","title":"t"}),
+            json!({"store":"s","artifact":"requirement","params":{"title":"t"}}),
             "body",
         ),
         (
             "create",
-            json!({"store":"s","artifact":"requirement","body":"b"}),
+            json!({"store":"s","artifact":"requirement","params":{"body":"b"}}),
             "title",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement"}),
+            "params",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","body":"b","params":{"title":"t","body":"b"}}),
+            "params",
         ),
         (
             "create",
@@ -1121,10 +1151,9 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
                 "store",
                 "artifact",
                 "body",
-                "title",
-                "status",
                 "change",
                 "capability",
+                "params",
             ],
         ),
         (
@@ -1210,7 +1239,7 @@ async fn l_v21_mock_has_show_by_id_and_v2_has_not() {
         // a draft with no change, and one with a change
         let (_, a) = call(
             "create",
-            json!({"store":"s","artifact":"requirement","title":"t","body":"b"}),
+            json!({"store":"s","artifact":"requirement","params":{"title":"t","body":"b"}}),
         )
         .await;
         let a = serde_json::from_str::<Value>(&a).unwrap()["id"]
@@ -1221,7 +1250,7 @@ async fn l_v21_mock_has_show_by_id_and_v2_has_not() {
         assert!(c.contains("c1"));
         let (_, b) = call(
             "create",
-            json!({"store":"s","artifact":"requirement","title":"u","body":"b2","change":"c1"}),
+            json!({"store":"s","artifact":"requirement","params":{"title":"u","body":"b2","change":"c1"}}),
         )
         .await;
         let b = serde_json::from_str::<Value>(&b).unwrap()["id"]

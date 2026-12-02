@@ -857,18 +857,22 @@ impl OpenSpecRemote {
         self.create_requirement_in(&self.cfg.store, r).await
     }
 
-    /// [`OpenSpecRemote::create_requirement`] in the store `store`.
+    /// [`OpenSpecRemote::create_requirement`] in the store `store`. `store` and
+    /// `artifact` go on the top level; `title`, `body` and the `status` and
+    /// `change` that have a value go in `params` (openspec-mcp 4.0.0).
     pub async fn create_requirement_in(
         &self,
         store: &str,
         r: &NewRequirement,
     ) -> std::result::Result<String, OpenspecError> {
+        let mut p = Args::new();
+        p.insert("title".into(), r.title.clone().into());
+        p.insert("body".into(), r.body.clone().into());
+        put(&mut p, "status", &r.status);
+        put(&mut p, "change", &r.change);
         let mut a = Args::new();
         a.insert("artifact".into(), "requirement".into());
-        a.insert("title".into(), r.title.clone().into());
-        a.insert("body".into(), r.body.clone().into());
-        put(&mut a, "status", &r.status);
-        put(&mut a, "change", &r.change);
+        a.insert("params".into(), Value::Object(p));
         self.state_call_in(store, "create", a).await
     }
 

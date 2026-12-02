@@ -287,16 +287,63 @@ pub struct ListArgsV2 {
     pub filter: Option<serde_json::Value>,
 }
 
-/// Input of `create`.
+/// Input of `create` (openspec-mcp 4.0.0): a requirement's items go in
+/// `params`; a schema artifact's (`body`, `change`, `capability`) on the top level.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CreateArgs {
     pub store: Option<String>,
     pub artifact: Option<String>,
     pub body: Option<String>,
-    pub title: Option<String>,
-    pub status: Option<String>,
     pub change: Option<String>,
     pub capability: Option<String>,
+    /// The items of a requirement (`title`, `body`, `status`, `change`).
+    pub params: Option<serde_json::Value>,
+}
+
+impl CreateArgs {
+    /// The top-level items this input carried.
+    fn given(&self) -> Vec<String> {
+        [
+            ("store", self.store.is_some()),
+            ("artifact", self.artifact.is_some()),
+            ("body", self.body.is_some()),
+            ("change", self.change.is_some()),
+            ("capability", self.capability.is_some()),
+            ("params", self.params.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(k, _)| k.to_string())
+        .collect()
+    }
+}
+
+/// What `params` of a requirement can carry.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementParams {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<String>,
+    pub change: Option<String>,
+    pub schema: Option<String>,
+}
+
+/// One `create` of a requirement the mock took in: its top-level items and `params`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateCall {
+    pub inputs: Vec<String>,
+    pub params: serde_json::Value,
+}
+
+fn requirement_params(v: &Option<serde_json::Value>) -> Result<RequirementParams, CallToolResult> {
+    let Some(v) = v else {
+        return Err(failed("params is required for a requirement".into()));
+    };
+    if !v.is_object() {
+        return Err(failed("params must be an object".into()));
+    }
+    serde_json::from_value(v.clone()).map_err(|e| failed(format!("params: {e}")))
 }
 
 /// Input of `show`.
@@ -426,6 +473,8 @@ pub struct StateV2 {
     pub updates: Vec<UpdateCall>,
     /// Every `create` of a requirement that passed the input checks.
     pub creates: Vec<(String, String)>,
+    /// The input of every `create` of a requirement that passed the input checks.
+    pub create_calls: Vec<CreateCall>,
     /// Called (outside the state lock) after each `update` that passed the input checks.
     pub on_update: UpdateHook,
     clock: i64,
@@ -642,13 +691,23 @@ impl MockV2 {
             Ok(x) => x.to_string(),
             Err(e) => return e,
         };
-        let Some(body) = a.body.clone() else {
-            return failed("body is required".into());
-        };
         if artifact == "requirement" {
-            let title = match need(&a.title, "title (for a requirement)") {
+            if a.body.is_some() || a.change.is_some() || a.capability.is_some() {
+                return failed("a requirement takes its items in params".into());
+            }
+            let p = match requirement_params(&a.params) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            if p.schema.is_some() {
+                return failed("schema is not an item of a requirement".into());
+            }
+            let title = match need(&p.title, "params.title") {
                 Ok(t) => t.to_string(),
                 Err(e) => return e,
+            };
+            let Some(body) = p.body.clone() else {
+                return failed("params.body is required".into());
             };
             if title == "hang" {
                 // request received, never answered
@@ -658,12 +717,16 @@ impl MockV2 {
             st.clock += 1;
             st.creates
                 .push((a.store.clone().unwrap_or_default(), title.clone()));
+            st.create_calls.push(CreateCall {
+                inputs: a.given(),
+                params: a.params.clone().unwrap_or_default(),
+            });
             let r = Requirement {
                 id: uuid::Uuid::new_v4().to_string(),
                 store: a.store.clone().unwrap_or_default(),
                 title,
-                status: a.status.clone().unwrap_or_else(|| "draft".into()),
-                change: a.change.clone(),
+                status: p.status.clone().unwrap_or_else(|| "draft".into()),
+                change: p.change.clone(),
                 body: with_newline(body),
                 updated_at: 1_700_000_000_000 + st.clock,
             };
@@ -671,6 +734,12 @@ impl MockV2 {
             st.requirements.push(r);
             return id_text(&id);
         }
+        if a.params.is_some() {
+            return failed("a schema artifact takes no params".into());
+        }
+        let Some(body) = a.body.clone() else {
+            return failed("body is required".into());
+        };
         let change = match need(&a.change, "change (for a schema artifact)") {
             Ok(c) => c.to_string(),
             Err(e) => return e,
