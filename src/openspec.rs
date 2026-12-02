@@ -24,8 +24,8 @@
 //!   offered, or that would send an item the tool's schema does not name
 //!   (a tool whose schema names no item is not judged), is not sent: it
 //!   fails with [`OpenspecError::NotSupported`] (kind `unsupported_by_openspec_mcp`) that names what is missing.
-//! - `show` (requirement, proposal, specs) is read the same way: not sent when
-//!   it is not offered.
+//! - `show` (requirement, proposal, specs) and the `status` of one change are
+//!   read the same way: not sent when the tool is not offered.
 //! - A connection is made when a call needs it and dropped when a call shows it
 //!   is broken; the next call connects again. There is no reconnect loop.
 //! - Every connect and every call has a time limit.
@@ -775,12 +775,23 @@ impl OpenSpecRemote {
         self.call("status", args).await
     }
 
-    /// `status` of one change, as JSON: `["--change", <name>, "--json"]`.
+    /// `status` of one change of the store `store`, read into binone's type:
+    /// `{store, args: ["--change", <name>, "--json"]}`. Like `show`, it is not
+    /// sent when the endpoint offers no `status` (or one whose input lacks an
+    /// item this sends): [`OpenspecError::NotSupported`]. An answer that does
+    /// not fit [`ChangeStatus`] is [`OpenspecError::BadAnswer`].
     pub async fn status_of_change(
         &self,
+        store: &str,
         change: &str,
-    ) -> std::result::Result<ToolOutput, OpenspecError> {
-        self.call("status", &status_args(change)).await
+    ) -> std::result::Result<ChangeStatus, OpenspecError> {
+        let mut a = Args::new();
+        a.insert("args".into(), json!(status_args(change)));
+        let text = self.read_call_in(store, "status", a).await?;
+        parse_change_status(&text).map_err(|detail| OpenspecError::BadAnswer {
+            tool: "status",
+            detail,
+        })
     }
 
     /// Requirements of the store (no body). `filter` keeps the items whose
@@ -1116,8 +1127,8 @@ impl OpenSpecRemote {
         }
     }
 
-    /// A reading tool of the newer form (`show`): check it is offered and
-    /// names the items sent, send, return the answer text.
+    /// A reading tool checked before it is sent (`show`, `status`): check it
+    /// is offered and names the items sent, send, return the answer text.
     async fn read_call_in(
         &self,
         store: &str,

@@ -31,8 +31,8 @@
 #![allow(deprecated)] // `new_change`: the 1.0.0 form is still checked
 
 use binone::openspec::{
-    parse_change_status, ChangeSummary, ListForm, NewRequirement, OpenSpecRemote, OpenspecError,
-    RemoteConfig, RequirementUpdate, ToolOutput, EXPECTED_TOOLS,
+    ChangeSummary, ListForm, NewRequirement, OpenSpecRemote, OpenspecError, RemoteConfig,
+    RequirementUpdate, ToolOutput, EXPECTED_TOOLS,
 };
 
 const STORE_VAR: &str = "BINONE_LIVE_OPENSPEC_STORE";
@@ -147,14 +147,7 @@ async fn live_openspec_read_only() {
         None => println!("status: skipped (list returned 0 changes, nothing to ask about)"),
         Some(first) => {
             let args = ["--change", *first, "--json"];
-            let out = must("status", &args, r.status_of_change(first).await);
-            if !out.stderr.is_empty() {
-                println!(
-                    "status stderr (not read as the answer): {}",
-                    out.stderr.trim()
-                );
-            }
-            match parse_change_status(&out.text) {
+            match r.status_of_change(&store_name(), first).await {
                 Ok(s) => {
                     status_checked = true;
                     println!(
@@ -168,7 +161,12 @@ async fn live_openspec_read_only() {
                             .join(", ")
                     )
                 }
-                Err(e) => problems.push(format!("tool `status`, args {args:?}: {e}")),
+                Err(OpenspecError::BadAnswer { detail, .. }) => {
+                    problems.push(format!("tool `status`, args {args:?}: {detail}"))
+                }
+                Err(e) => panic!(
+                    "tool `status` with args {args:?}: the call failed, binone expected an answer: {e}"
+                ),
             }
         }
     }
@@ -328,8 +326,9 @@ async fn legacy_new(r: &OpenSpecRemote, name: &str) {
 
     // status on the change just made, read into binone's type
     let args = ["--change", name, "--json"];
-    let out = must("status", &args, r.status_of_change(name).await);
-    let s = parse_change_status(&out.text)
+    let s = r
+        .status_of_change(&store_name(), name)
+        .await
         .unwrap_or_else(|e| panic!("tool `status`, args {args:?}: {e}"));
     println!(
         "status of `{name}`: changeName={} isComplete={:?} artifacts=[{}]",

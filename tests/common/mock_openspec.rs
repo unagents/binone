@@ -380,6 +380,8 @@ pub struct StateV2 {
     pub status_unreadable: bool,
     /// Ids of artifacts `status` leaves out of its answer.
     pub status_omit: Vec<String>,
+    /// The `store` of every `status` received, in order.
+    pub status_stores: Vec<String>,
     /// `show` is received and never answered.
     pub show_hang: bool,
     /// Be 2.1.0: `show` takes `id` (required: `store`, `artifact`) and the
@@ -886,7 +888,8 @@ impl MockV2 {
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let (names, written, omit, refused, unreadable) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.status_stores.push(a.store.clone());
             let names: Vec<String> = st.changes.iter().map(|(n, _)| n.clone()).collect();
             let written: Vec<(String, String)> = st
                 .docs

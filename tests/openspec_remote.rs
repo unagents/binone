@@ -208,6 +208,9 @@ impl Drop for Server {
     }
 }
 
+/// The store of the configuration (its default).
+const STORE: &str = "default";
+
 fn cfg(url: &str) -> RemoteConfig {
     let mut c = RemoteConfig::new(url);
     c.connect_timeout = Duration::from_secs(3);
@@ -259,9 +262,10 @@ async fn a_list_new_status_go_through_the_endpoint() {
         .collect();
     assert_eq!(names, ["c1"]);
     // status: `--change <name> --json`; stdout alone is JSON, stderr text must not break it
-    let st = r.status_of_change("c1").await.unwrap();
-    assert!(!st.stderr.is_empty());
-    let st = parse_change_status(&st.text).unwrap();
+    let raw = r.status_of(&["--change", "c1", "--json"]).await.unwrap();
+    assert!(!raw.stderr.is_empty());
+    let st = r.status_of_change(STORE, "c1").await.unwrap();
+    assert_eq!(st, parse_change_status(&raw.text).unwrap());
     assert_eq!(st.change_name, "c1");
     assert_eq!(st.is_complete, Some(false));
     assert_eq!(st.artifacts[0].id, "proposal");
@@ -281,7 +285,7 @@ async fn a_list_new_status_go_through_the_endpoint() {
         }
         other => panic!("{other:?}"),
     }
-    match r.status_of_change("nope").await {
+    match r.status_of_change(STORE, "nope").await {
         Err(OpenspecError::ToolFailed(m)) => assert!(m.contains("not found"), "{m}"),
         other => panic!("{other:?}"),
     }
@@ -370,7 +374,7 @@ async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
     let live = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
     assert!(text(live.list(&[]).await).starts_with("store="));
     let l2 = live.clone();
-    let pending = tokio::spawn(async move { l2.status_of_change("hang").await });
+    let pending = tokio::spawn(async move { l2.status_of_change(STORE, "hang").await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     srv.stop();
     let started = Instant::now();
@@ -422,7 +426,7 @@ async fn e_no_answer_is_a_timeout_and_the_next_call_works() {
     c.call_timeout = Duration::from_millis(500);
     let r = OpenSpecRemote::new(c);
     let started = Instant::now();
-    match r.status_of_change("hang").await {
+    match r.status_of_change(STORE, "hang").await {
         Err(OpenspecError::Timeout { tool, .. }) => assert_eq!(tool, "status"),
         other => panic!("{other:?}"),
     }
@@ -521,7 +525,7 @@ async fn e6_list_and_status_cut_are_unavailable() {
     let r = Arc::new(OpenSpecRemote::new(cfg(&srv.url())));
     assert!(text(r.list(&[]).await).starts_with("store="));
     let r2 = r.clone();
-    let pending = tokio::spawn(async move { r2.status_of_change("hang").await });
+    let pending = tokio::spawn(async move { r2.status_of_change(STORE, "hang").await });
     srv.received.wait_for("status:hang").await;
     srv.stop();
     let err = pending.await.unwrap().unwrap_err();
@@ -1655,12 +1659,9 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
     })
     .await
     .unwrap();
-    async fn read(r: &OpenSpecRemote) -> binone::openspec::ChangeStatus {
-        parse_change_status(&r.status_of_change("c1").await.unwrap().text).unwrap()
-    }
     // no document yet: ready
     assert_eq!(
-        status_word(&read(&here).await, KIND).as_deref(),
+        status_word(&here.status_of_change("here", "c1").await.unwrap(), KIND).as_deref(),
         Some("ready")
     );
     here.create_artifact(&NewArtifact {
@@ -1673,12 +1674,12 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
     .unwrap();
     // the document is there: done
     assert_eq!(
-        status_word(&read(&here).await, KIND).as_deref(),
+        status_word(&here.status_of_change("here", "c1").await.unwrap(), KIND).as_deref(),
         Some("done")
     );
     // the same change asked in a store that has no such document: not done
     assert_eq!(
-        status_word(&read(&other).await, KIND).as_deref(),
+        status_word(&other.status_of_change("other", "c1").await.unwrap(), KIND).as_deref(),
         Some("ready")
     );
 }
@@ -1793,4 +1794,55 @@ async fn s_v2_status_failures_can_be_switched_on() {
         raw.tool_names().await,
         ["change", "create", "list", "show", "update"]
     );
+}
+
+/// The `status` of one change is read in the store it is given, and is
+/// checked before it is sent, like `show`.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_status_is_read_in_the_given_store_and_its_failures_are_told_apart() {
+    let srv = Server::start_form(0, Form::V2);
+    let r = OpenSpecRemote::new(cfg(&srv.url()));
+    r.create_change(&NewChange {
+        name: "c1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // the store given is the store sent (not the one of the configuration)
+    let st = r.status_of_change("elsewhere", "c1").await.unwrap();
+    assert_eq!(st.change_name, "c1");
+    r.status_of_change(STORE, "c1").await.unwrap();
+    assert_eq!(
+        srv.state.lock().unwrap().status_stores,
+        ["elsewhere", STORE]
+    );
+
+    // refused: the other side's failure, with its text
+    srv.state.lock().unwrap().status_refused = true;
+    assert_eq!(
+        tool_failed(r.status_of_change(STORE, "c1").await.unwrap_err()),
+        mock_openspec::STATUS_REFUSED
+    );
+    srv.state.lock().unwrap().status_refused = false;
+
+    // an answer that cannot be read: not "unknown", not "unavailable"
+    srv.state.lock().unwrap().status_unreadable = true;
+    match r.status_of_change(STORE, "c1").await.unwrap_err() {
+        e @ OpenspecError::BadAnswer { tool: "status", .. } => {
+            assert_eq!(e.kind(), "external_bad_answer")
+        }
+        other => panic!("{other:?}"),
+    }
+    srv.state.lock().unwrap().status_unreadable = false;
+    assert_eq!(srv.received.tags("status").len(), 4);
+
+    // a peer that offers no `status`: nothing is sent
+    let mut initial = StateV2::default();
+    initial.hide_status = true;
+    let hidden = Server::start_with(0, Form::V2, initial);
+    let r = OpenSpecRemote::new(cfg(&hidden.url()));
+    let m = not_supported_text(r.status_of_change(STORE, "c1").await.unwrap_err());
+    assert!(m.contains("tool `status`"), "{m}");
+    assert!(hidden.calls().is_empty(), "{:?}", hidden.calls());
+    assert!(!hidden.received.any("status"));
 }

@@ -55,7 +55,8 @@ the endpoint is a setting of the installation (`[openspec]` in `binone.example.t
   | `create_artifact` | `create` `{artifact:<proposal, specs, ..>, change, body, capability?}` | document id |
   | `create_change` | `change` `{name, description?, goal?, schema?}` | change name |
   | `update_requirement(id, ..)` | `update` `{artifact:"requirement", id, status?, change?, title?, body?}` (only given items are sent) | document id |
-  | `status_of_change` / `status_of` | `status` `{args}` | CLI stdout / stderr |
+  | `status_of_change(store, change)` | `status` `{store, args:["--change", <name>, "--json"]}`; like `show`, not sent when the endpoint offers no `status` (or one whose input lacks an item) | `ChangeStatus` (`changeName`, `isComplete`, `artifacts[{id, status}]`); an answer that does not fit is an error |
+  | `status_of` | `status` `{args}` (the store of the configuration) | CLI stdout / stderr |
   | `new_change` (deprecated) | `new` `{args}` | CLI stdout / stderr; works only while the endpoint offers `new`; will be removed |
 
   An operation whose tool or input the endpoint does not offer is not sent. It fails with an error that reads
@@ -95,7 +96,7 @@ Arguments binone sends to the 1.0.0 form (every tool takes `{store, args}`; `arg
 - `new`: `[<name>, "--description", "..."]` (after `openspec new change`)
 
 `status` takes `{store, args}` in both forms: `["--change", <name>, "--json"]`
-(`OpenSpecRemote::status_of_change`); a positional name fails.
+(`OpenSpecRemote::status_of_change`, which takes the store to read in); a positional name fails.
 
 openspec-mcp returns the CLI's stdout as one text content and, if the CLI printed on stderr, a further
 content starting with `stderr:`. `isError: true` is a CLI failure; its text (stderr included) goes into the error.
