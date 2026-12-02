@@ -868,7 +868,7 @@ impl Service {
                     reason: None,
                     artifact: None,
                 });
-                return Listing::Unlistable;
+                return Listing::Unlistable(e);
             }
         };
         let Some(q) = found else {
@@ -977,14 +977,14 @@ impl Service {
 
 /// Whether a request kept as a requirement was found in the requirement list
 /// of its store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Listing {
     /// Listed: its title, state and change were read.
     Found,
     /// The list was read and the request is not in it.
     Absent,
-    /// The list could not be read.
-    Unlistable,
+    /// The list could not be read: the failure of the list.
+    Unlistable(CoreError),
 }
 
 /// Said when a requirement has no change and `show` reads by change only.

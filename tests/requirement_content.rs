@@ -3072,3 +3072,42 @@ async fn a_content_that_cannot_be_read_is_a_failure_not_an_empty_text() {
     let e = away.get_artifact(&r.id, "proposal").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_whose_list_cannot_be_read_is_the_failure_of_the_list() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    put_document(&m, "alpha", "add-auth", "## Why\n");
+    m.state.lock().unwrap().list_call_fails = true;
+    m.state.lock().unwrap().shows.clear();
+    let e = s.get_artifact(&id, "proposal").await.unwrap_err();
+    // the kind and reason of the list's own failure, with its cause
+    match &e {
+        CoreError::ExternalUnavailable { reason, detail, .. } => {
+            assert_eq!(*reason, binone::error::UnavailableReason::Refused, "{e:?}");
+            assert!(detail.contains("database is locked"), "{detail}");
+        }
+        _ => panic!("{e:?}"),
+    }
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert!(artifact_shows(&m).is_empty());
+    assert!(!m.received.any("status"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_of_a_request_not_in_the_list_is_not_found() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    put_document(&m, "alpha", "add-auth", "## Why\n");
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .retain(|q| q.id != id.as_str());
+    m.state.lock().unwrap().shows.clear();
+    let e = s.get_artifact(&id, "proposal").await.unwrap_err();
+    assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
+    assert!(e.to_string().contains("requirement の一覧に無い"), "{e}");
+    assert!(artifact_shows(&m).is_empty());
+}

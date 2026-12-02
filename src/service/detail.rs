@@ -7,7 +7,6 @@
 use super::requirement::Listing;
 use super::*;
 use crate::content::{store_for, ARTIFACT_ITEM};
-use crate::error::UnavailableReason;
 use crate::frontmatter;
 use crate::openspec::OpenspecError;
 
@@ -26,6 +25,8 @@ enum ChangeOf {
     Known { store: String, change: String },
     /// The change cannot be known: the row that says why.
     Unknown(MissingSource),
+    /// The requirement list cannot be read: the failure of the list.
+    Unlistable(CoreError),
 }
 
 /// Detail of the row when the requirement list cannot be read.
@@ -42,6 +43,11 @@ impl Service {
         match self.change_of(&detail, listing) {
             ChangeOf::Unset => {}
             ChangeOf::Unknown(row) => detail.missing_sources.push(row),
+            ChangeOf::Unlistable(_) => detail.missing_sources.push(artifact_row(
+                ErrorKind::ExternalUnavailable,
+                MissingReason::Unavailable,
+                UNLISTABLE_DETAIL.into(),
+            )),
             ChangeOf::Known { store, change } => match self.artifacts_of(&store, &change).await {
                 Ok(v) => detail.artifacts = v,
                 Err(row) => detail.missing_sources.push(row),
@@ -80,16 +86,8 @@ impl Service {
                     "依頼 {id} に change が結び付いていない"
                 )))
             }
-            ChangeOf::Unknown(row) => {
-                return Err(match row.kind {
-                    ErrorKind::NotFound => CoreError::NotFound(row.detail),
-                    _ => CoreError::ExternalUnavailable {
-                        service: ExternalService::OpenSpec,
-                        reason: UnavailableReason::ConnectionFailed,
-                        detail: row.detail,
-                    },
-                })
-            }
+            ChangeOf::Unknown(row) => return Err(CoreError::NotFound(row.detail)),
+            ChangeOf::Unlistable(e) => return Err(e),
         };
         let text = self
             .boundaries
@@ -110,13 +108,7 @@ impl Service {
         let change = detail.request.change_ref.clone().filter(|c| !c.is_empty());
         let store = match listing {
             None => store_for(&detail.request.project, &self.config.openspec.store),
-            Some((_, Listing::Unlistable)) => {
-                return ChangeOf::Unknown(artifact_row(
-                    ErrorKind::ExternalUnavailable,
-                    MissingReason::Unavailable,
-                    UNLISTABLE_DETAIL.into(),
-                ))
-            }
+            Some((_, Listing::Unlistable(e))) => return ChangeOf::Unlistable(e),
             Some((store, Listing::Absent)) => {
                 return ChangeOf::Unknown(artifact_row(
                     ErrorKind::NotFound,
