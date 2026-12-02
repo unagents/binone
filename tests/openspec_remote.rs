@@ -49,6 +49,8 @@ struct Server {
     accepted: Arc<std::sync::atomic::AtomicUsize>,
     /// Requests received by the tools.
     received: Received,
+    /// What the newer mock keeps (unused by the 1.0.0 form).
+    state: Arc<Mutex<StateV2>>,
     /// Names of every `tools/call` that reached the server (read from the HTTP
     /// request body, so a call to a tool the server does not have is counted too).
     calls: Arc<Mutex<Vec<String>>>,
@@ -60,6 +62,14 @@ impl Server {
     }
 
     fn start_form(port: u16, form: Form) -> Server {
+        Self::start_with(port, form, StateV2::default())
+    }
+
+    /// The newer mock, starting from `initial` (what is read when a session
+    /// is made must be set here).
+    fn start_with(port: u16, form: Form, initial: StateV2) -> Server {
+        let state = Arc::new(Mutex::new(initial));
+        let kept = state.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -108,8 +118,9 @@ impl Server {
                     )
                 }
                 Form::V2 | Form::V21 => {
-                    let state = Arc::new(Mutex::new(StateV2::default()));
-                    state.lock().unwrap().show_by_id = form == Form::V21;
+                    if form == Form::V21 {
+                        state.lock().unwrap().show_by_id = true;
+                    }
                     axum::Router::new().nest_service(
                         "/mcp",
                         StreamableHttpService::<MockV2, LocalSessionManager>::new(
@@ -163,6 +174,7 @@ impl Server {
             seen,
             accepted,
             received,
+            state: kept,
             calls,
         }
     }
@@ -1613,4 +1625,60 @@ fn q_answers_of_the_new_tools_are_read() {
         detail: "x".into(),
     };
     assert_eq!(e.kind(), "external_bad_answer");
+}
+
+// ------------------------------------------------ `status` of the newer mock
+
+/// The status word the mock (or openspec-mcp) gives the artifact `artifact`.
+fn status_word(st: &binone::openspec::ChangeStatus, artifact: &str) -> Option<String> {
+    st.artifacts
+        .iter()
+        .find(|a| a.id == artifact)
+        .map(|a| a.status.clone())
+}
+
+/// As the real openspec-mcp: `status` says `done` for an artifact whose
+/// document the called store has, and `ready` when it has none. A document of
+/// another store does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
+    const KIND: &str = "proposal";
+    let srv = Server::start_form(0, Form::V2);
+    let mut here = cfg(&srv.url());
+    here.store = "here".into();
+    let mut other = cfg(&srv.url());
+    other.store = "other".into();
+    let (here, other) = (OpenSpecRemote::new(here), OpenSpecRemote::new(other));
+    here.create_change(&NewChange {
+        name: "c1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    async fn read(r: &OpenSpecRemote) -> binone::openspec::ChangeStatus {
+        parse_change_status(&r.status_of_change("c1").await.unwrap().text).unwrap()
+    }
+    // no document yet: ready
+    assert_eq!(
+        status_word(&read(&here).await, KIND).as_deref(),
+        Some("ready")
+    );
+    here.create_artifact(&NewArtifact {
+        artifact: KIND.into(),
+        change: "c1".into(),
+        body: "# Why\n".into(),
+        capability: None,
+    })
+    .await
+    .unwrap();
+    // the document is there: done
+    assert_eq!(
+        status_word(&read(&here).await, KIND).as_deref(),
+        Some("done")
+    );
+    // the same change asked in a store that has no such document: not done
+    assert_eq!(
+        status_word(&read(&other).await, KIND).as_deref(),
+        Some("ready")
+    );
 }

@@ -14,7 +14,9 @@
 //! 2.0.0: an `update` that changes nothing, or sets `status`, `title` or
 //! `change` to an empty text, fails; `show` of a change with no requirement
 //! fails; a created body comes back with a newline at its end; a `list` can
-//! fail as a call (not as `isError`) when [`StateV2::list_call_fails`] is set.
+//! fail as a call (not as `isError`) when [`StateV2::list_call_fails`] is set;
+//! `status` says `done` for an artifact whose document the called store has
+//! (the file is there) and `ready` otherwise.
 //!
 //! Shared by `tests/openspec_remote.rs` and `examples/mock_openspec.rs`.
 #![allow(dead_code)] // each user takes a part
@@ -182,12 +184,20 @@ impl Mock {
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let names = self.changes.lock().unwrap().clone();
-        status_result(&names, &self.received, a.args.unwrap_or_default()).await
+        status_result(&names, &[], &self.received, a.args.unwrap_or_default()).await
     }
 }
 
-/// `status` as the CLI does it, for the changes `names`.
-async fn status_result(names: &[String], received: &Received, args: Vec<String>) -> CallToolResult {
+/// `status` as the CLI does it, for the changes `names`. `written` holds the
+/// `(change, artifact)` of every document the called store has: an artifact
+/// with a document is `done` (only `proposal` is told so here; the mocks
+/// without documents pass none, so it stays `ready`).
+async fn status_result(
+    names: &[String],
+    written: &[(String, String)],
+    received: &Received,
+    args: Vec<String>,
+) -> CallToolResult {
     let mut change = None;
     let mut json = false;
     let mut i = 0;
@@ -217,13 +227,15 @@ async fn status_result(names: &[String], received: &Received, args: Vec<String>)
     }
     let progress = "- Loading change status...\n";
     if json {
+        let has = |artifact: &str| written.iter().any(|(c, a)| *c == name && a == artifact);
+        let first = if has("proposal") { "done" } else { "ready" };
         let v = serde_json::json!({
             "changeName": name,
             "schemaName": "spec-driven",
             "isComplete": false,
             "applyRequires": ["tasks"],
             "artifacts": [
-                {"id": "proposal", "outputPath": "proposal.md", "status": "ready"},
+                {"id": "proposal", "outputPath": "proposal.md", "status": first},
                 {"id": "design", "outputPath": "design.md", "status": "blocked"}
             ]
         });
@@ -845,17 +857,22 @@ impl MockV2 {
         }
     }
 
+    /// As the real one: an artifact whose document the called store has is
+    /// `done` (the file is there), else `ready`.
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        let names: Vec<String> = self
-            .state
-            .lock()
-            .unwrap()
-            .changes
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
-        status_result(&names, &self.received, a.args.unwrap_or_default()).await
+        let (names, written) = {
+            let st = self.state.lock().unwrap();
+            let names: Vec<String> = st.changes.iter().map(|(n, _)| n.clone()).collect();
+            let written: Vec<(String, String)> = st
+                .docs
+                .iter()
+                .filter(|d| d.store == a.store)
+                .map(|d| (d.change.clone(), d.artifact.clone()))
+                .collect();
+            (names, written)
+        };
+        status_result(&names, &written, &self.received, a.args.unwrap_or_default()).await
     }
 }
 
@@ -1058,7 +1075,7 @@ impl MockMid {
 
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        status_result(&[], &self.received, a.args.unwrap_or_default()).await
+        status_result(&[], &[], &self.received, a.args.unwrap_or_default()).await
     }
 }
 
