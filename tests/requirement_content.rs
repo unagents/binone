@@ -2989,3 +2989,86 @@ async fn a_show_answer_without_body_is_a_bad_answer_not_an_empty_text() {
         "{e:?}"
     );
 }
+
+/// The `show`s of artifact documents the mock received (those of the
+/// requirement itself left out).
+fn artifact_shows(m: &Mockd) -> Vec<(String, String)> {
+    m.state
+        .lock()
+        .unwrap()
+        .shows
+        .iter()
+        .filter(|(_, a)| a != "requirement")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_content_is_read_in_the_store_of_the_request_and_only_for_proposal() {
+    let (m, s) = with_mock(Form::V2);
+    // a request kept as a requirement in the store `alpha` (not the default one)
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    let block = frontmatter_data::approved_on("2026-12-01");
+    put_document(&m, "alpha", "add-auth", &format!("{block}## Why\n"));
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(a.content, "## Why\n");
+    assert_eq!(
+        artifact_shows(&m),
+        vec![("alpha".to_string(), "proposal".to_string())]
+    );
+    // rewritten: the next call reads the new text
+    put_document(&m, "alpha", "add-auth", &format!("{block}## Why not\n"));
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(a.content, "## Why not\n");
+    // a block that is not YAML is still cut off, and is no failure
+    put_document(
+        &m,
+        "alpha",
+        "add-auth",
+        &format!("{}## Why\n", frontmatter_data::not_yaml()),
+    );
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(a.content, "## Why\n");
+    // another name is an input error, and `show` is not sent
+    m.state.lock().unwrap().shows.clear();
+    for name in ["specs", "design", "tasks"] {
+        let e = s.get_artifact(&id, name).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:?}");
+    }
+    assert!(artifact_shows(&m).is_empty());
+    // a request with no change: not found, saying so, and `show` is not sent
+    let none = made(&s, "no change", "alpha").await;
+    let e = s.get_artifact(&none.id, "proposal").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
+    assert!(e.to_string().contains("change"), "{e}");
+    assert!(artifact_shows(&m).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_that_cannot_be_read_is_a_failure_not_an_empty_text() {
+    // `show` refused: the change has no document
+    let m = Mockd::start(Form::V2);
+    let (s, id) = sqlite_request_with_change(&m, "add-empty").await;
+    let e = s.get_artifact(&id, "proposal").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert!(e.to_string().contains("add-empty"), "{e}");
+    // openspec-mcp is not reached
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let plain = Service::new(
+        store.clone(),
+        Arc::new(config_for(None)),
+        Boundaries::unconnected(),
+    )
+    .unwrap();
+    let mut input = draft("away", "beta");
+    input.change_ref = Some("add-away".into());
+    let r = plain.save_draft_routed(input).await.unwrap();
+    let cfg = config_for(Some("http://127.0.0.1:1/mcp"));
+    let remote = binone::openspec::from_config(&cfg).unwrap();
+    let mut b = Boundaries::unconnected();
+    b.openspec = remote.clone();
+    b.requirements = remote;
+    let away = Service::new(store, Arc::new(cfg), b).unwrap();
+    let e = away.get_artifact(&r.id, "proposal").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+}
