@@ -354,7 +354,12 @@ async fn mcp_tools_share_the_service_with_graphql() {
     let v = gql(&s, &key, "{ requests { id lane } }", json!({})).await;
     assert_eq!(v["data"]["requests"][0]["id"], id.as_str());
 
-    // failure to read an external source is reported
+    // failure to read an external source is reported (for the request kept
+    // as a requirement, as the detail reads it)
+    mock.state
+        .lock()
+        .unwrap()
+        .put_requirement("p", &id, "t", "open", None, "# b");
     let (_, det) = m.call("get_request", json!({"id": id})).await;
     assert!(
         !det["missing_sources"].as_array().unwrap().is_empty(),
@@ -449,6 +454,13 @@ async fn graphql_covers_the_remaining_operations() {
             ..Default::default()
         })
         .unwrap();
+    // the detail reads the request from its requirement (D4); its body is
+    // read by its change, which openspec-mcp has
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.changes.push(("c".into(), "spec-driven".into()));
+        st.put_requirement("p", d.id.as_str(), "t", "draft", Some("c"), "");
+    }
     let v = gql(
         &s,
         &key,
@@ -760,6 +772,22 @@ async fn start_against(m: &MockServer) -> Server {
     start_with(&[], b).await
 }
 
+/// A request of project `alpha` with the change `change`, kept as a
+/// requirement of the store `alpha` in the mock (saved first in SQLite, which
+/// registers the project `alpha`, so that store is read).
+fn requirement_in_change(s: &Server, m: &MockServer, change: &str) -> String {
+    let id = request_in_change(s, change);
+    m.state.lock().unwrap().put_requirement(
+        "alpha",
+        &id,
+        &format!("about {change}"),
+        "draft",
+        Some(change),
+        "---\nproject: alpha\nkind: task\n---\nb",
+    );
+    id
+}
+
 /// A request of project `alpha` with the change `change` (kept in SQLite).
 fn request_in_change(s: &Server, change: &str) -> String {
     s.svc
@@ -806,9 +834,9 @@ async fn both_detail_entries_give_the_same_artifacts_and_rows() {
     let s = start_against(&m).await;
     let key = get_key(&s).await;
     let mut mcp = Mcp::open(&s, &key).await;
-    let approved = request_in_change(&s, "add-auth");
+    let approved = requirement_in_change(&s, &m, "add-auth");
     // a change openspec-mcp does not have: status refuses it
-    let refused = request_in_change(&s, "no-such-change");
+    let refused = requirement_in_change(&s, &m, "no-such-change");
 
     for id in [&approved, &refused] {
         let v = gql(
@@ -872,7 +900,9 @@ async fn other_entries_ask_neither_status_nor_show() {
     // saving a draft asks neither status nor show either
     assert!(v["data"]["saveDraft"]["id"].is_string(), "{v}");
     assert_eq!(m.calls(), (0, 0));
-    // the detail does ask
+    // the detail does ask, for a request kept as a requirement
+    let id = requirement_in_change(&s, &m, "add-auth");
+    let before = m.calls();
     gql(
         &s,
         &key,
@@ -880,7 +910,7 @@ async fn other_entries_ask_neither_status_nor_show() {
         json!({"i": id}),
     )
     .await;
-    assert_eq!(m.calls().0, 1);
+    assert_eq!(m.calls().0, before.0 + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -905,7 +935,7 @@ async fn both_content_entries_give_the_text_after_the_frontmatter_without_a_vers
     let s = start_against(&m).await;
     let key = get_key(&s).await;
     let mut mcp = Mcp::open(&s, &key).await;
-    let id = request_in_change(&s, "add-auth");
+    let id = requirement_in_change(&s, &m, "add-auth");
     let v = gql(
         &s,
         &key,

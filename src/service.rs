@@ -836,21 +836,22 @@ impl Service {
         &self,
         id: &RequestId,
     ) -> Result<(RequestDetail, Option<(String, requirement::Listing)>)> {
-        let request = self.load(id)?;
+        // The request is read from its requirement (D4); binone's rows keyed
+        // by the request's id (steps, waits, intakes, notes) are added as
+        // they are. The history is bantou's only: no row of binone's record
+        // of operations.
+        let read = if self.boundaries.requirements.configured() {
+            self.read_located(id).await
+        } else {
+            Err(CoreError::not_connected(ExternalService::OpenSpec))
+        };
+        // A request that is not there is not found; one that cannot be drawn
+        // is answered with what binone keeps and the rows of what was not read.
+        if let Err(e @ CoreError::NotFound(_)) = read {
+            return Err(e);
+        }
         let waits = self.store.waits(id)?;
-        let mut history: Vec<HistoryEntry> = self
-            .store
-            .actions(id)?
-            .into_iter()
-            .map(|a| HistoryEntry {
-                source: "binone".into(),
-                at_ms: a.at_ms,
-                summary: match a.detail {
-                    Some(d) => format!("{}: {d}", a.kind.as_str()),
-                    None => a.kind.as_str().to_string(),
-                },
-            })
-            .collect();
+        let mut history: Vec<HistoryEntry> = Vec::new();
         let mut missing = Vec::new();
         match self.boundaries.bantou.history(id).await {
             Ok(v) => history.extend(v.into_iter().map(|e| HistoryEntry {
@@ -861,9 +862,22 @@ impl Service {
             Err(e) => missing.push(missing_source(ExternalService::Bantou, &e)),
         }
         history.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
-        let content_store = self.store.content_store(id)?;
-        let mut detail = RequestDetail {
-            lane: Some(request.lane.clone()),
+        let (request, lane, listing) = match read {
+            Ok((store, request, reason)) => {
+                if let Some(reason) = reason {
+                    missing.push(requirement::body_row(id, reason));
+                }
+                let lane = Some(request.lane.clone());
+                (request, lane, Some((store, requirement::Listing::Found)))
+            }
+            Err(e) => {
+                missing.extend(requirement::undrawn_rows(&e));
+                let listing = Some((String::new(), requirement::Listing::Unlistable(e)));
+                (requirement::undrawn_request(id), None, listing)
+            }
+        };
+        let detail = RequestDetail {
+            lane,
             steps: self.store.steps(id)?,
             allowed_operations: allowed_operations(&request, &waits),
             waits,
@@ -871,20 +885,9 @@ impl Service {
             external_notes: self.store.external_notes(id)?,
             history,
             missing_sources: missing,
-            content: ContentBackend::Sqlite,
+            content: ContentBackend::Requirement,
             artifacts: Vec::new(),
             request,
-        };
-        if !self.boundaries.requirements.configured() {
-            self.mark_undrawable(&mut detail);
-            return Ok((detail, None));
-        }
-        let listing = match content_store {
-            Some(store) => {
-                let l = self.apply_requirement_content(&mut detail, &store).await;
-                Some((store, l))
-            }
-            None => None,
         };
         Ok((detail, listing))
     }

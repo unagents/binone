@@ -181,7 +181,9 @@ async fn unconnected_boundaries_and_scheduler() {
         .missing_sources
         .iter()
         .all(|m| m.kind == ErrorKind::ExternalUnavailable));
-    assert_eq!(detail.history.len(), 1); // only binone's own "register"
+    // the history is bantou's only: binone's own record of operations is not in it
+    assert!(detail.history.iter().all(|h| h.source != "binone"));
+    assert!(detail.history.is_empty());
 
     // scheduler: three cycles leave todo untouched, draft untouched, one record
     let sched = Scheduler::new(s.clone(), Duration::from_secs(60));

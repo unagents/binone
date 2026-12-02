@@ -717,7 +717,8 @@ async fn one_request_has_no_body_and_says_so() {
     let d = s.get_request(&a.id).await.unwrap();
     assert_eq!(d.content, ContentBackend::Requirement);
     assert_eq!(d.request.title, "mine");
-    assert_eq!(d.request.project, "alpha");
+    // the managed items are read from the body, which could not be read (D4)
+    assert_eq!(d.request.project, "");
     assert!(d.request.body_missing);
     assert_eq!(d.request.lane.as_str(), Lane::DRAFT);
     let src = d
@@ -1208,8 +1209,8 @@ async fn by_id_the_reasons_a_body_cannot_be_read_are_kept() {
         .unwrap()
         .requirements
         .retain(|q| q.id != r.id.as_str());
-    let d = s.get_request(&r.id).await.unwrap();
-    assert_eq!(body_source(&d).unwrap().reason, Some(R::NotFound));
+    let e = s.get_request(&r.id).await.unwrap_err();
+    assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
     // no answer
     let (m, s) = with_mock_21();
     let r = made(&s, "mine", "alpha").await;
@@ -1940,6 +1941,7 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() 
         })
         .unwrap();
     let (id, v) = (r.id.as_str().to_string(), r.version.0);
+    let kept = s.store().clone();
     let h = serve(s).await;
     let k = key(&h).await;
     let mut mcp = Mcp::open(&h, &k).await;
@@ -1967,11 +1969,12 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() 
         (r["title"].as_str(), r["body"].as_str()),
         (Some("T"), Some("BODY"))
     );
-    // what is stored (GraphQL `request` reads requirements only, D4)
-    let (_, d) = mcp.call("get_request", json!({"id": id})).await;
-    assert_eq!(d["request"]["title"], "T");
-    assert_eq!(d["request"]["body"], "BODY");
-    assert_eq!(d["request"]["tags"], json!(["y"]));
+    // what is stored (GraphQL `request` and MCP `get_request` read
+    // requirements only, D4): the row kept in SQLite
+    let d = kept.get_request(&RequestId::new(&id)).unwrap().unwrap();
+    assert_eq!(d.title, "T");
+    assert_eq!(d.body, "BODY");
+    assert_eq!(d.tags, vec!["y".to_string()]);
 }
 
 // ------------------------------------------------ input items are checked
@@ -2836,8 +2839,18 @@ async fn a_request_kept_in_sqlite_is_read_in_the_store_of_its_project() {
     let s = Service::new(store, Arc::new(cfg), b).unwrap();
     put_change(&m, "add-old");
     put_document(&m, "beta", "add-old", "## Why\n");
+    // the detail reads the request from its requirement (D4), in the store of
+    // its project
+    m.state.lock().unwrap().put_requirement(
+        "beta",
+        old.id.as_str(),
+        "old",
+        "draft",
+        Some("add-old"),
+        "",
+    );
     let d = s.request_detail(&old.id).await.unwrap();
-    assert_eq!(d.content, ContentBackend::Sqlite);
+    assert_eq!(d.content, ContentBackend::Requirement);
     assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
     assert_eq!(m.state.lock().unwrap().status_stores, vec!["beta"]);
 }
@@ -2853,18 +2866,20 @@ fn the_one_row(d: &binone::service::RequestDetail) -> (String, String) {
     // what binone keeps (lane, steps, history) is in the answer; without an
     // endpoint the request cannot be drawn, so there is no lane and the rows
     // of the title, status and change and of the body say so (D4)
-    if d.missing_sources.iter().any(|m| {
-        m.item.as_deref() == Some(binone::content::LIST_ITEMS) && m.detail.contains("not_connected")
-    }) {
-        assert_eq!(d.lane, None);
-        assert!(d
-            .missing_sources
-            .iter()
-            .any(|m| m.item.as_deref() == Some(binone::content::BODY_ITEM)
-                && m.detail.contains("not_connected")));
+    if d.lane.is_none() {
+        for item in [binone::content::LIST_ITEMS, binone::content::BODY_ITEM] {
+            assert!(
+                d.missing_sources
+                    .iter()
+                    .any(|m| m.item.as_deref() == Some(item)
+                        && m.kind == binone::error::ErrorKind::ExternalUnavailable),
+                "{item}: {:?}",
+                d.missing_sources
+            );
+        }
     } else {
         assert_eq!(d.lane.as_ref(), Some(&d.request.lane));
-        assert!(!d.lane.as_ref().unwrap().as_str().is_empty());
+        assert!(!d.request.lane.as_str().is_empty());
     }
     let v = serde_json::to_value(d).unwrap();
     assert!(v["steps"].is_array() && v["history"].is_array(), "{v}");
@@ -2898,11 +2913,10 @@ async fn a_request_not_in_the_list_gives_an_unreadable_row() {
         .unwrap()
         .requirements
         .retain(|q| q.id != id.as_str());
-    let d = s.request_detail(&id).await.unwrap();
-    let (reason, detail) = the_one_row(&d);
-    assert_eq!(reason, "unreadable");
-    assert!(detail.contains("requirement の一覧に無い"), "{detail}");
-    assert!(detail.contains(id.as_str()), "{detail}");
+    // a request not in any list is not found, as `request` (D4)
+    let e = s.request_detail(&id).await.unwrap_err();
+    assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
+    assert!(e.to_string().contains(id.as_str()), "{e}");
     assert!(!m.received.any("status"));
 }
 
@@ -3284,7 +3298,7 @@ async fn a_content_of_a_request_not_in_the_list_is_not_found() {
     let e = s.get_artifact(&id, "proposal").await.unwrap_err();
     assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
     assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
-    assert!(e.to_string().contains("requirement の一覧に無い"), "{e}");
+    assert!(e.to_string().contains(id.as_str()), "{e}");
     assert!(artifact_shows(&m).is_empty());
 }
 
@@ -3608,4 +3622,145 @@ async fn a_listed_requirement_whose_show_cannot_be_read_has_a_null_body_and_a_re
     assert_eq!(r["body"], Value::Null, "{v}");
     assert_eq!(r["bodyMissing"], true, "{v}");
     assert_eq!(r["bodyMissingReason"], "unavailable", "{v}");
+}
+
+// ---- the detail of a request read from its requirement (D4) ----------------
+
+async fn read_detail_of(h: &Http, k: &str, id: &str) -> Value {
+    gql(
+        h,
+        k,
+        "query($i:String!){ requestDetail(id:$i) }",
+        json!({"i": id}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_detail_of_a_requirement_made_outside_binone_opens() {
+    let (m, h, k) = one_read_setup().await;
+    m.state.lock().unwrap().put_requirement(
+        "main",
+        "REQ-1",
+        "made outside",
+        "open",
+        Some("add-auth"),
+        "---\nproject: alpha\nkind: bug\n---\n## Body\n",
+    );
+    let v = read_detail_of(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    let d = &v["data"]["requestDetail"];
+    assert_eq!(d["lane"], Lane::TODO, "{v}");
+    assert_eq!(d["request"]["title"], "made outside", "{v}");
+    assert_eq!(d["request"]["change_ref"], "add-auth", "{v}");
+    assert_eq!(d["request"]["project"], "alpha", "{v}");
+    assert_eq!(d["request"]["body"], "## Body\n", "{v}");
+    assert!(
+        !d["missing_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item"] == "body" || r["item"] == binone::content::LIST_ITEMS),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_detail_when_openspec_cannot_be_reached_has_binones_rows_and_two_rows() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut cfg = config_for(Some("http://127.0.0.1:1/mcp"));
+    cfg.openspec.store = "main".into();
+    let s = service_on(store.clone(), cfg);
+    let id = RequestId::new("REQ-1");
+    store
+        .replace_steps(
+            &id,
+            &[binone::model::Step {
+                request_id: id.clone(),
+                key: "propose".into(),
+                position: 0,
+                artifact: None,
+                completion: None,
+                status: binone::model::StepStatus::Active,
+            }],
+        )
+        .unwrap();
+    let h = serve(s).await;
+    let k = key(&h).await;
+    let v = read_detail_of(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    let d = &v["data"]["requestDetail"];
+    assert_eq!(d["lane"], Value::Null, "{v}");
+    for item in [
+        "title",
+        "change_ref",
+        "lane",
+        "project",
+        "kind",
+        "tags",
+        "protocol",
+        "body",
+    ] {
+        assert_eq!(d["request"][item], Value::Null, "{item}: {v}");
+    }
+    // what binone keeps for the request is there
+    assert_eq!(d["steps"][0]["key"], "propose", "{v}");
+    let items: Vec<&Value> = d["missing_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["service"] == "open_spec" && r["item"] != "artifact")
+        .map(|r| &r["item"])
+        .collect();
+    assert_eq!(
+        items,
+        vec![&json!(binone::content::LIST_ITEMS), &json!("body")],
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_detail_when_only_show_cannot_be_read_has_the_list_values_and_a_body_row() {
+    let (m, h, k) = one_read_setup().await;
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("main", "REQ-1", "listed", "draft", Some("add-auth"), "b");
+        st.show_hang = true;
+    }
+    let v = read_detail_of(&h, &k, "REQ-1").await;
+    assert!(v["errors"].is_null(), "{v}");
+    let d = &v["data"]["requestDetail"];
+    assert_eq!(d["lane"], Lane::DRAFT, "{v}");
+    assert_eq!(d["request"]["title"], "listed", "{v}");
+    assert_eq!(d["request"]["change_ref"], "add-auth", "{v}");
+    assert_eq!(d["request"]["body"], Value::Null, "{v}");
+    let rows: Vec<&Value> = d["missing_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["item"] == "body")
+        .collect();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["reason"], "unavailable", "{v}");
+    assert!(
+        !d["missing_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item"] == binone::content::LIST_ITEMS),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_after_saving_and_making_a_todo_has_no_binone_row() {
+    let (_m, s) = with_mock(Form::V2);
+    let r = submit_ready(&s, "t").await;
+    s.submit_request_routed(&r.id, r.version).await.unwrap();
+    let d = s.get_request(&r.id).await.unwrap();
+    assert!(
+        d.history.iter().all(|h| h.source != "binone"),
+        "{:?}",
+        d.history
+    );
 }

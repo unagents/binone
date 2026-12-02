@@ -981,157 +981,6 @@ impl Service {
         Ok(rows)
     }
 
-    /// The detail of a request that cannot be drawn because no openspec-mcp
-    /// endpoint is set (D4, D11): no lane, no body, and the rows of the
-    /// title, status and change and of the body, each saying there is no
-    /// endpoint. What binone keeps (steps, waits, intakes, notes, bantou's
-    /// history) stays.
-    pub(super) fn mark_undrawable(&self, detail: &mut RequestDetail) {
-        let e = CoreError::not_connected(ExternalService::OpenSpec);
-        detail.lane = None;
-        detail.content = ContentBackend::Requirement;
-        detail.request.body_missing = true;
-        detail.request.body = String::new();
-        detail.missing_sources.push(MissingSource {
-            service: ExternalService::OpenSpec,
-            kind: e.kind(),
-            detail: e.to_string(),
-            item: Some(LIST_ITEMS.into()),
-            reason: None,
-            artifact: None,
-        });
-        detail.missing_sources.push(body_missing_source(
-            e.kind(),
-            MissingReason::Unavailable,
-            e.to_string(),
-        ));
-    }
-
-    /// What `get_request` adds for a request kept as a requirement: title and
-    /// change from `list`, and the body from `show` (artifact `requirement`)
-    /// by id when its `show` takes `id`, else by change when the requirement has one. When
-    /// the body cannot be read it is a source that could not be read, with a
-    /// [`MissingReason`]; an empty body is never made up.
-    /// Fill `detail` with the content read from openspec-mcp. Returns
-    /// whether the request was found in the requirement list of `store`.
-    pub(super) async fn apply_requirement_content(
-        &self,
-        detail: &mut RequestDetail,
-        store: &str,
-    ) -> Listing {
-        detail.content = ContentBackend::Requirement;
-        detail.request.body_missing = true;
-        detail.request.body = String::new();
-        let found = match self.requirement_index(&[store.to_string()]).await {
-            Ok(index) => index.get(detail.request.id.as_str()).cloned(),
-            Err(e) => {
-                detail.missing_sources.push(body_missing_source(
-                    ErrorKind::ExternalUnavailable,
-                    MissingReason::Unavailable,
-                    "the requirement could not be listed, so its change is not known".into(),
-                ));
-                detail.missing_sources.push(MissingSource {
-                    service: ExternalService::OpenSpec,
-                    kind: e.kind(),
-                    detail: e.to_string(),
-                    item: Some(LIST_ITEMS.into()),
-                    reason: None,
-                    artifact: None,
-                });
-                return Listing::Unlistable(e);
-            }
-        };
-        let Some(q) = found else {
-            detail.missing_sources.push(body_missing_source(
-                ErrorKind::NotFound,
-                MissingReason::NotFound,
-                format!("requirement {} is not in store {store}", detail.request.id),
-            ));
-            detail.missing_sources.push(MissingSource {
-                service: ExternalService::OpenSpec,
-                kind: ErrorKind::NotFound,
-                detail: format!("requirement {} is not in store {store}", detail.request.id),
-                item: Some(LIST_ITEMS.into()),
-                reason: None,
-                artifact: None,
-            });
-            return Listing::Absent;
-        };
-        detail.request.title = q.title.clone().unwrap_or_default();
-        detail.request.change_ref = q.change.clone();
-        if let Some(at) = q.updated_at {
-            detail.request.updated_ms = detail.request.updated_ms.max(at);
-        }
-        detail.request.version = version_of(&q);
-        let id = detail.request.id.as_str().to_string();
-        // A peer whose `show` takes `id` reads the body by id, with or without
-        // a change (and no change is sent). Told by the input schema, not by a
-        // version; if that cannot be told, the call by change decides below.
-        let by_id = matches!(self.boundaries.requirements.show_takes_id().await, Ok(true));
-        let (result, what) = if by_id {
-            (
-                self.boundaries
-                    .requirements
-                    .show_requirement_by_id(store, &id)
-                    .await,
-                format!("`show` of requirement {id}"),
-            )
-        } else {
-            let Some(change) = q.change.filter(|c| !c.is_empty()) else {
-                detail.missing_sources.push(body_missing_source(
-                    ErrorKind::ExternalUnavailable,
-                    MissingReason::ChangeNotSet,
-                    CHANGE_UNSET_DETAIL.into(),
-                ));
-                return Listing::Found;
-            };
-            (
-                self.boundaries
-                    .requirements
-                    .show_requirements(store, &change)
-                    .await,
-                format!("`show` of change {change}"),
-            )
-        };
-        match result {
-            // The body is returned as `show` has it: nothing is trimmed or added.
-            Ok(docs) => match docs.into_iter().find(|d| d.id == id) {
-                Some(d) => {
-                    detail.request.body = d.body;
-                    detail.request.body_missing = false;
-                }
-                None => detail.missing_sources.push(body_missing_source(
-                    ErrorKind::NotFound,
-                    MissingReason::NotFound,
-                    format!("{what} did not return requirement {id}"),
-                )),
-            },
-            Err(OpenspecError::NotSupported { missing, .. }) => {
-                detail.missing_sources.push(body_missing_source(
-                    ErrorKind::ExternalUnavailable,
-                    MissingReason::ShowUnsupported,
-                    format!("openspec-mcp does not offer what reading a body needs: {missing}"),
-                ))
-            }
-            Err(OpenspecError::ToolFailed(text)) => {
-                detail.missing_sources.push(body_missing_source(
-                    ErrorKind::NotFound,
-                    MissingReason::NotFound,
-                    format!("{what} was refused: {text}"),
-                ))
-            }
-            Err(e) => {
-                let e = CoreError::from(e);
-                detail.missing_sources.push(body_missing_source(
-                    e.kind(),
-                    MissingReason::Unavailable,
-                    e.to_string(),
-                ))
-            }
-        }
-        Listing::Found
-    }
-
     /// One request read from its requirement (D4): the store from
     /// [`Service::locate_requirement`], then one `show` by id; title, state,
     /// change, update time and body come from that answer, the managed items
@@ -1143,6 +992,15 @@ impl Service {
         &self,
         id: &RequestId,
     ) -> Result<(Request, Option<MissingReason>)> {
+        let (_, request, missing) = self.read_located(id).await?;
+        Ok((request, missing))
+    }
+
+    /// [`Service::read_requirement`], with the store the request was found in.
+    pub(super) async fn read_located(
+        &self,
+        id: &RequestId,
+    ) -> Result<(String, Request, Option<MissingReason>)> {
         let (store, item) = match self.locate_requirement(id.as_str()).await? {
             Located::Found { store, item } => (store, item),
             Located::Missing => return Err(CoreError::NotFound(format!("request {id}"))),
@@ -1176,7 +1034,7 @@ impl Service {
                 }
                 None => {
                     let r = Some(MissingReason::ChangeNotSet);
-                    return Ok((self.requirement_request(id, listed, r), r));
+                    return Ok((store, self.requirement_request(id, listed, r), r));
                 }
             }
         };
@@ -1191,7 +1049,7 @@ impl Service {
             Err(OpenspecError::ToolFailed(_)) => (listed, Some(MissingReason::NotFound)),
             Err(_) => (listed, Some(MissingReason::Unavailable)),
         };
-        Ok((self.requirement_request(id, doc, missing), missing))
+        Ok((store, self.requirement_request(id, doc, missing), missing))
     }
 
     /// The request read from requirement `doc`; no body when it is
@@ -1245,10 +1103,65 @@ impl Service {
 pub(super) enum Listing {
     /// Listed: its title, state and change were read.
     Found,
-    /// The list was read and the request is not in it.
-    Absent,
     /// The list could not be read: the failure of the list.
     Unlistable(CoreError),
+}
+
+/// The row of the body of request `id` when `show` could not be read for
+/// `reason`.
+pub(super) fn body_row(id: &RequestId, reason: MissingReason) -> MissingSource {
+    let (kind, detail) = match reason {
+        MissingReason::ChangeNotSet => (ErrorKind::ExternalUnavailable, CHANGE_UNSET_DETAIL.into()),
+        MissingReason::NotFound => (
+            ErrorKind::NotFound,
+            format!("show did not return requirement {id}"),
+        ),
+        MissingReason::ShowUnsupported => (
+            ErrorKind::ExternalUnavailable,
+            "openspec-mcp does not offer what reading a body needs".into(),
+        ),
+        MissingReason::Unavailable | MissingReason::Unreadable => (
+            ErrorKind::ExternalUnavailable,
+            format!("the requirement {id} could not be read with show"),
+        ),
+    };
+    body_missing_source(kind, reason, detail)
+}
+
+/// The rows of a request that could not be drawn because of `e`: its title,
+/// state and change, and its body (D4).
+pub(super) fn undrawn_rows(e: &CoreError) -> [MissingSource; 2] {
+    [
+        MissingSource {
+            service: ExternalService::OpenSpec,
+            kind: e.kind(),
+            detail: e.to_string(),
+            item: Some(LIST_ITEMS.into()),
+            reason: None,
+            artifact: None,
+        },
+        body_missing_source(e.kind(), MissingReason::Unavailable, e.to_string()),
+    ]
+}
+
+/// A request that could not be drawn: only its id. The entry points give
+/// its title, state, change and managed items as null (D4).
+pub(super) fn undrawn_request(id: &RequestId) -> Request {
+    Request {
+        id: id.clone(),
+        title: String::new(),
+        project: String::new(),
+        kind: String::new(),
+        tags: Vec::new(),
+        protocol: None,
+        change_ref: None,
+        lane: Lane::new(""),
+        body: String::new(),
+        version: Version(0),
+        created_ms: 0,
+        updated_ms: 0,
+        body_missing: true,
+    }
 }
 
 /// Said when a requirement has no change and `show` reads by change only.

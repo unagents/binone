@@ -23,8 +23,6 @@ enum ChangeOf {
     Unset,
     /// The change `change` of the store `store`.
     Known { store: String, change: String },
-    /// The change cannot be known: the row that says why.
-    Unknown(MissingSource),
     /// The requirement list cannot be read: the failure of the list.
     Unlistable(CoreError),
 }
@@ -42,7 +40,16 @@ impl Service {
         let (mut detail, listing) = self.read_detail(id).await?;
         match self.change_of(&detail, listing) {
             ChangeOf::Unset => {}
-            ChangeOf::Unknown(row) => detail.missing_sources.push(row),
+            // with no endpoint, the row says so, as `status` would; else the
+            // list was not read
+            ChangeOf::Unlistable(CoreError::ExternalUnavailable {
+                reason: crate::error::UnavailableReason::NotConnected,
+                ..
+            }) => detail
+                .missing_sources
+                .push(status_row(OpenspecError::Unavailable(
+                    "no endpoint is set".into(),
+                ))),
             ChangeOf::Unlistable(_) => detail.missing_sources.push(artifact_row(
                 ErrorKind::ExternalUnavailable,
                 MissingReason::Unavailable,
@@ -86,7 +93,6 @@ impl Service {
                     "依頼 {id} に change が結び付いていない"
                 )))
             }
-            ChangeOf::Unknown(row) => return Err(CoreError::NotFound(row.detail)),
             ChangeOf::Unlistable(e) => return Err(e),
         };
         let text = self
@@ -109,16 +115,6 @@ impl Service {
         let store = match listing {
             None => store_for(&detail.request.project, &self.config.openspec.store),
             Some((_, Listing::Unlistable(e))) => return ChangeOf::Unlistable(e),
-            Some((store, Listing::Absent)) => {
-                return ChangeOf::Unknown(artifact_row(
-                    ErrorKind::NotFound,
-                    MissingReason::Unreadable,
-                    format!(
-                        "依頼 {} が store {store} の requirement の一覧に無い",
-                        detail.request.id
-                    ),
-                ))
-            }
             Some((store, Listing::Found)) => store,
         };
         match change {
