@@ -211,6 +211,135 @@ fn managed_of(items: &yaml_rust2::yaml::Hash) -> Managed {
     }
 }
 
+/// The managed items sent with a save; `None` leaves an item as it is, an
+/// empty value removes it (D2 when writing).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedUpdate {
+    pub protocol: Option<String>,
+    pub project: Option<String>,
+    pub kind: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+impl ManagedUpdate {
+    /// `(item name, the line to write or None to remove)` for each sent item.
+    fn lines(&self) -> Vec<(&'static str, Option<String>)> {
+        let text = |key: &'static str, v: &Option<String>| {
+            v.as_ref().map(|v| {
+                (
+                    key,
+                    (!v.is_empty()).then(|| format!("{key}: {}\n", scalar_yaml(v))),
+                )
+            })
+        };
+        let tags = self.tags.as_ref().map(|ts| {
+            let ts: Vec<&String> = ts.iter().filter(|t| !t.is_empty()).collect();
+            let line = (!ts.is_empty()).then(|| {
+                let items: Vec<String> = ts.iter().map(|t| tag_yaml(t)).collect();
+                format!("{TAGS_KEY}: [{}]\n", items.join(", "))
+            });
+            (TAGS_KEY, line)
+        });
+        [
+            text(PROTOCOL_KEY, &self.protocol),
+            text(PROJECT_KEY, &self.project),
+            text(KIND_KEY, &self.kind),
+            tags,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// A double-quoted YAML string; JSON's form is one.
+fn quoted(v: &str) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))
+}
+
+/// `v` as written after `key: `, plain when it reads back as the same string.
+fn scalar_yaml(v: &str) -> String {
+    let plain = YamlLoader::load_from_str(&format!("k: {v}"))
+        .ok()
+        .and_then(|d| match d.into_iter().next() {
+            Some(Yaml::Hash(h)) => h.get(&Yaml::String("k".into())).cloned(),
+            _ => None,
+        });
+    if plain == Some(Yaml::String(v.to_string())) {
+        v.to_string()
+    } else {
+        quoted(v)
+    }
+}
+
+/// `v` as an element of a flow list, plain when it reads back the same.
+fn tag_yaml(v: &str) -> String {
+    let plain = YamlLoader::load_from_str(&format!("[{v}]"))
+        .ok()
+        .and_then(|d| match d.into_iter().next() {
+            Some(Yaml::Array(a)) if a.len() == 1 => a.into_iter().next(),
+            _ => None,
+        });
+    if plain == Some(Yaml::String(v.to_string())) {
+        v.to_string()
+    } else {
+        quoted(v)
+    }
+}
+
+/// Whether `line` opens the top-level item `key`.
+fn opens_item(line: &str, key: &str) -> bool {
+    line.strip_prefix(key).is_some_and(|r| r.starts_with(':'))
+}
+
+/// Whether `line` belongs to the value of the item above it.
+fn continues_item(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t') || line.starts_with('-')
+}
+
+/// Put the sent managed items into `text` (D2 when writing). Only the lines of
+/// the sent items change; the other lines of the block and the text after it
+/// stay as they are. A block left with no line is removed. With no block that
+/// reads as a mapping, a new block is put at the head when an item has a value.
+pub fn write_managed(text: &str, update: &ManagedUpdate) -> String {
+    let lines = update.lines();
+    if lines.is_empty() {
+        return text.to_string();
+    }
+    let parted = block_of(text).filter(|(block, _)| mapping_of(block).is_some());
+    let Some((block, rest)) = parted else {
+        let new: String = lines.into_iter().filter_map(|(_, l)| l).collect();
+        if new.is_empty() {
+            return text.to_string();
+        }
+        return format!("{FENCE}\n{new}{FENCE}\n{text}");
+    };
+    let mut kept: Vec<String> = block.split_inclusive('\n').map(str::to_string).collect();
+    for (key, line) in lines {
+        let Some(at) = kept.iter().position(|l| opens_item(l, key)) else {
+            if let Some(line) = line {
+                kept.push(line);
+            }
+            continue;
+        };
+        let end = at
+            + 1
+            + kept[at + 1..]
+                .iter()
+                .take_while(|l| continues_item(l))
+                .count();
+        kept.splice(at..end, line);
+    }
+    if kept.iter().all(|l| l.trim().is_empty()) {
+        return rest.to_string();
+    }
+    // `block` and `rest` are slices of `text`: keep its fence lines as written
+    let start = block.as_ptr() as usize - text.as_ptr() as usize;
+    let opening = &text[..start];
+    let closing = &text[start + block.len()..text.len() - rest.len()];
+    format!("{opening}{}{closing}{rest}", kept.concat())
+}
+
 #[cfg(test)]
 mod managed_tests {
     use super::*;
@@ -302,5 +431,84 @@ mod managed_tests {
         let t = read_request("---\naliases: [a, b]\nkind: bug\n---\nb");
         assert_eq!(t.managed.kind, "bug");
         assert!(t.managed.tags.is_empty());
+    }
+
+    fn set(f: impl FnOnce(&mut ManagedUpdate)) -> ManagedUpdate {
+        let mut u = ManagedUpdate::default();
+        f(&mut u);
+        u
+    }
+
+    #[test]
+    fn changing_kind_changes_only_its_line() {
+        let text = "---\naliases: [a, b]\nkind: feature\n# note\n---\n# Title\n\nbody\n";
+        let got = write_managed(text, &set(|u| u.kind = Some("bug".into())));
+        assert_eq!(
+            got,
+            "---\naliases: [a, b]\nkind: bug\n# note\n---\n# Title\n\nbody\n"
+        );
+    }
+
+    #[test]
+    fn tags_are_added_and_emptied() {
+        let text = "---\nkind: feature\n---\nbody";
+        let added = write_managed(text, &set(|u| u.tags = Some(tags(&["ui", "perf"]))));
+        assert_eq!(added, "---\nkind: feature\ntags: [ui, perf]\n---\nbody");
+        assert_eq!(read_request(&added).managed.tags, tags(&["ui", "perf"]));
+        let listed = "---\ntags:\n  - ui\n  - perf\nkind: feature\n---\nbody";
+        let emptied = write_managed(listed, &set(|u| u.tags = Some(Vec::new())));
+        assert_eq!(emptied, text);
+    }
+
+    #[test]
+    fn emptying_every_item_removes_the_block() {
+        let text = "---\nprotocol: p\nproject: q\nkind: r\ntags: [s]\n---\n# Title\n";
+        let got = write_managed(
+            text,
+            &ManagedUpdate {
+                protocol: Some(String::new()),
+                project: Some(String::new()),
+                kind: Some(String::new()),
+                tags: Some(Vec::new()),
+            },
+        );
+        assert_eq!(got, "# Title\n");
+    }
+
+    #[test]
+    fn items_are_added_to_a_text_with_no_block() {
+        let got = write_managed("# Title\n", &set(|u| u.project = Some("binone".into())));
+        assert_eq!(got, "---\nproject: binone\n---\n# Title\n");
+        let same = write_managed("# Title\n", &set(|u| u.kind = Some(String::new())));
+        assert_eq!(same, "# Title\n");
+    }
+
+    #[test]
+    fn an_unreadable_block_stays_as_body_under_a_new_block() {
+        let text = "---\nkind: [a\n---\nbody";
+        let got = write_managed(text, &set(|u| u.tags = Some(tags(&["ui"]))));
+        assert_eq!(got, format!("---\ntags: [ui]\n---\n{text}"));
+        let back = read_request(&got);
+        assert_eq!(back.managed.tags, tags(&["ui"]));
+        assert_eq!(back.body, text);
+    }
+
+    #[test]
+    fn values_read_back_as_the_same_string() {
+        for v in [
+            "2026", "a: b", "a #b", "-x", "- x", "true", "", "\"q\"", "x\ny", "[a]", "plain",
+        ] {
+            let got = write_managed("body", &set(|u| u.project = Some(v.into())));
+            assert_eq!(read_request(&got).managed.project, v, "{got:?}");
+            let got = write_managed("body", &set(|u| u.tags = Some(tags(&[v, "z"]))));
+            let want: Vec<String> = [v, "z"]
+                .iter()
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(read_request(&got).managed.tags, want, "{got:?}");
+        }
+        let got = write_managed("body", &set(|u| u.project = Some("2026".into())));
+        assert_eq!(got, "---\nproject: \"2026\"\n---\nbody");
     }
 }
