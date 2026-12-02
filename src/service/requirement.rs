@@ -901,13 +901,6 @@ impl Service {
         Ok(rows)
     }
 
-    /// What `get_request` adds for a request kept as a requirement: title and
-    /// change from `list`, and the body from `show` (artifact `requirement`)
-    /// by id when its `show` takes `id`, else by change when the requirement has one. When
-    /// the body cannot be read it is a source that could not be read, with a
-    /// [`MissingReason`]; an empty body is never made up.
-    /// Fill `detail` with the content read from openspec-mcp. Returns
-    /// whether the request was found in the requirement list of `store`.
     /// The detail of a request that cannot be drawn because no openspec-mcp
     /// endpoint is set (D4, D11): no lane, no body, and the rows of the
     /// title, status and change and of the body, each saying there is no
@@ -934,6 +927,13 @@ impl Service {
         ));
     }
 
+    /// What `get_request` adds for a request kept as a requirement: title and
+    /// change from `list`, and the body from `show` (artifact `requirement`)
+    /// by id when its `show` takes `id`, else by change when the requirement has one. When
+    /// the body cannot be read it is a source that could not be read, with a
+    /// [`MissingReason`]; an empty body is never made up.
+    /// Fill `detail` with the content read from openspec-mcp. Returns
+    /// whether the request was found in the requirement list of `store`.
     pub(super) async fn apply_requirement_content(
         &self,
         detail: &mut RequestDetail,

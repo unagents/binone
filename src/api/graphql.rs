@@ -60,8 +60,9 @@ fn svc<'a>(ctx: &Context<'a>) -> Result<&'a Arc<Service>> {
 pub struct ServerInfo {
     pub version: String,
     /// Where the content of a request (title, body, state, change) is kept:
-    /// `sqlite` (no openspec-mcp endpoint is set) or `requirement`
-    /// (requirement documents of openspec-mcp).
+    /// always `requirement` (requirement documents of openspec-mcp). When no
+    /// openspec-mcp endpoint is set, `contentSupported` is false and saving
+    /// fails.
     pub content_backend: String,
     /// `false` when `contentBackend` is `requirement` but openspec-mcp cannot
     /// be used for it (it lacks tools, or it could not be asked: see

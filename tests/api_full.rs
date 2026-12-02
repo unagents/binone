@@ -943,6 +943,7 @@ async fn without_an_endpoint_the_detail_gives_steps_and_nulls_and_the_edit_read_
             project: "p".into(),
             kind: "task".into(),
             protocol: Some("spec-driven".into()),
+            tags: vec!["x".into()],
             body: "# b".into(),
             change_ref: Some("c1".into()),
             ..Default::default()
@@ -967,7 +968,17 @@ async fn without_an_endpoint_the_detail_gives_steps_and_nulls_and_the_edit_read_
     let check = |g: &Value| {
         assert_eq!(g["steps"][0]["key"], "write", "{g}");
         assert!(g["lane"].is_null(), "{g}");
-        for k in ["title", "change_ref", "version", "lane", "body"] {
+        for k in [
+            "title",
+            "change_ref",
+            "version",
+            "lane",
+            "body",
+            "project",
+            "kind",
+            "tags",
+            "protocol",
+        ] {
             assert!(g["request"][k].is_null(), "{k}: {g}");
         }
         let rows = g["missing_sources"].as_array().unwrap();

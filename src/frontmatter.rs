@@ -299,7 +299,8 @@ fn continues_item(line: &str) -> bool {
 
 /// Put the sent managed items into `text` (D2 when writing). Only the lines of
 /// the sent items change; the other lines of the block and the text after it
-/// stay as they are. A block left with no line is removed. With no block that
+/// stay as they are. A block left with no line, or only with comment and
+/// blank lines, is removed. With no block that
 /// reads as a mapping, a new block is put at the head when an item has a value.
 pub fn write_managed(text: &str, update: &ManagedUpdate) -> String {
     let lines = update.lines();
@@ -330,7 +331,10 @@ pub fn write_managed(text: &str, update: &ManagedUpdate) -> String {
                 .count();
         kept.splice(at..end, line);
     }
-    if kept.iter().all(|l| l.trim().is_empty()) {
+    if kept.iter().all(|l| {
+        let l = l.trim();
+        l.is_empty() || l.starts_with('#')
+    }) {
         return rest.to_string();
     }
     // `block` and `rest` are slices of `text`: keep its fence lines as written
@@ -473,6 +477,20 @@ mod managed_tests {
             },
         );
         assert_eq!(got, "# Title\n");
+    }
+
+    #[test]
+    fn a_block_left_with_only_comments_and_blank_lines_is_removed() {
+        let text = "---\n# note\n\nkind: a\n  # more\n---\nbody\n";
+        let got = write_managed(
+            text,
+            &ManagedUpdate {
+                kind: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(got, "body\n");
+        assert_eq!(read_request(&got).body, "body\n");
     }
 
     #[test]

@@ -206,7 +206,11 @@ impl CoreError {
         CoreError::ExternalUnavailable {
             service,
             reason: UnavailableReason::NotConnected,
-            detail: "no client is connected".into(),
+            detail: match service {
+                ExternalService::OpenSpec => "no openspec-mcp endpoint is set",
+                _ => "no client is connected",
+            }
+            .into(),
         }
     }
 }

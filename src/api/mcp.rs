@@ -192,7 +192,7 @@ pub fn parse_order(s: Option<&str>) -> Result<SortOrder, CoreError> {
 #[tool_router]
 impl BinoneMcp {
     #[tool(
-        description = "Version of the server and where the content of a request is kept: {version, content_backend: sqlite | requirement, content_supported, content_missing_tools, content_detail}. `requirement` with content_supported false means openspec-mcp lacks tools: saving fails, it is never done in SQLite."
+        description = "Version of the server and where the content of a request is kept: {version, content_backend: requirement, content_supported, content_missing_tools, content_detail}. `requirement` with content_supported false means openspec-mcp lacks tools or no openspec-mcp endpoint is set: saving fails, it is never done in SQLite."
     )]
     async fn server_info(&self) -> Result<String, String> {
         let c = self.svc.content_info().await;

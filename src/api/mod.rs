@@ -127,8 +127,9 @@ pub fn scrub_missing_body(v: &mut serde_json::Value) {
 }
 
 /// A request detail whose `lane` is null (the request could not be drawn)
-/// carries its request's title, change, version and lane as null: absent,
-/// never empty values or values binone kept (D4).
+/// carries its request's title, change, version, lane, project, kind, tags
+/// and protocol as null: absent, never empty values or values binone kept
+/// (D4).
 fn scrub_undrawn_request(v: &mut serde_json::Value) {
     let serde_json::Value::Object(o) = v else {
         return;
@@ -137,7 +138,16 @@ fn scrub_undrawn_request(v: &mut serde_json::Value) {
         return;
     }
     if let Some(serde_json::Value::Object(r)) = o.get_mut("request") {
-        for k in ["title", "change_ref", "version", "lane"] {
+        for k in [
+            "title",
+            "change_ref",
+            "version",
+            "lane",
+            "project",
+            "kind",
+            "tags",
+            "protocol",
+        ] {
             r.insert(k.into(), serde_json::Value::Null);
         }
     }
