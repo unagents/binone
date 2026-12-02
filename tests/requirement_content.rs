@@ -3004,7 +3004,7 @@ fn artifact_shows(m: &Mockd) -> Vec<(String, String)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_content_is_read_in_the_store_of_the_request_and_only_for_proposal() {
+async fn the_content_is_read_in_the_store_of_the_request_and_only_for_one_name() {
     let (m, s) = with_mock(Form::V2);
     // a request kept as a requirement in the store `alpha` (not the default one)
     let id = made_in_change(&m, &s, "mine", "add-auth").await;
