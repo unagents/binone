@@ -162,6 +162,55 @@ HTTP interface (no TLS in this build):
 | projects, notifications, memory relay | `projects`, `createProject`, `notifications` | `list_projects`, `create_project`, `list_notifications`, `relay_memory` |
 | settings, agent MCP config | `settings`, `updateSettings`, `agentMcpConfig` | (GraphQL only) |
 
+### The artifacts of a request's change (`requestDetail` / `get_request`)
+
+The detail of a request (`requestDetail` and `get_request` only; `request`, `requests` and the saves do not read
+it) carries `artifacts`, the artifacts of the request's change as openspec-mcp's `status` reports them. In this
+build it holds the proposal only (one element at most). Each element:
+
+- `name`: the artifact's name in openspec-mcp (`proposal`).
+- `status`: openspec-mcp's word as it is (`done`, `ready`, `blocked`, or a word binone does not know).
+- `present`: `true` only when `status` is `done`. `done` means the file is there; it means neither that the work
+  is complete nor that it is approved. Any other word means the file is not there yet.
+- `approval`: `{"state": "approved", "approved_at": "YYYY-MM-DD"}` or `{"state": "none"}` (no `approved_at`).
+
+`status` is called once per answer, in the request's store (the recorded store of a request kept in
+openspec-mcp; for a request kept in SQLite the store of its project, or `[openspec] store` without one). `show` is
+called once, in the same store, only when the proposal is `done`, to read the approval; the text read is not put
+in the answer.
+
+The approval is read from the frontmatter of `proposal.md` (the first line `---` to the next line `---`, read as
+YAML). The item names below are a proposal the user has not settled yet; they are kept in one place,
+`src/frontmatter.rs` (`APPROVAL_KEY`, `APPROVED_WORD`, `APPROVED_AT_KEY`), and when they are settled that file and
+this description are what changes.
+
+| frontmatter | `approval.state` | `approval.approved_at` |
+|---|---|---|
+| `approval: approved` and `approved_at: YYYY-MM-DD` (a day that exists) | `approved` | the day as written |
+| anything else: only one of the two, neither, no frontmatter, a frontmatter or a value that cannot be read, or `show` failed | `none` | (absent) |
+
+With `none` the proposal stays `present: true` and no row is put in `missing_sources`.
+
+When the presence cannot be read the answer still succeeds, `artifacts` is empty and `missing_sources` gets one
+row of the artifact: `item` is `artifact` (the generic mark for an artifact row) and `artifact` names which
+(`proposal`). Rows of other items have no `artifact`. The reasons used are `unavailable` and `unreadable`
+(openspec-mcp answered, but it could not be read):
+
+| case | `artifacts` | row in `missing_sources` |
+|---|---|---|
+| the request has no change | empty | none |
+| `status` read, proposal `done` | proposal, `done`, present, approval (`approved` or `none`) | none |
+| `status` read, proposal not `done` | proposal, the word, not present, approval `none` | none |
+| `status` read, no proposal in it | empty | none |
+| the requirement list cannot be read (the change is not known) | empty | `unavailable`; detail: the requirement list could not be read, so the change is not known |
+| the list was read but the request is not in it | empty | `unreadable`; detail: the request is not in the requirement list |
+| openspec-mcp not reached, not connected, or no answer in time | empty | `unavailable`; detail: the error |
+| openspec-mcp lacks `status` or an input it needs (nothing is sent) | empty | `unreadable`; detail: what is lacking |
+| openspec-mcp refused `status` (a change it does not have, too) | empty | `unreadable`; detail: openspec-mcp's text as it is |
+| the answer of `status` cannot be read | empty | `unreadable`; detail: that the answer could not be read |
+
+The change list is not read when `status` is refused.
+
 ### Where the content of a request is kept
 
 The title, body, state and change of a request are its *content*. Where they are kept follows the settings:
