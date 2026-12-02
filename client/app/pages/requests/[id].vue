@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  artifactArea,
   canEditDraft,
   currentStep,
   describeBodyUnreadable,
@@ -29,6 +30,13 @@ const steps = computed(() => [...(detail.value?.steps ?? [])].sort((a, b) => a.p
 const current = computed(() => currentStep(detail.value?.steps ?? []));
 const missing = computed(() => (detail.value?.missing_sources ?? []).map(describeMissingSource));
 const artifactMissing = computed(() => missingArtifactSources(detail.value?.missing_sources ?? []).map(describeMissingSource));
+const area = computed(() => (detail.value ? artifactArea(detail.value) : null));
+const present = computed(() => (area.value?.kind === "present" ? area.value : null));
+// One preview for the frame and the card; the screen holds whether it is open.
+const previewOpen = ref(false);
+function openPreview() {
+  previewOpen.value = true;
+}
 const bodyUnreadable = computed(() => (detail.value ? isDetailBodyUnreadable(detail.value) : false));
 const bodyUnreadableText = computed(() => describeBodyUnreadable(detail.value?.missing_sources));
 const editable = computed(() => (detail.value ? canEditDraft(detail.value) : false));
@@ -102,6 +110,11 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
             </p>
           </section>
 
+          <section v-if="present" class="rounded-lg border border-default p-4" data-testid="artifact-steps">
+            <h2 class="mb-2 text-sm font-semibold text-highlighted">openspec の成果物</h2>
+            <RequestsArtifactStep :name="present.name" :approval="present.approval" @open="openPreview" />
+          </section>
+
           <section class="rounded-lg border border-default p-4" data-testid="history">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">履歴（新しい順）</h2>
             <ul v-if="history.length" class="divide-y divide-default text-sm">
@@ -125,12 +138,14 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
           <section class="rounded-lg border border-default p-4" data-testid="artifacts">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">成果物</h2>
             <div class="flex gap-3 overflow-x-auto">
-              <p v-if="artifactMissing.length" class="text-sm text-warning" data-testid="artifacts-missing">
+              <RequestsArtifactCard v-if="present" :name="present.name" :approval="present.approval" @open="openPreview" />
+              <p v-else-if="artifactMissing.length" class="text-sm text-warning" data-testid="artifacts-missing">
                 成果物の情報源が取り出せていません（{{ artifactMissing.map((m) => `${m.name}: ${m.reason}`).join("、") }}）
               </p>
               <p v-else class="text-sm text-muted" data-testid="artifacts-empty">成果物はまだありません。</p>
             </div>
           </section>
+          <RequestsArtifactPreview v-if="present" v-model:open="previewOpen" :request-id="id" :name="present.name" />
         </template>
       </ScreenFrame>
     </div>
