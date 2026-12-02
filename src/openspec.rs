@@ -1027,7 +1027,8 @@ impl OpenSpecRemote {
     }
 
     /// What this openspec-mcp lacks for keeping requirements: the tools
-    /// `create` and `update`, and a `list` that takes `artifact`. Empty = it
+    /// `create` and `update` whose input names `params`, and a `list` that
+    /// takes `artifact`. Empty = it
     /// can. `Err` = the endpoint could not be asked.
     pub async fn requirement_missing(&self) -> std::result::Result<Vec<String>, OpenspecError> {
         let set = self.tool_set().await?;
@@ -1035,6 +1036,9 @@ impl OpenSpecRemote {
         for t in ["create", "update"] {
             if !set.offers(t) {
                 missing.push(t.to_string());
+            } else if !set.lacking_inputs(t, ["params"]).is_empty() {
+                // a requirement's items are sent in `params` (as require_inputs judges)
+                missing.push(format!("{t} (input `params`)"));
             }
         }
         match set.list_form() {

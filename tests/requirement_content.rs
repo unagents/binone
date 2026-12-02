@@ -998,6 +998,25 @@ async fn a_peer_without_params_is_sent_no_write_and_every_request_stays() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_tools_names_the_lacking_params_and_the_newer_form_lacks_nothing() {
+    let (_flat, f) = with_mock(Form::Flat);
+    let info = f.content_info().await;
+    assert_eq!(info.backend, ContentBackend::Requirement);
+    assert!(!info.supported);
+    assert_eq!(
+        info.missing_tools,
+        vec![
+            "create (input `params`)".to_string(),
+            "update (input `params`)".to_string()
+        ]
+    );
+    let (_v2, s) = with_mock(Form::V2);
+    let info = s.content_info().await;
+    assert!(info.supported);
+    assert!(info.missing_tools.is_empty(), "{:?}", info.missing_tools);
+}
+
 // ---------------------------------------------------------------- 1.0.0
 
 #[tokio::test(flavor = "multi_thread")]
