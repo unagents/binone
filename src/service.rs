@@ -15,6 +15,7 @@ use crate::keys::ApiKey;
 use crate::model::*;
 use crate::progression::{allowed_operations, Operation};
 use crate::store::Store;
+pub use requirement::Located;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;

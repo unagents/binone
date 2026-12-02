@@ -16,6 +16,20 @@ use crate::content::{
 };
 use std::collections::HashMap;
 
+/// Where a request's requirement is (design D3).
+#[derive(Debug, Clone)]
+pub enum Located {
+    /// The first store read that lists it, and its row there.
+    Found {
+        store: String,
+        item: RequirementSummary,
+    },
+    /// Every store was read and none lists it.
+    Missing,
+    /// Some store could not be read and none read lists it: `(store, cause)`.
+    Undecided { unread: Vec<(String, String)> },
+}
+
 /// The requirements of the stores looked at, by id.
 type Index = HashMap<String, RequirementSummary>;
 
@@ -120,6 +134,36 @@ impl Service {
             }
         }
         Ok(index)
+    }
+
+    /// The stores read for requests: the registered projects' stores by
+    /// name, then the default store (design D3).
+    pub(crate) fn stores_to_read(&self) -> Result<Vec<String>> {
+        let mut projects = self.store.projects()?;
+        projects.sort();
+        Ok(stores_to_list(&projects, &self.config.openspec.store))
+    }
+
+    /// The store of request `id`: `list` of each store to read, in order; the
+    /// first store that has it (design D3).
+    pub async fn locate_requirement(&self, id: &str) -> Result<Located> {
+        self.ensure_connected()?;
+        let mut unread: Vec<(String, String)> = Vec::new();
+        for s in self.stores_to_read()? {
+            match self.boundaries.requirements.list(&s).await {
+                Ok(items) => {
+                    if let Some(item) = items.into_iter().find(|i| i.id == id) {
+                        return Ok(Located::Found { store: s, item });
+                    }
+                }
+                Err(e) => unread.push((s, e.to_string())),
+            }
+        }
+        if unread.is_empty() {
+            Ok(Located::Missing)
+        } else {
+            Ok(Located::Undecided { unread })
+        }
     }
 
     /// Fails with `not_connected` (openspec) when no openspec-mcp endpoint
@@ -772,12 +816,7 @@ impl Service {
             return self.list_requests(filter);
         }
         let backed = self.store.content_stores()?;
-        let mut stores = stores_to_list(&self.store.projects()?, &self.config.openspec.store);
-        for s in backed.values() {
-            if !stores.contains(s) {
-                stores.push(s.clone());
-            }
-        }
+        let stores = self.stores_to_read()?;
         self.ensure_requirements_supported().await?;
         let index = self.requirement_index(&stores).await?;
 

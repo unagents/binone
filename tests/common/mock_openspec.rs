@@ -501,7 +501,54 @@ pub struct StateV2 {
     pub create_calls: Vec<CreateCall>,
     /// Called (outside the state lock) after each `update` that passed the input checks.
     pub on_update: UpdateHook,
+    /// Stores whose `list` of requirements is refused (`isError`).
+    pub list_refused_stores: Vec<String>,
     clock: i64,
+}
+
+impl StateV2 {
+    /// Puts a requirement in `store` as if made outside binone; returns its
+    /// update time (ms).
+    pub fn put_requirement(
+        &mut self,
+        store: &str,
+        id: &str,
+        title: &str,
+        status: &str,
+        change: Option<&str>,
+        body: &str,
+    ) -> i64 {
+        self.clock += 1;
+        let at = 1_700_000_000_000 + self.clock;
+        self.requirements.retain(|r| r.id != id || r.store != store);
+        self.requirements.push(Requirement {
+            id: id.into(),
+            store: store.into(),
+            title: title.into(),
+            status: status.into(),
+            change: change.map(str::to_string),
+            body: body.into(),
+            updated_at: at,
+        });
+        at
+    }
+
+    /// Removes the requirement `id` from every store, as if deleted outside binone.
+    pub fn remove_requirement(&mut self, id: &str) {
+        self.requirements.retain(|r| r.id != id);
+    }
+
+    /// Rewrites the body of `id` (every store) as if changed outside binone and
+    /// moves its update time on; returns the new update time.
+    pub fn rewrite_requirement_body(&mut self, id: &str, body: &str) -> i64 {
+        self.clock += 1;
+        let at = 1_700_000_000_000 + self.clock;
+        for r in self.requirements.iter_mut().filter(|r| r.id == id) {
+            r.body = body.into();
+            r.updated_at = at;
+        }
+        at
+    }
 }
 
 /// The callback of [`UpdateHook`].
@@ -659,6 +706,9 @@ impl MockV2 {
         };
         let store = a.store.clone().unwrap_or_default();
         let st = self.state.lock().unwrap();
+        if artifact == "requirement" && st.list_refused_stores.contains(&store) {
+            return failed(format!("store {store:?} cannot be read"));
+        }
         if artifact == "changes" {
             let items = st
                 .changes

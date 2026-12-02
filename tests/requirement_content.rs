@@ -10,7 +10,7 @@ use binone::config::Config;
 use binone::content::ContentBackend;
 use binone::error::{CoreError, ErrorKind, RefusalCode};
 use binone::model::{Lane, RequestId, Version};
-use binone::service::{ListFilter, SaveDraft, Service};
+use binone::service::{ListFilter, Located, SaveDraft, Service};
 use binone::store::Store;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -3244,4 +3244,95 @@ async fn a_content_of_a_request_not_in_the_list_is_not_found() {
     assert_eq!(e.kind(), ErrorKind::NotFound, "{e:?}");
     assert!(e.to_string().contains("requirement の一覧に無い"), "{e}");
     assert!(artifact_shows(&m).is_empty());
+}
+
+// ---------------------------------------------------------------- store of a request (D3)
+
+/// A mock with `id` put directly (not through binone) in `stores`, and a
+/// service whose registered projects are `projects` and default store `main`.
+fn located_setup(projects: &[&str]) -> (Mockd, Arc<Service>) {
+    let m = Mockd::start(Form::V2);
+    let mut cfg = config_for(Some(&m.url));
+    cfg.openspec.store = "main".into();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    for p in projects {
+        store.add_project(p, 1).unwrap();
+    }
+    let s = service_on(store, cfg);
+    (m, s)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_of_a_request_is_the_first_by_name_that_lists_it() {
+    let (m, s) = located_setup(&["zeta", "alpha"]);
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("zeta", "REQ-1", "in zeta", "draft", None, "z");
+        st.put_requirement("alpha", "REQ-1", "in alpha", "draft", None, "a");
+        st.put_requirement("main", "REQ-2", "in main", "open", None, "m");
+    }
+    match s.locate_requirement("REQ-1").await.unwrap() {
+        Located::Found { store, item } => {
+            assert_eq!(store, "alpha");
+            assert_eq!(item.title.as_deref(), Some("in alpha"));
+            assert!(item.updated_at.is_some());
+        }
+        other => panic!("expected found, got {other:?}"),
+    }
+    match s.locate_requirement("REQ-2").await.unwrap() {
+        Located::Found { store, .. } => assert_eq!(store, "main"),
+        other => panic!("expected found, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_in_no_store_is_not_found() {
+    let (m, s) = located_setup(&["alpha"]);
+    m.state
+        .lock()
+        .unwrap()
+        .put_requirement("alpha", "REQ-1", "t", "draft", None, "b");
+    m.state.lock().unwrap().remove_requirement("REQ-1");
+    assert!(matches!(
+        s.locate_requirement("REQ-1").await.unwrap(),
+        Located::Missing
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cannot_be_read_leaves_the_store_undecided() {
+    let (m, s) = located_setup(&["alpha"]);
+    m.state.lock().unwrap().list_refused_stores = vec!["alpha".into()];
+    match s.locate_requirement("REQ-1").await.unwrap() {
+        Located::Undecided { unread } => {
+            assert_eq!(unread.len(), 1);
+            assert_eq!(unread[0].0, "alpha");
+            assert!(unread[0].1.contains("cannot be read"), "{}", unread[0].1);
+        }
+        other => panic!("expected undecided, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mock_lists_update_times_and_moves_them_on_writes_from_outside() {
+    let (m, s) = located_setup(&[]);
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-9", "t", "draft", None, "b");
+    let Located::Found { item, .. } = s.locate_requirement("REQ-9").await.unwrap() else {
+        panic!("not found");
+    };
+    assert_eq!(item.updated_at, Some(at));
+    let later = m
+        .state
+        .lock()
+        .unwrap()
+        .rewrite_requirement_body("REQ-9", "changed");
+    assert!(later > at);
+    let Located::Found { item, .. } = s.locate_requirement("REQ-9").await.unwrap() else {
+        panic!("not found");
+    };
+    assert_eq!(item.updated_at, Some(later));
 }
