@@ -7,6 +7,7 @@ pub mod boundary;
 pub mod config;
 pub mod content;
 pub mod error;
+pub mod frontmatter;
 pub mod keys;
 pub mod logging;
 pub mod model;

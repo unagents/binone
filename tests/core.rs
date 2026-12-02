@@ -670,3 +670,71 @@ async fn the_detail_carries_artifacts_and_rows_of_an_artifact() {
     let back: RequestDetail = serde_json::from_value(v).unwrap();
     assert_eq!(back.artifacts, d.artifacts);
 }
+
+#[path = "common/frontmatter.rs"]
+mod frontmatter_data;
+
+/// D9: approval is read only when both items are there in their form; the
+/// body is what follows the block, unchanged.
+#[test]
+fn the_frontmatter_is_cut_off_and_its_approval_read() {
+    use binone::frontmatter::part;
+    use frontmatter_data as f;
+    let body = "## Why\n\ntext\n";
+    let none = Approval::none();
+
+    let p = part(&format!("{}{body}", f::approved_on("2026-12-01")));
+    assert_eq!(p.approval, Approval::approved("2026-12-01"));
+    assert_eq!(p.approval.state, ApprovalState::Approved);
+    assert_eq!(p.body, body);
+
+    for (what, head) in [
+        ("only the word", f::approval_only()),
+        ("only the day", f::day_only("2026-12-01")),
+        ("other items only", f::block(&[("owner", "me")])),
+        ("not YAML", f::not_yaml()),
+        ("another word", f::with_word("pending", "2026-12-01")),
+        (
+            "not a day",
+            f::with_word(binone::frontmatter::APPROVED_WORD, "12/01/2026"),
+        ),
+        (
+            "a day that does not exist",
+            f::with_word(binone::frontmatter::APPROVED_WORD, "2026-02-30"),
+        ),
+        ("an empty block", "---\n---\n".to_string()),
+    ] {
+        let p = part(&format!("{head}{body}"));
+        assert_eq!(p.approval, none, "{what}");
+        assert_eq!(p.body, body, "{what}: the block is cut off");
+        assert!(!p.body.contains("---"), "{what}");
+    }
+    // a leap day exists
+    let p = part(&format!("{}{body}", f::approved_on("2028-02-29")));
+    assert_eq!(p.approval, Approval::approved("2028-02-29"));
+
+    // no frontmatter: the whole document, no approval
+    for text in [
+        "## Why\n\n---\n",
+        "",
+        "no newline at the end",
+        "--- \n---\n",
+    ] {
+        let p = part(text);
+        assert_eq!((p.approval.clone(), p.body.as_str()), (none.clone(), text));
+    }
+    // an opening line never closed: the whole document, no approval
+    let open = format!(
+        "{}## Why\n",
+        f::approved_on("2026-12-01").trim_end_matches("---\n")
+    );
+    let p = part(&open);
+    assert_eq!((p.approval, p.body.as_str()), (none.clone(), open.as_str()));
+    // the closing line at the very end: an empty body
+    let p = part(&f::approved_on("2026-12-01"));
+    assert_eq!(p.body, "");
+    // what follows the block keeps its own lines `---`
+    let rest = "a\n---\nb\n\n";
+    let p = part(&format!("{}{rest}", f::approved_on("2026-12-01")));
+    assert_eq!(p.body, rest);
+}
