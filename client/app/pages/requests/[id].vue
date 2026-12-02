@@ -3,12 +3,12 @@ import {
   artifactArea,
   canEditDraft,
   currentStep,
+  describeArtifactUnreadable,
   describeBodyUnreadable,
   describeMissingSource,
   formatDateTime,
   historySourceName,
   isDetailBodyUnreadable,
-  missingArtifactSources,
   newestFirst,
   stepStatusText,
 } from "~/utils/requests";
@@ -29,9 +29,17 @@ const history = computed(() => newestFirst(detail.value?.history ?? []));
 const steps = computed(() => [...(detail.value?.steps ?? [])].sort((a, b) => a.position - b.position));
 const current = computed(() => currentStep(detail.value?.steps ?? []));
 const missing = computed(() => (detail.value?.missing_sources ?? []).map(describeMissingSource));
-const artifactMissing = computed(() => missingArtifactSources(detail.value?.missing_sources ?? []).map(describeMissingSource));
 const area = computed(() => (detail.value ? artifactArea(detail.value) : null));
 const present = computed(() => (area.value?.kind === "present" ? area.value : null));
+// The artifact area's sentence when there is no frame: not there yet (with the status word as it is), no
+// change, or could not be read (with the cause).
+const areaText = computed(() => {
+  const a = area.value;
+  if (!a || a.kind === "present") return null;
+  if (a.kind === "unreadable") return { warn: true, text: a.source ? describeArtifactUnreadable(a.source) : `${a.name} を読めません: ${describeArtifactUnreadable(null)}` };
+  if (a.kind === "unset") return { warn: false, text: `change が未記入のため、${a.name} はありません。` };
+  return { warn: false, text: a.status ? `${a.name} はまだありません（状態: ${a.status}）。` : `${a.name} はまだありません。` };
+});
 // One preview for the frame and the card; the screen holds whether it is open.
 const previewOpen = ref(false);
 function openPreview() {
@@ -139,10 +147,7 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
             <h2 class="mb-2 text-sm font-semibold text-highlighted">成果物</h2>
             <div class="flex gap-3 overflow-x-auto">
               <RequestsArtifactCard v-if="present" :name="present.name" :approval="present.approval" @open="openPreview" />
-              <p v-else-if="artifactMissing.length" class="text-sm text-warning" data-testid="artifacts-missing">
-                成果物の情報源が取り出せていません（{{ artifactMissing.map((m) => `${m.name}: ${m.reason}`).join("、") }}）
-              </p>
-              <p v-else class="text-sm text-muted" data-testid="artifacts-empty">成果物はまだありません。</p>
+              <p v-else-if="areaText" class="text-sm" :class="areaText.warn ? 'text-warning' : 'text-muted'" :data-testid="areaText.warn ? 'artifacts-missing' : 'artifacts-empty'">{{ areaText.text }}</p>
             </div>
           </section>
           <RequestsArtifactPreview v-if="present" v-model:open="previewOpen" :request-id="id" :name="present.name" />
