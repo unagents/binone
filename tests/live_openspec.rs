@@ -18,7 +18,8 @@
 //!   With the newer form (`create`, `change`, `update` offered) it creates one
 //!   requirement titled `binone-live-test-<unix time>`, updates its title, and
 //!   checks that the requirement list shows it with the new title; the id is
-//!   printed. It then creates the change `binone-live-test-<unix time>` and
+//!   printed. It then sets its status to `open` and back to `draft`, and
+//!   checks after each that the list shows that status and the new title. It then creates the change `binone-live-test-<unix time>` and
 //!   its proposal, whose text starts with a frontmatter block (`---` lines
 //!   around YAML), and checks that `status` says `done` for `proposal` and that
 //!   `show` returns the text as written, the block at its head (openspec-mcp
@@ -265,7 +266,9 @@ async fn live_openspec_new() {
 }
 
 /// The newer form: one requirement is created, its title updated, and the
-/// requirement list must show it with the new title.
+/// requirement list must show it with the new title. Its status is then set
+/// to `open` and back to `draft` (`params` holds only `status`); after each,
+/// the list must show that status and the new title.
 async fn new_form(r: &OpenSpecRemote, name: &str) {
     let id = r
         .create_requirement(&NewRequirement {
@@ -308,6 +311,47 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
         Some(renamed.as_str()),
         "tool `update` answered success but `list` shows another title"
     );
+    for status in ["open", "draft"] {
+        let got = r
+            .update_requirement(
+                &id,
+                &RequirementUpdate {
+                    status: Some(status.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("tool `update` (requirement {id}, status `{status}`): {e}"));
+        println!("update requirement status to `{status}`: answered id {got}");
+        let listed = r
+            .list_requirements(None)
+            .await
+            .unwrap_or_else(|e| panic!("tool `list` (requirement): {e}"));
+        let found = listed.iter().find(|q| q.id == id);
+        println!(
+            "list after status `{status}`: id {id} present: {}, status: {:?}, title: {:?}",
+            found.is_some(),
+            found.and_then(|q| q.status.clone()),
+            found.and_then(|q| q.title.clone())
+        );
+        assert_eq!(
+            got, id,
+            "tool `update` (status `{status}`) answered a different id"
+        );
+        let found = found.unwrap_or_else(|| {
+            panic!("tool `update` (status `{status}`) answered success for {id}, but `list` (requirement) does not show it")
+        });
+        assert_eq!(
+            found.status.as_deref(),
+            Some(status),
+            "tool `update` answered success for status `{status}` but `list` shows another status"
+        );
+        assert_eq!(
+            found.title.as_deref(),
+            Some(renamed.as_str()),
+            "tool `update` (status `{status}`) changed the title"
+        );
+    }
 }
 
 /// A requirement made with no change is read back with `show` by its `id`
