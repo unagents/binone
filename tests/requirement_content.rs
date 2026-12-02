@@ -2678,3 +2678,126 @@ async fn a_request_kept_in_sqlite_is_read_in_the_store_of_its_project() {
     assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
     assert_eq!(m.state.lock().unwrap().status_stores, vec!["beta"]);
 }
+
+/// The one row of the reported artifact: `(reason, detail)`. The answer is a
+/// success, `artifacts` is empty, and what binone keeps is there.
+fn the_one_row(d: &binone::service::RequestDetail) -> (String, String) {
+    assert!(d.artifacts.is_empty(), "{:?}", d.artifacts);
+    let rows = artifact_rows(d);
+    assert_eq!(rows.len(), 1, "{:?}", d.missing_sources);
+    assert_eq!(rows[0].artifact.as_deref(), Some("proposal"));
+    assert_eq!(rows[0].service, binone::error::ExternalService::OpenSpec);
+    // what binone keeps (lane, steps, history) is in the answer
+    assert_eq!(d.lane, d.request.lane);
+    assert!(!d.lane.as_str().is_empty());
+    let v = serde_json::to_value(d).unwrap();
+    assert!(v["steps"].is_array() && v["history"].is_array(), "{v}");
+    (
+        rows[0].reason.unwrap().as_str().to_string(),
+        rows[0].detail.clone(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_cannot_be_read_gives_an_unavailable_row() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    m.state.lock().unwrap().list_call_fails = true;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unavailable");
+    assert_eq!(
+        detail,
+        "requirement の一覧が読めず、change の名が分からない"
+    );
+    assert!(!m.received.any("status"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_not_in_the_list_gives_an_unreadable_row() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .retain(|q| q.id != id.as_str());
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unreadable");
+    assert!(detail.contains("requirement の一覧に無い"), "{detail}");
+    assert!(detail.contains(id.as_str()), "{detail}");
+    assert!(!m.received.any("status"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_that_does_not_come_gives_an_unavailable_row() {
+    // no answer in time (the mock never answers the change `hang`)
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "hang").await;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unavailable");
+    assert!(detail.contains("status"), "{detail}");
+    // not connected: a request kept in SQLite, no endpoint
+    let plain = service(config_for(None));
+    let mut input = draft("plain", "beta");
+    input.change_ref = Some("add-plain".into());
+    let r = plain.save_draft_routed(input).await.unwrap();
+    let d = plain.request_detail(&r.id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unavailable");
+    assert!(detail.contains("no endpoint is set"), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_status_gives_an_unreadable_row_and_nothing_is_sent() {
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().hide_status = true;
+    let s = service(config_for(Some(&m.url)));
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unreadable");
+    assert!(detail.contains("`status`"), "{detail}");
+    assert!(!m.received.any("status"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_status_gives_its_text_as_it_is() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    m.state.lock().unwrap().status_refused = true;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unreadable");
+    assert_eq!(detail, mock_openspec::STATUS_REFUSED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_openspec_mcp_does_not_have_gives_its_refusal_as_it_is() {
+    let (m, s) = with_mock(Form::V2);
+    // the change is written in the requirement but the mock has no such change
+    let id = made_with_change(&m, &s, "mine", "no-such-change").await;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unreadable");
+    let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
+    let refusal = match remote.status_of_change("alpha", "no-such-change").await {
+        Err(binone::openspec::OpenspecError::ToolFailed(t)) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(detail, refusal);
+    assert!(detail.contains("no-such-change"), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_status_gives_an_unreadable_row() {
+    let (m, s) = with_mock(Form::V2);
+    let id = made_in_change(&m, &s, "mine", "add-auth").await;
+    m.state.lock().unwrap().status_unreadable = true;
+    let d = s.request_detail(&id).await.unwrap();
+    let (reason, detail) = the_one_row(&d);
+    assert_eq!(reason, "unreadable");
+    assert!(detail.contains("cannot be read"), "{detail}");
+}

@@ -1,10 +1,13 @@
 //! The detail of a request as the two entry points that answer it return it
 //! (GraphQL `requestDetail`, MCP `get_request`): [`Service::get_request`] and
-//! the artifacts of the request's change read with `status` (D2).
+//! the artifacts of the request's change read with `status` (D2). When their
+//! presence cannot be read, the answer still succeeds: `artifacts` is empty
+//! and one row of the artifact is put in `missing_sources` (D7).
 
 use super::requirement::Listing;
 use super::*;
-use crate::content::store_for;
+use crate::content::{store_for, ARTIFACT_ITEM};
+use crate::openspec::OpenspecError;
 
 /// The artifact the detail reports, by its name in openspec-mcp (a value: the
 /// code names no artifact).
@@ -19,7 +22,12 @@ enum ChangeOf {
     Unset,
     /// The change `change` of the store `store`.
     Known { store: String, change: String },
+    /// The change cannot be known: the row that says why.
+    Unknown(MissingSource),
 }
+
+/// Detail of the row when the requirement list cannot be read.
+const UNLISTABLE_DETAIL: &str = "requirement の一覧が読めず、change の名が分からない";
 
 impl Service {
     /// The detail of a request with `artifacts`: [`Service::get_request`],
@@ -29,9 +37,13 @@ impl Service {
     /// neither `status` nor `show`.
     pub async fn request_detail(&self, id: &RequestId) -> Result<RequestDetail> {
         let (mut detail, listing) = self.read_detail(id).await?;
-        let change_of = self.change_of(&detail, listing);
-        if let ChangeOf::Known { store, change } = change_of {
-            detail.artifacts = self.artifacts_of(&store, &change).await;
+        match self.change_of(&detail, listing) {
+            ChangeOf::Unset => {}
+            ChangeOf::Unknown(row) => detail.missing_sources.push(row),
+            ChangeOf::Known { store, change } => match self.artifacts_of(&store, &change).await {
+                Ok(v) => detail.artifacts = v,
+                Err(row) => detail.missing_sources.push(row),
+            },
         }
         Ok(detail)
     }
@@ -43,7 +55,24 @@ impl Service {
         let change = detail.request.change_ref.clone().filter(|c| !c.is_empty());
         let store = match listing {
             None => store_for(&detail.request.project, &self.config.openspec.store),
-            Some((store, _)) => store,
+            Some((_, Listing::Unlistable)) => {
+                return ChangeOf::Unknown(artifact_row(
+                    ErrorKind::ExternalUnavailable,
+                    MissingReason::Unavailable,
+                    UNLISTABLE_DETAIL.into(),
+                ))
+            }
+            Some((store, Listing::Absent)) => {
+                return ChangeOf::Unknown(artifact_row(
+                    ErrorKind::NotFound,
+                    MissingReason::Unreadable,
+                    format!(
+                        "依頼 {} が store {store} の requirement の一覧に無い",
+                        detail.request.id
+                    ),
+                ))
+            }
+            Some((store, Listing::Found)) => store,
         };
         match change {
             None => ChangeOf::Unset,
@@ -53,11 +82,19 @@ impl Service {
 
     /// The artifacts `status` reports for `change` in `store` (the reported
     /// one only). Present only when its word is `done`.
-    async fn artifacts_of(&self, store: &str, change: &str) -> Vec<ArtifactState> {
-        let Ok(status) = self.boundaries.openspec.change_status(store, change).await else {
-            return Vec::new();
-        };
-        status
+    /// When `status` cannot be read: the row that says why.
+    async fn artifacts_of(
+        &self,
+        store: &str,
+        change: &str,
+    ) -> std::result::Result<Vec<ArtifactState>, MissingSource> {
+        let status = self
+            .boundaries
+            .openspec
+            .change_status(store, change)
+            .await
+            .map_err(status_row)?;
+        Ok(status
             .artifacts
             .into_iter()
             .filter(|a| a.id == REPORTED_ARTIFACT)
@@ -68,6 +105,40 @@ impl Service {
                 status: a.status,
                 approval: Approval::none(),
             })
-            .collect()
+            .collect())
+    }
+}
+
+/// The row of the reported artifact for a `status` that could not be read:
+/// `unavailable` when openspec-mcp was not reached (or not connected, or did
+/// not answer in time); `unreadable` when it answered: a refusal (its text as
+/// it is), an answer that cannot be read, or a tool or input it lacks.
+fn status_row(e: OpenspecError) -> MissingSource {
+    let kind = CoreError::from(e.clone()).kind();
+    let (reason, detail) = match e {
+        OpenspecError::Unavailable(_)
+        | OpenspecError::ConnectionLost { .. }
+        | OpenspecError::Timeout { .. } => (MissingReason::Unavailable, e.to_string()),
+        OpenspecError::ToolFailed(text) => (MissingReason::Unreadable, text),
+        OpenspecError::NotSupported { missing, .. } => (
+            MissingReason::Unreadable,
+            format!("openspec-mcp does not offer what reading `status` needs: {missing}"),
+        ),
+        e @ (OpenspecError::BadAnswer { .. } | OpenspecError::Unsupported(_)) => {
+            (MissingReason::Unreadable, e.to_string())
+        }
+    };
+    artifact_row(kind, reason, detail)
+}
+
+/// A row of `missing_sources` for the reported artifact.
+fn artifact_row(kind: ErrorKind, reason: MissingReason, detail: String) -> MissingSource {
+    MissingSource {
+        service: ExternalService::OpenSpec,
+        kind,
+        detail,
+        item: Some(ARTIFACT_ITEM.into()),
+        reason: Some(reason),
+        artifact: Some(REPORTED_ARTIFACT.into()),
     }
 }
