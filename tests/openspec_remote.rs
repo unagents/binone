@@ -583,7 +583,6 @@ async fn f_unsupported_operations_are_told_apart() {
     let r = OpenSpecRemote::new(cfg("http://127.0.0.1:1/mcp"));
     let rid = RequestId::generate();
     let errs = vec![
-        r.get_artifact(&rid, "proposal").await.unwrap_err(),
         r.register_conversation(&rid, "c").await.unwrap_err(),
         r.get_conversation(&rid).await.unwrap_err(),
     ];
@@ -600,9 +599,9 @@ async fn f_unsupported_operations_are_told_apart() {
             other => panic!("{other:?}"),
         }
     }
-    // all 7 operations map to a distinguishable error with a stated gap
+    // all 6 operations map to a distinguishable error with a stated gap
     // (openspec-mcp has no history, so there is no history operation to refuse)
-    assert_eq!(UNSUPPORTED_OPERATIONS.len(), 7);
+    assert_eq!(UNSUPPORTED_OPERATIONS.len(), 6);
     let mut names = std::collections::HashSet::new();
     for op in UNSUPPORTED_OPERATIONS {
         let e = OpenspecError::Unsupported(op);

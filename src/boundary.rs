@@ -43,11 +43,11 @@ pub struct ExternalHistoryEntry {
     pub summary: String,
 }
 
-/// An artifact (proposal etc.) with the version it was read at.
+/// The content of an artifact of a request: its name and its text, a
+/// frontmatter block at its head cut off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
     pub artifact_ref: String,
-    pub version: i64,
     pub content: String,
 }
 
@@ -68,9 +68,6 @@ pub trait BantouClient: Send + Sync {
 
 #[async_trait]
 pub trait OpenSpecClient: Send + Sync {
-    /// Artifact content of a request (e.g. a proposal) with its version.
-    async fn get_artifact(&self, request: &RequestId, artifact_ref: &str) -> Result<Artifact>;
-
     /// Register / fetch the request <-> conversation identifier mapping.
     async fn register_conversation(&self, request: &RequestId, conversation_id: &str)
         -> Result<()>;
@@ -228,9 +225,6 @@ impl BantouClient for UnconnectedBantou {
 
 #[async_trait]
 impl OpenSpecClient for UnconnectedOpenSpec {
-    async fn get_artifact(&self, _: &RequestId, _: &str) -> Result<Artifact> {
-        Err(CoreError::not_connected(ExternalService::OpenSpec))
-    }
     async fn register_conversation(&self, _: &RequestId, _: &str) -> Result<()> {
         Err(CoreError::not_connected(ExternalService::OpenSpec))
     }

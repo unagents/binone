@@ -7,6 +7,7 @@
 use super::requirement::Listing;
 use super::*;
 use crate::content::{store_for, ARTIFACT_ITEM};
+use crate::error::UnavailableReason;
 use crate::frontmatter;
 use crate::openspec::OpenspecError;
 
@@ -47,6 +48,59 @@ impl Service {
             },
         }
         Ok(detail)
+    }
+
+    /// The content of the artifact `artifact` of a request: its document read
+    /// with `show` in the request's store (D6, as for [`Service::request_detail`]),
+    /// the frontmatter block at its head cut off (the whole text when there is
+    /// none, or its opening line is never closed). No approval and no version.
+    /// Only the reported artifact is offered: any other name is an input
+    /// error, and nothing is sent. A request with no change is not found, and
+    /// nothing is sent. A document that cannot be read is a failure that says
+    /// why, never an empty text.
+    pub(super) async fn artifact_content(
+        &self,
+        id: &RequestId,
+        artifact: &str,
+    ) -> Result<Artifact> {
+        if artifact.trim().is_empty() {
+            return Err(CoreError::InvalidInput("artifact_ref is empty".into()));
+        }
+        if artifact != REPORTED_ARTIFACT {
+            self.load(id)?;
+            return Err(CoreError::InvalidInput(format!(
+                "artifact_ref {artifact:?} is not offered: only {REPORTED_ARTIFACT:?} is"
+            )));
+        }
+        let (detail, listing) = self.read_detail(id).await?;
+        let (store, change) = match self.change_of(&detail, listing) {
+            ChangeOf::Known { store, change } => (store, change),
+            ChangeOf::Unset => {
+                return Err(CoreError::NotFound(format!(
+                    "依頼 {id} に change が結び付いていない"
+                )))
+            }
+            ChangeOf::Unknown(row) => {
+                return Err(match row.kind {
+                    ErrorKind::NotFound => CoreError::NotFound(row.detail),
+                    _ => CoreError::ExternalUnavailable {
+                        service: ExternalService::OpenSpec,
+                        reason: UnavailableReason::ConnectionFailed,
+                        detail: row.detail,
+                    },
+                })
+            }
+        };
+        let text = self
+            .boundaries
+            .openspec
+            .document_text(&store, &change, artifact)
+            .await
+            .map_err(CoreError::from)?;
+        Ok(Artifact {
+            artifact_ref: artifact.to_string(),
+            content: frontmatter::part(&text).body,
+        })
     }
 
     /// The store and change of a request: for a request kept as a requirement

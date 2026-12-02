@@ -404,6 +404,8 @@ pub struct StateV2 {
     pub shows: Vec<(String, String)>,
     /// `show` is received and never answered.
     pub show_hang: bool,
+    /// `show` of a document by change answers without the item `body`.
+    pub show_without_body: bool,
     /// Be 2.1.0: `show` takes `id` (required: `store`, `artifact`) and the
     /// server says version "2.1.0". Read when a session is made; false = 2.0.0.
     pub show_by_id: bool,
@@ -899,6 +901,9 @@ impl MockV2 {
                 });
                 if let Some(c) = &d.capability {
                     o["capability"] = c.clone().into();
+                }
+                if st.show_without_body {
+                    o.as_object_mut().unwrap().remove("body");
                 }
                 ok(o.to_string(), "")
             }

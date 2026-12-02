@@ -38,7 +38,7 @@
 //! insertion point for headers added at connect time (the names and shape of
 //! the schema-discovery header are not decided here).
 
-use crate::boundary::{Artifact, OpenSpecClient};
+use crate::boundary::OpenSpecClient;
 use crate::config::{Config, OpenSpecSection};
 use crate::error::{CoreError, ExternalService, Result, UnavailableReason};
 use crate::model::RequestId;
@@ -66,18 +66,16 @@ pub enum Operation {
     SchemaRegister,
     InstructionGet,
     ArtifactRegister,
-    ArtifactGet,
     ConversationLinkRegister,
     ConversationLinkGet,
 }
 
 /// Every unsupported operation.
-pub const UNSUPPORTED_OPERATIONS: [Operation; 7] = [
+pub const UNSUPPORTED_OPERATIONS: [Operation; 6] = [
     Operation::SchemaGet,
     Operation::SchemaRegister,
     Operation::InstructionGet,
     Operation::ArtifactRegister,
-    Operation::ArtifactGet,
     Operation::ConversationLinkRegister,
     Operation::ConversationLinkGet,
 ];
@@ -89,7 +87,6 @@ impl Operation {
             Self::SchemaRegister => "schema_register",
             Self::InstructionGet => "instruction_get",
             Self::ArtifactRegister => "artifact_register",
-            Self::ArtifactGet => "artifact_get",
             Self::ConversationLinkRegister => "conversation_link_register",
             Self::ConversationLinkGet => "conversation_link_get",
         }
@@ -102,7 +99,6 @@ impl Operation {
             Self::SchemaRegister => "a tool that registers a custom schema",
             Self::InstructionGet => "an instruction tool (only list/new/status are exposed)",
             Self::ArtifactRegister => "an artifact registration entry",
-            Self::ArtifactGet => "an artifact read tool",
             Self::ConversationLinkRegister | Self::ConversationLinkGet => {
                 "a request/conversation-id link"
             }
@@ -1331,9 +1327,6 @@ fn unsupported<T>(op: Operation) -> Result<T> {
 
 #[async_trait]
 impl OpenSpecClient for OpenSpecRemote {
-    async fn get_artifact(&self, _: &RequestId, _: &str) -> Result<Artifact> {
-        unsupported(Operation::ArtifactGet)
-    }
     async fn register_conversation(&self, _: &RequestId, _: &str) -> Result<()> {
         unsupported(Operation::ConversationLinkRegister)
     }
@@ -1353,7 +1346,29 @@ impl OpenSpecClient for OpenSpecRemote {
         change: &str,
         artifact: &str,
     ) -> std::result::Result<String, OpenspecError> {
-        Ok(self.show_document_in(store, change, artifact).await?.body)
+        let mut a = Args::new();
+        a.insert("change".into(), change.into());
+        a.insert("artifact".into(), artifact.into());
+        let text = self.read_call_in(store, "show", a).await?;
+        let bad = |detail| OpenspecError::BadAnswer {
+            tool: "show",
+            detail,
+        };
+        let doc = parse_artifact_show(&text).map_err(bad)?;
+        // `parse_artifact_show` reads a missing `body` as empty; here a
+        // document without one is an answer that cannot be read, not an
+        // empty document.
+        let has_body = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("body").map(|b| b.is_string()))
+            .unwrap_or(false);
+        if !has_body {
+            return Err(bad(format!(
+                "`show` answered without the item `body`: {}",
+                head(&text)
+            )));
+        }
+        Ok(doc.body)
     }
 }
 

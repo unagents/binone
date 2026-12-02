@@ -876,15 +876,10 @@ impl Service {
         Ok((detail, listing))
     }
 
+    /// The content of the artifact `artifact_ref` of a request: only
+    /// `proposal` is offered; see [`Service::artifact_content`].
     pub async fn get_artifact(&self, id: &RequestId, artifact_ref: &str) -> Result<Artifact> {
-        self.load(id)?;
-        if artifact_ref.trim().is_empty() {
-            return Err(CoreError::InvalidInput("artifact_ref is empty".into()));
-        }
-        self.boundaries
-            .openspec
-            .get_artifact(id, artifact_ref)
-            .await
+        self.artifact_content(id, artifact_ref).await
     }
 
     // ---- conversation id (kept by openspec-mcp, so external) -------------

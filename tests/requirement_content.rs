@@ -2928,3 +2928,64 @@ async fn reading_again_gives_the_approval_written_since() {
         Some("2026-12-02")
     );
 }
+
+// ---------------------------------------------------------------- content of an artifact
+
+/// A request kept in SQLite in the project `beta`, with the change `change`,
+/// read through the mock.
+async fn sqlite_request_with_change(m: &Mockd, change: &str) -> (Arc<Service>, RequestId) {
+    let s = service(config_for(Some(&m.url)));
+    let mut input = draft("kept here", "beta");
+    input.change_ref = Some(change.into());
+    let r = s.save_draft_routed(input).await.unwrap();
+    put_change(m, change);
+    (s, r.id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_content_is_the_text_after_the_frontmatter_unchanged() {
+    let m = Mockd::start(Form::V2);
+    let (s, id) = sqlite_request_with_change(&m, "add-text").await;
+    // no frontmatter: the whole text, its last line break included
+    let plain = "## Why\n\nbecause\n\n";
+    put_document(&m, "beta", "add-text", plain);
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(
+        (a.artifact_ref.as_str(), a.content.as_str()),
+        ("proposal", plain)
+    );
+    // a frontmatter block: only what follows it, unchanged
+    let block = frontmatter_data::approved_on("2026-12-01");
+    put_document(&m, "beta", "add-text", &format!("{block}{plain}"));
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(a.content, plain);
+    for line in block.lines().filter(|l| *l != "---") {
+        assert!(!a.content.contains(line), "{line}");
+    }
+    // an opening line never closed: the whole text
+    let open = format!("---\n{}: x\n{plain}", binone::frontmatter::APPROVAL_KEY);
+    put_document(&m, "beta", "add-text", &open);
+    let a = s.get_artifact(&id, "proposal").await.unwrap();
+    assert_eq!(a.content, open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_show_answer_without_body_is_a_bad_answer_not_an_empty_text() {
+    use binone::boundary::OpenSpecClient;
+    let m = Mockd::start(Form::V2);
+    let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
+    put_change(&m, "add-none");
+    put_document(&m, "default", "add-none", "## Why\n");
+    m.state.lock().unwrap().show_without_body = true;
+    let e = remote
+        .document_text("default", "add-none", "proposal")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            binone::openspec::OpenspecError::BadAnswer { tool: "show", .. }
+        ),
+        "{e:?}"
+    );
+}
