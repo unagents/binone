@@ -426,7 +426,7 @@ impl Service {
         Ok(SubmitCheck::from_judgment(id, j.map(|_| ())))
     }
 
-    /// draft -> todo. A requirement gets `status: open` in openspec-mcp
+    /// draft -> todo. A requirement gets `steps: open` in openspec-mcp
     /// first, then binone records the lane; a lane change that cannot be
     /// recorded is followed by an attempt to put the status back to `draft`.
     pub async fn submit_request_routed(&self, id: &RequestId, version: Version) -> Result<Request> {
@@ -446,7 +446,7 @@ impl Service {
             status: Some(status_for_lane(Lane::TODO).into()),
             ..Default::default()
         };
-        let mut attempted = serde_json::json!({ "id": id.as_str(), "status": STATUS_OPEN });
+        let mut attempted = serde_json::json!({ "id": id.as_str(), "steps": STATUS_OPEN });
         if let Err(e) = self
             .boundaries
             .requirements
@@ -508,7 +508,7 @@ impl Service {
     ///
     /// SQLite-only items behave as in [`Service::submit_requests`]. When some
     /// items are requirements: every item is judged first (nothing is sent if
-    /// one is refused); then the `status: open` updates are sent one by one,
+    /// one is refused); then the `steps: open` updates are sent one by one,
     /// in input order; only when all succeeded is SQLite written, in one
     /// transaction. If an update fails (or its answer is lost), the ones done
     /// (and the failed one, when its outcome is unknown) are returned to
@@ -708,7 +708,7 @@ impl Service {
                     item(
                         i,
                         RefusalCode::ContentUpdateFailed,
-                        format!("openspec-mcp did not take `status: open`: {e}{tail}"),
+                        format!("openspec-mcp did not take `steps: open`: {e}{tail}"),
                     )
                 } else if unreverted.contains(&i) {
                     item(
@@ -806,7 +806,7 @@ impl Service {
                 project: String::new(),
                 kind: String::new(),
                 tags: vec![],
-                lane: lane_for_status(q.status.as_deref()),
+                lane: lane_for_status(Some(q.state())),
                 current_step: None,
                 updated_ms: q.updated_at.unwrap_or(0),
                 change: q.change.clone(),

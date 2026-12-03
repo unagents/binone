@@ -149,7 +149,7 @@ async fn live_openspec_read_only() {
                 "requirement list: {} requirement(s) read: [{}]",
                 reqs.len(),
                 reqs.iter()
-                    .map(|q| format!("{}:{}", q.id, q.status.as_deref().unwrap_or("(no status)")))
+                    .map(|q| format!("{}:{}", q.id, q.state()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -274,6 +274,7 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
         .create_requirement(&NewRequirement {
             title: name.to_string(),
             body: "made by binone's live test; safe to delete".into(),
+            status: Some("draft".into()), // sent as `steps` (5.0.0 refuses `status`)
             ..Default::default()
         })
         .await
@@ -331,7 +332,7 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
         println!(
             "list after status `{status}`: id {id} present: {}, status: {:?}, title: {:?}",
             found.is_some(),
-            found.and_then(|q| q.status.clone()),
+            found.map(|q| q.state().to_string()),
             found.and_then(|q| q.title.clone())
         );
         assert_eq!(
@@ -342,7 +343,7 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
             panic!("tool `update` (status `{status}`) answered success for {id}, but `list` (requirement) does not show it")
         });
         assert_eq!(
-            found.status.as_deref(),
+            Some(found.state()),
             Some(status),
             "tool `update` answered success for status `{status}` but `list` shows another status"
         );
