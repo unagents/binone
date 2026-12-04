@@ -1334,8 +1334,10 @@ async fn the_list_is_one_list_per_store_and_one_show_per_requirement() {
         .unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(show_calls(&m).len(), shows + 2, "{:?}", show_calls(&m));
+    // one `list` per store read: the project's store and the default store
     let listed = m.received.tags("list");
-    eprintln!("LISTS {:?}", &listed[lists..]);
+    // (the mock's tag is the artifact listed, not the store)
+    assert_eq!(listed.len() - lists, 2, "{:?}", &listed[lists..]);
 
     let (_m, s) = with_mock_shape(false);
     made(&s, "a", "alpha").await;
@@ -1343,6 +1345,36 @@ async fn the_list_is_one_list_per_store_and_one_show_per_requirement() {
         .list_requests_routed(&ListFilter::default())
         .await
         .is_err());
+}
+
+/// A list or show that fails keeps its kind (a lost connection stays
+/// `connection_failed`, a refusal stays `refused`) and names the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_list_keeps_the_kind_of_its_failure_and_names_the_store() {
+    let (m, s) = with_mock_21();
+    made(&s, "mine", "alpha").await;
+    m.state.lock().unwrap().list_refused_stores = vec!["alpha".into()];
+    let e = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, CoreError::ExternalUnavailable { reason, .. } if reason.as_str() == "refused"),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("alpha"), "{e}");
+    m.state.lock().unwrap().list_refused_stores.clear();
+
+    // the peer is gone: the failure is a connection failure
+    drop(m);
+    let e = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, CoreError::ExternalUnavailable { reason, .. } if reason.as_str() == "connection_failed"),
+        "{e:?}"
+    );
 }
 
 /// The list without managed fields is one `list` per store and no `show`:

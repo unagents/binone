@@ -54,6 +54,29 @@ fn content_err(e: OpenspecError, attempted: serde_json::Value) -> CoreError {
     }
 }
 
+/// The failure as [`CoreError::from`] makes it (its kind kept), with where it
+/// happened added to its detail.
+fn with_context(e: OpenspecError, context: String) -> CoreError {
+    match CoreError::from(e) {
+        CoreError::ExternalUnavailable {
+            service,
+            reason,
+            detail,
+        } => CoreError::ExternalUnavailable {
+            service,
+            reason,
+            detail: format!("{context}: {detail}"),
+        },
+        CoreError::ExternalOutcomeUnknown { service, detail } => {
+            CoreError::ExternalOutcomeUnknown {
+                service,
+                detail: format!("{context}: {detail}"),
+            }
+        }
+        other => other,
+    }
+}
+
 /// How many `show` the list view has in flight at once.
 const LIST_SHOW_AT_ONCE: usize = 8;
 
@@ -900,12 +923,12 @@ impl Service {
             if seen_stores.contains(&st) {
                 continue;
             }
-            let items = self.boundaries.requirements.list(&st).await.map_err(|e| {
-                content_err(
-                    OpenspecError::ToolFailed(format!("store {st} could not be listed: {e}")),
-                    serde_json::Value::Null,
-                )
-            })?;
+            let items = self
+                .boundaries
+                .requirements
+                .list(&st)
+                .await
+                .map_err(|e| with_context(e, format!("store {st} could not be listed")))?;
             seen_stores.push(st.clone());
             for i in items {
                 if ids.insert(i.id.clone()) {
@@ -938,16 +961,13 @@ impl Service {
             .collect())
     }
 
-    /// Requests for the list view. With openspec-mcp configured, the
-    /// requirements it lists (in the registered projects' stores, then the
-    /// default store) are joined with binone's managed fields and lanes; a
-    /// requirement binone has no row for gets its lane from its status and
-    /// empty managed fields. Rows kept in SQLite are listed as before.
+    /// Requests for the list view: the requirements openspec-mcp lists (in
+    /// the registered projects' stores, then the default store), one `list`
+    /// per store and one `show` per requirement; title, change, version, the
+    /// managed items and the lane (from the state) come from the requirement.
+    /// Fails when no endpoint is set or any list or show fails.
     pub async fn list_requests_routed(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
         self.ensure_connected()?;
-        if !self.requirements_configured() {
-            return self.list_requests(filter);
-        }
         self.ensure_requirements_supported().await?;
         let found = self.list_stores_once().await?;
         let shown: Vec<Result<RequirementDoc>> = futures_util::stream::iter(
@@ -1018,24 +1038,22 @@ impl Service {
     /// `show` of one listed requirement for the list view; any failure fails
     /// the list and names the store and the id.
     async fn show_for_list(&self, store: &str, item: RequirementSummary) -> Result<RequirementDoc> {
-        let fail = |why: String| {
-            content_err(
-                OpenspecError::ToolFailed(format!(
-                    "requirement {} of store {store} could not be shown: {why}",
-                    item.id
-                )),
-                serde_json::Value::Null,
-            )
-        };
+        let ctx = format!(
+            "requirement {} of store {store} could not be shown",
+            item.id
+        );
         let docs = self
             .boundaries
             .requirements
             .show_requirement_by_id(store, &item.id)
             .await
-            .map_err(|e| fail(e.to_string()))?;
-        docs.into_iter()
-            .find(|d| d.id == item.id)
-            .ok_or_else(|| fail("show did not return it".into()))
+            .map_err(|e| with_context(e, ctx.clone()))?;
+        docs.into_iter().find(|d| d.id == item.id).ok_or_else(|| {
+            with_context(
+                OpenspecError::ToolFailed("show did not return it".into()),
+                ctx,
+            )
+        })
     }
 
     /// One request read from its requirement (D4): the store from
