@@ -297,6 +297,13 @@ impl BinoneMcp {
     }
 
     #[tool(
+        description = "List requests with their lane, change and version only (id, title, lane, change, version, updated_ms): one list per store, no show, no project, kind or tags. A store that cannot be listed fails the whole call."
+    )]
+    async fn list_request_lanes(&self) -> Result<String, String> {
+        ok(&self.svc.list_request_lanes().await.map_err(fail)?)
+    }
+
+    #[tool(
         description = "One request with steps, waits, history, the information sources that could not be read (missing_sources; never read as empty), and artifacts: the artifacts of the request's change as openspec-mcp's status reports them (only the proposal), each with name, status (openspec-mcp's word as it is), present (status said done: the file is there; not completion, not approval) and approval (state approved with approved_at YYYY-MM-DD, or state none). When that cannot be read, artifacts is empty and missing_sources has a row with item artifact and artifact naming it."
     )]
     async fn get_request(&self, Parameters(a): Parameters<IdArgs>) -> Result<String, String> {

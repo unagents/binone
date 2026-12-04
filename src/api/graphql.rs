@@ -8,8 +8,8 @@ use crate::error::{CoreError, ErrorKind};
 use crate::model::{Notification, Wait};
 use crate::model::{QuestionId, Request, RequestId, Version};
 use crate::service::{
-    AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestSummary, SaveDraft, Service,
-    SettingsView, SortOrder, SubmitBatch, SubmitCheck,
+    AgentMcpConfig, AnswerQuestion, DecideApproval, ListFilter, RequestLane, RequestSummary,
+    SaveDraft, Service, SettingsView, SortOrder, SubmitBatch, SubmitCheck,
 };
 use async_graphql::{
     Context, EmptySubscription, ErrorExtensions, InputObject, Json, Object, Result, Schema,
@@ -168,6 +168,33 @@ impl From<RequestSummary> for GqlSummary {
     }
 }
 
+/// A request of the list that has no managed field.
+#[derive(SimpleObject)]
+pub struct GqlLane {
+    pub id: String,
+    /// The update time of the requirement.
+    pub version: i64,
+    pub title: String,
+    /// The lane read from the state of the requirement.
+    pub lane: String,
+    pub updated_ms: i64,
+    /// Name of the change of the request; null = not written yet.
+    pub change: Option<String>,
+}
+
+impl From<RequestLane> for GqlLane {
+    fn from(r: RequestLane) -> Self {
+        Self {
+            id: r.id.as_str().to_string(),
+            version: r.version.0,
+            title: r.title,
+            lane: r.lane.0,
+            updated_ms: r.updated_ms,
+            change: r.change,
+        }
+    }
+}
+
 #[derive(InputObject)]
 pub struct SaveDraftInput {
     /// Omit to create; set together with `version` to update.
@@ -300,6 +327,19 @@ impl Query {
         };
         Ok(svc(ctx)?
             .list_requests_routed(&filter)
+            .await
+            .map_err(gql_err)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Requests with their lane, change and version only: one `list` per
+    /// store, no `show`, no project, kind or tags. Fails whole when a store
+    /// cannot be listed.
+    async fn request_lanes(&self, ctx: &Context<'_>) -> Result<Vec<GqlLane>> {
+        Ok(svc(ctx)?
+            .list_request_lanes()
             .await
             .map_err(gql_err)?
             .into_iter()

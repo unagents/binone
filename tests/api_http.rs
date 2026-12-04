@@ -311,12 +311,12 @@ async fn list_filters_or_within_and_across() {
     let k = get_key(&r).await;
     let p = "203.0.113.3";
     mock.state.lock().unwrap().show_by_id = true;
-    let specs = [
+    let combos = [
         ("p1", "feature", vec!["a"]),
         ("p1", "bug", vec!["b"]),
         ("p2", "feature", vec!["a", "b"]),
     ];
-    for (proj, kind, tags) in &specs {
+    for (proj, kind, tags) in &combos {
         seed(&svc, "t", proj, kind, tags).await;
     }
     assert_eq!(mock.requirement_count(), 3);
@@ -324,7 +324,7 @@ async fn list_filters_or_within_and_across() {
     {
         let mut st = mock.state.lock().unwrap();
         let ids: Vec<String> = st.requirements.iter().map(|r| r.id.clone()).collect();
-        for (id, (proj, kind, tags)) in ids.iter().zip(&specs) {
+        for (id, (proj, kind, tags)) in ids.iter().zip(&combos) {
             st.manage_requirement(id, proj, kind, tags);
         }
     }

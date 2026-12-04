@@ -295,6 +295,7 @@ async fn mcp_tools_share_the_service_with_graphql() {
     // artifact read fail with not_connected
     for (tool, args) in [
         ("list_requests", json!({})),
+        ("list_request_lanes", json!({})),
         ("check_submit_request", json!({"id": "x", "version": 1})),
         ("submit_request", json!({"id": "x", "version": 1})),
         (

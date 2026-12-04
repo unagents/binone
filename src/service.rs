@@ -128,6 +128,21 @@ pub struct RequestSummary {
     pub change: Option<String>,
 }
 
+/// A request of the list view that carries no managed field: the lane, the
+/// change and the version only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestLane {
+    pub id: RequestId,
+    /// The update time of the requirement.
+    pub version: Version,
+    pub title: String,
+    /// The lane read from the state of the requirement.
+    pub lane: Lane,
+    pub updated_ms: i64,
+    /// Name of the change of the requirement; `None` = not written yet.
+    pub change: Option<String>,
+}
+
 /// Result of the judgment "may this draft become a todo?" for one request.
 /// `code` / `missing` / `message` are only meaningful when `ok` is false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

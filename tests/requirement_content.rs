@@ -1345,6 +1345,97 @@ async fn the_list_is_one_list_per_store_and_one_show_per_requirement() {
         .is_err());
 }
 
+/// The list without managed fields is one `list` per store and no `show`:
+/// requirements made elsewhere are in it, deleted ones are not, a body that
+/// `show` cannot read does not fail it, and a row has no managed field.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lanes_list_is_lists_only_and_carries_no_managed_field() {
+    let (m, s) = with_mock_21();
+    let mine = made(&s, "mine", "alpha").await;
+    let gone = made(&s, "gone", "alpha").await;
+    let hidden = made(&s, "hidden", "alpha").await;
+    {
+        let mut st = m.state.lock().unwrap();
+        st.manage_requirement(mine.id.as_str(), "alpha", "task", &["ui"]);
+        st.requirements.push(Requirement {
+            id: "00000000-0000-4000-8000-000000000009".into(),
+            store: "default".into(),
+            title: "theirs".into(),
+            status: "open".into(),
+            legacy: false,
+            change: Some("some-change".into()),
+            body: "no frontmatter".into(),
+            updated_at: 1_796_238_803_662,
+        });
+        st.remove_requirement(gone.id.as_str());
+        // `show` cannot read this one
+        st.show_omit.push(hidden.id.to_string());
+    }
+    let shows = show_calls(&m).len();
+    let rows = s.list_request_lanes().await.unwrap();
+    assert_eq!(show_calls(&m).len(), shows, "no show is called");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r.id != gone.id));
+    assert!(rows.iter().any(|r| r.id == hidden.id));
+    let theirs = rows.iter().find(|r| r.title == "theirs").unwrap();
+    assert_eq!(theirs.lane.as_str(), Lane::TODO);
+    assert_eq!(theirs.change.as_deref(), Some("some-change"));
+    assert_eq!(theirs.version, Version(1_796_238_803_662));
+    let own = rows.iter().find(|r| r.id == mine.id).unwrap();
+    assert_eq!(own.lane.as_str(), Lane::DRAFT);
+    assert_eq!(
+        own.version,
+        Version(m.requirement(mine.id.as_str()).updated_at)
+    );
+    // the row has no protocol, project, kind or tags
+    let v = serde_json::to_value(own).unwrap();
+    for k in ["protocol", "project", "kind", "tags"] {
+        assert!(v.get(k).is_none(), "{k} in {v}");
+    }
+}
+
+/// A store that cannot be listed fails the whole list, and so does a missing
+/// endpoint (`not_connected`); both entries answer the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lanes_list_fails_whole_and_both_entries_answer_alike() {
+    let (m, s) = with_mock_21();
+    let a = made(&s, "mine", "alpha").await;
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
+    let g = gql(
+        &h,
+        &k,
+        "{ requestLanes { id version title lane updatedMs change } }",
+        json!({}),
+    )
+    .await;
+    assert!(g["errors"].is_null(), "{g}");
+    let (err, d) = mcp.call("list_request_lanes", json!({})).await;
+    assert!(!err, "{d}");
+    let rows = g["data"]["requestLanes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], a.id.as_str());
+    assert_eq!(rows[0]["lane"], "draft");
+    assert_eq!(d[0]["id"], rows[0]["id"]);
+    assert_eq!(d[0]["lane"], rows[0]["lane"]);
+    assert_eq!(d[0]["version"], rows[0]["version"]);
+    assert_eq!(d[0]["title"], rows[0]["title"]);
+
+    m.state.lock().unwrap().list_call_fails = true;
+    let e = s.list_request_lanes().await.unwrap_err();
+    assert!(e.to_string().contains("alpha"), "{e}");
+    let g = gql(&h, &k, "{ requestLanes { id } }", json!({})).await;
+    assert!(!g["errors"].is_null(), "{g}");
+    let (err, _) = mcp.call("list_request_lanes", json!({})).await;
+    assert!(err);
+
+    let s = service(config_for(None));
+    let e = s.list_request_lanes().await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert!(e.to_string().contains("not_connected"), "{e}");
+}
+
 // ---------------------------------------------------------------- GraphQL = MCP
 
 /// The same through both entries, in both shapes of the peer: the body of a

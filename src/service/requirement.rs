@@ -888,19 +888,11 @@ impl Service {
 
     // ---- read ------------------------------------------------------------
 
-    /// Requests for the list view. With openspec-mcp configured, the
-    /// requirements it lists (in the registered projects' stores, then the
-    /// default store) are joined with binone's managed fields and lanes; a
-    /// requirement binone has no row for gets its lane from its status and
-    /// empty managed fields. Rows kept in SQLite are listed as before.
-    pub async fn list_requests_routed(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
-        self.ensure_connected()?;
-        if !self.requirements_configured() {
-            return self.list_requests(filter);
-        }
+    /// `list` of each store to read, once each, in reading order (design D3):
+    /// the first store that lists an id keeps it. Any store that cannot be
+    /// listed fails all of it and is named.
+    async fn list_stores_once(&self) -> Result<Vec<(String, RequirementSummary)>> {
         let stores = self.stores_to_read()?;
-        self.ensure_requirements_supported().await?;
-        // D3: the first store (in reading order) that lists an id keeps it.
         let mut seen_stores: Vec<String> = Vec::new();
         let mut found: Vec<(String, RequirementSummary)> = Vec::new();
         let mut ids = std::collections::HashSet::new();
@@ -921,6 +913,43 @@ impl Service {
                 }
             }
         }
+        Ok(found)
+    }
+
+    /// Requests for the list view that needs no managed field: one `list` per
+    /// store and no `show` (design D5). Id, title, lane (from the state),
+    /// change and version (the update time) only.
+    pub async fn list_request_lanes(&self) -> Result<Vec<RequestLane>> {
+        self.ensure_connected()?;
+        let found = self.list_stores_once().await?;
+        Ok(found
+            .into_iter()
+            .map(|(_, i)| {
+                let at = i.updated_at.unwrap_or(0);
+                RequestLane {
+                    lane: lane_for_status(Some(i.state())),
+                    id: RequestId::new(i.id),
+                    version: Version(at),
+                    title: i.title.unwrap_or_default(),
+                    updated_ms: at,
+                    change: nonempty(i.change),
+                }
+            })
+            .collect())
+    }
+
+    /// Requests for the list view. With openspec-mcp configured, the
+    /// requirements it lists (in the registered projects' stores, then the
+    /// default store) are joined with binone's managed fields and lanes; a
+    /// requirement binone has no row for gets its lane from its status and
+    /// empty managed fields. Rows kept in SQLite are listed as before.
+    pub async fn list_requests_routed(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
+        self.ensure_connected()?;
+        if !self.requirements_configured() {
+            return self.list_requests(filter);
+        }
+        self.ensure_requirements_supported().await?;
+        let found = self.list_stores_once().await?;
         let shown: Vec<Result<RequirementDoc>> = futures_util::stream::iter(
             found
                 .into_iter()
