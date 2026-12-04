@@ -6,7 +6,7 @@ addr = "127.0.0.1"
 port = 47610            # default listening port
 
 [storage]
-db_path = "binone.db"   # one SQLite file
+db_path = "binone.db"   # one SQLite file (steps, waits, notes, settings, keys; not requests, which live in openspec-mcp)
 
 [keys]
 # CIDR ranges (or single IPs) allowed to obtain a key (POST /key only; a request

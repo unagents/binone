@@ -46,7 +46,6 @@ fn log_buf() -> &'static LogBuf {
 
 struct Server {
     base: String,
-    svc: Arc<Service>,
 }
 
 async fn start_with(origins: &[&str], boundaries: Boundaries) -> Server {
@@ -75,7 +74,6 @@ async fn start_with(origins: &[&str], boundaries: Boundaries) -> Server {
     });
     Server {
         base: format!("http://{addr}"),
-        svc,
     }
 }
 
@@ -188,29 +186,22 @@ impl Mcp {
 
 const SAVE: &str = "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version title body project kind tags protocol change } }";
 
-/// A request kept in binone's SQLite, made directly in the service.
-fn seed(s: &Server) -> binone::model::Request {
-    s.svc
-        .save_draft(binone::service::SaveDraft {
-            title: "T".into(),
-            body: "BODY".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            tags: vec!["a".into()],
-            protocol: Some("spec-driven".into()),
-            change_ref: Some("c1".into()),
-            ..Default::default()
-        })
-        .unwrap()
-}
-
-/// The stored row is still the seeded one, and no row was added.
-fn unchanged(s: &Server, d: &binone::model::Request) {
-    let all = s.svc.store().all_requests().unwrap();
-    assert_eq!(all.len(), 1);
-    assert_eq!(all[0].version, d.version);
-    assert_eq!((all[0].title.as_str(), all[0].body.as_str()), ("T", "BODY"));
-    assert_eq!(all[0].tags, vec!["a".to_string()]);
+/// A request value that no store holds: binone keeps no table of requests.
+fn seed(_s: &Server) -> binone::model::Request {
+    binone::model::Request {
+        id: binone::model::RequestId::new("REQ-SEED"),
+        title: "T".into(),
+        project: "p".into(),
+        kind: "task".into(),
+        tags: vec!["a".into()],
+        protocol: Some("spec-driven".into()),
+        change_ref: Some("c1".into()),
+        lane: binone::model::Lane::new(binone::model::Lane::DRAFT),
+        body: "BODY".into(),
+        version: binone::model::Version(1),
+        updated_ms: 1,
+        body_missing: false,
+    }
 }
 
 /// Without an openspec-mcp endpoint, `saveDraft` saves nothing: a new draft
@@ -238,7 +229,6 @@ async fn graphql_omitted_fields_stay_as_saved_without_openspec() {
             "{v}"
         );
     }
-    unchanged(&s, &d);
 }
 
 /// The same through MCP `save_draft`.
@@ -264,5 +254,4 @@ async fn mcp_omitted_fields_stay_as_saved_without_openspec() {
             "{e}"
         );
     }
-    unchanged(&s, &d);
 }

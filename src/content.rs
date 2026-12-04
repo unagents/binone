@@ -8,8 +8,8 @@
 //! - D-6  store id of a request: [`store_for`] (the project name; a draft with
 //!   no project uses the configured default store).
 //! - D-12 managed fields (project, kind, tags, protocol), lane and binone's
-//!   version are kept in SQLite, tied to the requirement id
-//!   (`request_content`); not in the requirement.
+//!   version are read from the requirement (frontmatter, update time);
+//!   binone keeps no table of requests.
 //! - D-13 requirement `status`: [`STATUS_DRAFT`] while the request is a
 //!   draft, [`STATUS_OPEN`] from todo on ([`status_for_lane`]); a requirement
 //!   that only openspec-mcp has gets its lane from the status
@@ -29,8 +29,6 @@ use crate::model::Lane;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentBackend {
-    /// binone's own SQLite (no openspec-mcp endpoint in the configuration).
-    Sqlite,
     /// requirement documents of openspec-mcp.
     Requirement,
 }
@@ -38,7 +36,6 @@ pub enum ContentBackend {
 impl ContentBackend {
     pub fn as_str(self) -> &'static str {
         match self {
-            ContentBackend::Sqlite => "sqlite",
             ContentBackend::Requirement => "requirement",
         }
     }
@@ -48,8 +45,7 @@ impl ContentBackend {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContentInfo {
     pub backend: ContentBackend,
-    /// `true` when saving can work: always for `sqlite`; for `requirement`
-    /// when openspec-mcp offers `create`, `update` and the new `list`.
+    /// `true` when saving can work: when openspec-mcp offers `create`, `update` and the new `list`.
     pub supported: bool,
     /// What the connected openspec-mcp lacks (empty when `supported`, or when
     /// it could not be asked: then `detail` says so).

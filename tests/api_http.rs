@@ -300,7 +300,6 @@ async fn draft_save_without_an_endpoint_fails_and_keeps_nothing() {
             "{v}"
         );
     }
-    assert!(svc.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

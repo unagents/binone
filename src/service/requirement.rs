@@ -1,13 +1,9 @@
 //! Operations on requests whose content (title, body, state, change) is kept
-//! as a requirement in openspec-mcp, and the routing between that and the
-//! SQLite implementation.
+//! as a requirement in openspec-mcp.
 //!
-//! The `*_routed` functions are what the entry points (GraphQL, MCP) call. A
-//! request is routed by where its content lives: a request with a row in
-//! `request_content` is a requirement; everything else is the SQLite
-//! implementation (the plain `save_draft`, `submit_request`, ... of
-//! [`Service`], unchanged). A new draft is a requirement when openspec-mcp is
-//! configured. The provisional rules are in [`crate::content`].
+//! The `*_routed` functions are what the entry points (GraphQL, MCP) call.
+//! Every request is a requirement; binone keeps no table of requests. The
+//! provisional rules are in [`crate::content`].
 
 use super::*;
 use crate::content::{
@@ -307,7 +303,6 @@ impl Service {
             lane: Lane::new(Lane::DRAFT),
             body: input.body,
             version,
-            created_ms: version.0,
             updated_ms: version.0,
             body_missing: false,
         };
@@ -458,7 +453,6 @@ impl Service {
             lane,
             body: if shown { after.body } else { String::new() },
             version,
-            created_ms: version.0,
             updated_ms: version.0,
             body_missing: !shown,
         };
@@ -541,7 +535,7 @@ impl Service {
                     let title = r.title.clone().unwrap_or_default();
                     let now = version_of(&r);
                     // The frontmatter is read only for a draft: anything else
-                    // is refused by its lane, as the SQLite flow did.
+                    // is refused by its lane.
                     let (project, protocol, kind, tags) = if lane.is(Lane::DRAFT) {
                         let doc = self.show_doc(&store, &r).await?;
                         let m = crate::frontmatter::read_request(&doc.body).managed;
@@ -560,7 +554,6 @@ impl Service {
                         lane,
                         body: String::new(),
                         version: now,
-                        created_ms: now.0,
                         updated_ms: now.0,
                         body_missing: true,
                     };
@@ -1070,7 +1063,6 @@ impl Service {
                 text.body
             },
             version: Version(at),
-            created_ms: at,
             updated_ms: at,
             body_missing: missing.is_some(),
         }
@@ -1160,7 +1152,6 @@ pub(super) fn undrawn_request(id: &RequestId) -> Request {
         lane: Lane::new(""),
         body: String::new(),
         version: Version(0),
-        created_ms: 0,
         updated_ms: 0,
         body_missing: true,
     }

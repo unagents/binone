@@ -153,7 +153,6 @@ mod tests {
             lane: Lane::new(lane),
             body: String::new(),
             version: Version(1),
-            created_ms: 0,
             updated_ms: 0,
             body_missing: false,
         }

@@ -123,7 +123,7 @@ defaults are used: loopback only, port 47610, `binone.db` in the working directo
 See `binone.example.toml`. Main settings:
 
 - `[server] addr, port`: listen address and port (default 127.0.0.1:47610).
-- `[storage] db_path`: the SQLite file (requests, lanes, waits, intakes, key hashes).
+- `[storage] db_path`: the SQLite file (steps, waits, intakes, projects, questions, notes, settings, key hashes). Requests are not kept there: they live only in openspec-mcp as requirements. A table of requests, of their content store or of user actions left by an earlier version is not read, written or removed.
 - `[keys] allowed_ranges`: source IP ranges (CIDR) that may obtain a key. Empty = nobody.
 - `[http] allowed_origins`: Origins accepted when an Origin header is sent.
 - `[http] allowed_hosts`: `Host` header values accepted on `POST /key` **only** (default: `localhost`,
@@ -133,7 +133,7 @@ See `binone.example.toml`. Main settings:
   `allowed_hosts = ["localhost", "127.0.0.1", "::1", "binone.example.test:47610", "192.0.2.10:47610"]`.
 - `[scheduler] interval_secs`: periodic processing interval.
 - `[openspec] endpoint, connect_timeout_ms, call_timeout_ms, store`: connection to the stand-alone
-  openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected; content stays in SQLite.
+  openspec-mcp (see "openspec-mcp connection" above). No `endpoint` = not connected; saving, listing and making a todo fail with `EXTERNAL_UNAVAILABLE` (`reason` `not_connected`).
 
 HTTP interface (no TLS in this build):
 
@@ -181,8 +181,7 @@ build it holds the proposal only (one element at most). Each element:
   is complete nor that it is approved. Any other word means the file is not there yet.
 - `approval`: `{"state": "approved", "approved_at": "YYYY-MM-DD"}` or `{"state": "none"}` (no `approved_at`).
 
-`status` is called once per answer, in the request's store (the recorded store of a request kept in
-openspec-mcp; for a request kept in SQLite the store of its project, or `[openspec] store` without one). `show` is
+`status` is called once per answer, in the request's store (the store of the requirement). `show` is
 called once, in the same store, only when the proposal is `done`, to read the approval; the text read is not put
 in the answer.
 
@@ -222,20 +221,21 @@ The change list is not read when `status` is refused.
 
 The title, body, state and change of a request are its *content*. Where they are kept follows the settings:
 
-- No `[openspec] endpoint`: in binone's own SQLite, as before (`serverInfo.contentBackend = "sqlite"`).
+- Always as a requirement of openspec-mcp (`serverInfo.contentBackend = "requirement"`).
+- No `[openspec] endpoint`: `contentSupported = false`, and saving fails with `EXTERNAL_UNAVAILABLE` (`reason` `not_connected`).
 - `endpoint` set and openspec-mcp offers `create`, `update` and a `list` that takes `artifact`
   (`contentBackend = "requirement"`, `contentSupported = true`): a request is a requirement of openspec-mcp
   and its id is the requirement's id (UUID).
 - `endpoint` set but openspec-mcp lacks one of those (the 1.0.0 form, say): `contentSupported = false`,
   `contentMissingTools` names what is missing, and saving fails with `EXTERNAL_UNAVAILABLE` (`reason`
-  `unsupported_by_openspec_mcp`, `missing`). It is never saved to SQLite instead.
+  `unsupported_by_openspec_mcp`, `missing`). Nothing is saved elsewhere.
 
 For a requirement (the rules are in `src/content.rs`; they are provisional until the design decisions D-6, D-12,
 D-13 and D-14 are made):
 
 - The store id is the request's project name; a draft with no project uses `[openspec] store` (default `default`).
   A request keeps the store it was created in. The list looks in the registered projects' stores, then the default store.
-- Project, kind, tags, protocol, lane and binone's version (used for conflicts) are kept in SQLite, tied to the id.
+- Project, kind, tags, protocol are in the frontmatter of the requirement body; the lane follows its `steps`; the version is its update time. binone keeps no table of requests and records no creation time (`createdMs` is gone).
   openspec-mcp's `status` is `draft` while the request is a draft and `open` from todo on.
 - `saveDraft` creates with `status: draft`. On an edit only the given items are sent: omit `title` / `body` when
   they did not change (binone cannot read a saved body and keeps no copy; a blank title is never sent). An edit of
@@ -248,11 +248,11 @@ D-13 and D-14 are made):
 - A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
   error carries `attempted`, the content that was to be sent.
 - Making a todo sets `steps: open` and the lane `todo`; it creates no change and writes no change name.
-  A requirement without a change shows `change: null`. `submitRequests` first sends every `update`, and writes
-  SQLite once only when all succeeded; if one fails, the ones done (and the failed one if its outcome is unknown)
+  A requirement without a change shows `change: null`. `submitRequests` first sends every `update`, and
+  nothing else is written; if one fails, the ones done (and the failed one if its outcome is unknown)
   are updated back to `draft`, the answer is `ok: false` with per item codes `rolled_back`, `content_update_failed`,
   `rollback_failed`, `not_attempted`, and `unreverted` lists the ids that stayed `open` in openspec-mcp.
-- `requests` joins openspec-mcp's `list` (id, title, steps, change, updatedAt) with binone's fields. A requirement
+- `requests` reads openspec-mcp's `list` (id, title, steps, change, updatedAt) and the frontmatter. A requirement
   only openspec-mcp has gets lane `draft` (status `draft`) or `todo` (any other), empty managed fields and version 0.
 - `request` returns title, change, managed fields and lane. The body is read with openspec-mcp's `show`
   (artifact `requirement`). If the peer's `show` takes `id` (told by its input schema, not by a version; 2.1.0), the

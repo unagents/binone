@@ -1,8 +1,10 @@
 //! SQLite storage (one file). All state needed to resume after a restart
-//! lives here: requests, steps, waits, intakes, user actions, settings, keys.
+//! lives here: steps, waits, intakes, projects, questions, notes, settings, keys.
+//! Requests live only in openspec-mcp. The old tables of requests, of their
+//! content store and of user actions are neither created, read nor written;
+//! one that exists in a database is left as it is.
 //!
 //! Methods are synchronous and short; the connection is guarded by a mutex.
-//! Request updates use optimistic locking on `version`.
 
 use crate::error::{CoreError, Result};
 use crate::keys::{ApiKey, KeyHash};
@@ -14,13 +16,6 @@ use std::sync::Mutex;
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS requests(
-  id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
-  tags TEXT NOT NULL, protocol TEXT, change_ref TEXT, lane TEXT NOT NULL, body TEXT NOT NULL,
-  version INTEGER NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS request_content(
-  request_id TEXT PRIMARY KEY, store TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS requests_lane ON requests(lane);
 CREATE TABLE IF NOT EXISTS steps(
   request_id TEXT NOT NULL, key TEXT NOT NULL, position INTEGER NOT NULL,
   artifact TEXT, completion TEXT, status TEXT NOT NULL, PRIMARY KEY(request_id, key));
@@ -31,10 +26,6 @@ CREATE INDEX IF NOT EXISTS waits_request ON waits(request_id);
 CREATE TABLE IF NOT EXISTS intakes(
   request_id TEXT NOT NULL, step TEXT NOT NULL, run_no INTEGER NOT NULL, state TEXT NOT NULL,
   detail TEXT, updated_ms INTEGER NOT NULL, PRIMARY KEY(request_id, step, run_no));
-CREATE TABLE IF NOT EXISTS actions(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, step TEXT, kind TEXT NOT NULL,
-  detail TEXT, at_ms INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS actions_request ON actions(request_id);
 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS questions(
   id TEXT PRIMARY KEY, request_id TEXT NOT NULL, step TEXT NOT NULL, text TEXT NOT NULL,
@@ -58,25 +49,6 @@ impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Store")
     }
-}
-
-fn request_from_row(r: &Row<'_>) -> rusqlite::Result<Request> {
-    let tags: String = r.get("tags")?;
-    Ok(Request {
-        id: RequestId(r.get("id")?),
-        title: r.get("title")?,
-        project: r.get("project")?,
-        kind: r.get("kind")?,
-        tags: serde_json::from_str(&tags).unwrap_or_default(),
-        protocol: r.get("protocol")?,
-        change_ref: r.get("change_ref")?,
-        lane: Lane(r.get("lane")?),
-        body: r.get("body")?,
-        version: Version(r.get("version")?),
-        created_ms: r.get("created_ms")?,
-        updated_ms: r.get("updated_ms")?,
-        body_missing: false,
-    })
 }
 
 fn wait_from_row(r: &Row<'_>) -> rusqlite::Result<Wait> {
@@ -128,14 +100,6 @@ fn question_from_row(r: &Row<'_>) -> rusqlite::Result<Question> {
     })
 }
 
-/// One update of a batch: the new row, the version it must still have in the
-/// store, and the user action (kind, step, detail) recorded with it.
-pub type CasWrite = (
-    Request,
-    Version,
-    (ActionKind, Option<String>, Option<String>),
-);
-
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
@@ -165,232 +129,6 @@ impl Store {
 
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // ---- requests -------------------------------------------------------
-
-    pub fn insert_request(&self, r: &Request) -> Result<()> {
-        self.c().execute(
-            "INSERT INTO requests(id,title,project,kind,tags,protocol,change_ref,lane,body,version,created_ms,updated_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![
-                r.id.0, r.title, r.project, r.kind, serde_json::to_string(&r.tags)?,
-                r.protocol, r.change_ref, r.lane.0, r.body, r.version.0, r.created_ms, r.updated_ms
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Insert a request whose content lives in the requirement `r.id` of
-    /// openspec-mcp's store `store`, in one transaction.
-    pub fn insert_request_with_content(&self, r: &Request, store: &str) -> Result<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        tx.execute(
-            "INSERT INTO requests(id,title,project,kind,tags,protocol,change_ref,lane,body,version,created_ms,updated_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![
-                r.id.0, r.title, r.project, r.kind, serde_json::to_string(&r.tags)?,
-                r.protocol, r.change_ref, r.lane.0, r.body, r.version.0, r.created_ms, r.updated_ms
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO request_content(request_id, store) VALUES(?1, ?2)",
-            params![r.id.0, store],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The openspec-mcp store holding the requirement of `id`; `None` = the
-    /// request keeps its content in this database.
-    pub fn content_store(&self, id: &RequestId) -> Result<Option<String>> {
-        Ok(self
-            .c()
-            .query_row(
-                "SELECT store FROM request_content WHERE request_id=?1",
-                [&id.0],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
-    /// Every request id whose content is a requirement, with its store.
-    pub fn content_stores(&self) -> Result<std::collections::HashMap<String, String>> {
-        let c = self.c();
-        let mut st = c.prepare("SELECT request_id, store FROM request_content")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn get_request(&self, id: &RequestId) -> Result<Option<Request>> {
-        Ok(self
-            .c()
-            .query_row(
-                "SELECT * FROM requests WHERE id=?1",
-                [&id.0],
-                request_from_row,
-            )
-            .optional()?)
-    }
-
-    pub fn all_requests(&self) -> Result<Vec<Request>> {
-        let c = self.c();
-        let mut st = c.prepare("SELECT * FROM requests ORDER BY created_ms, id")?;
-        let rows = st.query_map([], request_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn requests_in_lane(&self, lane: &str) -> Result<Vec<Request>> {
-        let c = self.c();
-        let mut st = c.prepare("SELECT * FROM requests WHERE lane=?1 ORDER BY created_ms, id")?;
-        let rows = st.query_map([lane], request_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Compare-and-swap update. `next.version` must already be the new version.
-    /// Returns false (and changes nothing) when the stored version differs
-    /// from `expected`. Optionally records a user action in the same transaction.
-    pub fn update_request_cas(
-        &self,
-        next: &Request,
-        expected: Version,
-        action: Option<(ActionKind, Option<String>, Option<String>)>,
-    ) -> Result<bool> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let n = tx.execute(
-            "UPDATE requests SET title=?2,project=?3,kind=?4,tags=?5,protocol=?6,change_ref=?7,
-             lane=?8,body=?9,version=?10,updated_ms=?11 WHERE id=?1 AND version=?12",
-            params![
-                next.id.0,
-                next.title,
-                next.project,
-                next.kind,
-                serde_json::to_string(&next.tags)?,
-                next.protocol,
-                next.change_ref,
-                next.lane.0,
-                next.body,
-                next.version.0,
-                next.updated_ms,
-                expected.0
-            ],
-        )?;
-        if n == 1 {
-            if let Some((kind, step, detail)) = action {
-                tx.execute(
-                    "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
-                    params![next.id.0, step, kind.as_str(), detail, next.updated_ms],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(n == 1)
-    }
-
-    /// Write the row of a request kept as a requirement. No version is
-    /// compared: its version is the update time of its requirement (D6),
-    /// checked before anything is sent. `false` = there is no such row.
-    pub fn update_request_row(
-        &self,
-        next: &Request,
-        action: Option<(ActionKind, Option<String>, Option<String>)>,
-    ) -> Result<bool> {
-        self.update_request_rows_with(&[(next.clone(), action)])
-    }
-
-    /// [`Self::update_request_row`] for several rows, each with its user
-    /// action, in ONE transaction: all or nothing.
-    #[allow(clippy::type_complexity)]
-    pub fn update_request_rows(
-        &self,
-        items: &[(Request, (ActionKind, Option<String>, Option<String>))],
-    ) -> Result<bool> {
-        let items: Vec<_> = items
-            .iter()
-            .map(|(r, a)| (r.clone(), Some(a.clone())))
-            .collect();
-        self.update_request_rows_with(&items)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn update_request_rows_with(
-        &self,
-        items: &[(
-            Request,
-            Option<(ActionKind, Option<String>, Option<String>)>,
-        )],
-    ) -> Result<bool> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        for (next, action) in items {
-            let n = tx.execute(
-                "UPDATE requests SET title=?2,project=?3,kind=?4,tags=?5,protocol=?6,change_ref=?7,
-                 lane=?8,body=?9,version=?10,updated_ms=?11 WHERE id=?1",
-                params![
-                    next.id.0,
-                    next.title,
-                    next.project,
-                    next.kind,
-                    serde_json::to_string(&next.tags)?,
-                    next.protocol,
-                    next.change_ref,
-                    next.lane.0,
-                    next.body,
-                    next.version.0,
-                    next.updated_ms
-                ],
-            )?;
-            if n != 1 {
-                return Ok(false); // dropping `tx` rolls everything back
-            }
-            if let Some((kind, step, detail)) = action {
-                tx.execute(
-                    "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
-                    params![next.id.0, step, kind.as_str(), detail, next.updated_ms],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(true)
-    }
-
-    /// Apply several compare-and-set updates (`CasWrite`), each with its own user action,
-    /// in ONE transaction. If any row no longer has its expected version,
-    /// nothing is written and `false` is returned.
-    pub fn update_requests_cas_all(&self, items: &[CasWrite]) -> Result<bool> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        for (next, expected, (kind, step, detail)) in items {
-            let n = tx.execute(
-                "UPDATE requests SET title=?2,project=?3,kind=?4,tags=?5,protocol=?6,change_ref=?7,
-                 lane=?8,body=?9,version=?10,updated_ms=?11 WHERE id=?1 AND version=?12",
-                params![
-                    next.id.0,
-                    next.title,
-                    next.project,
-                    next.kind,
-                    serde_json::to_string(&next.tags)?,
-                    next.protocol,
-                    next.change_ref,
-                    next.lane.0,
-                    next.body,
-                    next.version.0,
-                    next.updated_ms,
-                    expected.0
-                ],
-            )?;
-            if n != 1 {
-                return Ok(false); // dropping `tx` rolls everything back
-            }
-            tx.execute(
-                "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
-                params![next.id.0, step, kind.as_str(), detail, next.updated_ms],
-            )?;
-        }
-        tx.commit()?;
-        Ok(true)
     }
 
     // ---- steps ----------------------------------------------------------
@@ -453,32 +191,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Move a wait from `Open` to `to` exactly once (compare-and-swap) and
-    /// record the user action in the same transaction. Returns false when the
+    /// Move a wait from `Open` to `to` exactly once (compare-and-swap).
+    /// Returns false when the
     /// wait was not open any more (already decided by another entry point).
-    pub fn resolve_wait(
-        &self,
-        wait_id: i64,
-        to: WaitState,
-        note: Option<&str>,
-        action: Option<(&RequestId, ActionKind, Option<String>, Option<String>)>,
-        now: i64,
-    ) -> Result<bool> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let n = tx.execute(
+    pub fn resolve_wait(&self, wait_id: i64, to: WaitState, note: Option<&str>) -> Result<bool> {
+        let n = self.c().execute(
             "UPDATE waits SET state=?2, note=?3 WHERE id=?1 AND state='open'",
             params![wait_id, to.as_str(), note],
         )?;
-        if n == 1 {
-            if let Some((rid, kind, step, detail)) = action {
-                tx.execute(
-                    "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
-                    params![rid.0, step, kind.as_str(), detail, now],
-                )?;
-            }
-        }
-        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -565,42 +285,6 @@ impl Store {
             c.prepare("SELECT * FROM intakes WHERE request_id=?1 ORDER BY step, run_no")?;
         let rows = st.query_map([&request.0], intake_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    // ---- actions --------------------------------------------------------
-
-    pub fn actions(&self, request: &RequestId) -> Result<Vec<UserAction>> {
-        let c = self.c();
-        let mut st = c.prepare(
-            "SELECT id,request_id,step,kind,detail,at_ms FROM actions WHERE request_id=?1 ORDER BY at_ms DESC, id DESC",
-        )?;
-        let rows = st.query_map([&request.0], |r| {
-            let kind: String = r.get(3)?;
-            Ok(UserAction {
-                id: r.get(0)?,
-                request_id: RequestId(r.get(1)?),
-                step: r.get(2)?,
-                kind: ActionKind::parse(&kind).unwrap_or(ActionKind::Register),
-                detail: r.get(4)?,
-                at_ms: r.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn add_action(
-        &self,
-        request: &RequestId,
-        step: Option<&str>,
-        kind: ActionKind,
-        detail: Option<&str>,
-        now: i64,
-    ) -> Result<()> {
-        self.c().execute(
-            "INSERT INTO actions(request_id,step,kind,detail,at_ms) VALUES(?1,?2,?3,?4,?5)",
-            params![request.0, step, kind.as_str(), detail, now],
-        )?;
-        Ok(())
     }
 
     // ---- projects -------------------------------------------------------

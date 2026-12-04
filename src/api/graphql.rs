@@ -66,7 +66,7 @@ pub struct ServerInfo {
     pub content_backend: String,
     /// `false` when `contentBackend` is `requirement` but openspec-mcp cannot
     /// be used for it (it lacks tools, or it could not be asked: see
-    /// `contentDetail`). Saving then fails; it is never done in SQLite.
+    /// `contentDetail`). Saving then fails.
     pub content_supported: bool,
     /// Tools / inputs openspec-mcp lacks (empty when supported).
     pub content_missing_tools: Vec<String>,
@@ -103,7 +103,6 @@ pub struct GqlRequest {
     /// Name of the change; null = not written yet.
     pub change: Option<String>,
     pub lane: String,
-    pub created_ms: i64,
     pub updated_ms: i64,
 }
 
@@ -122,7 +121,6 @@ impl From<Request> for GqlRequest {
             protocol: r.protocol,
             change: r.change_ref,
             lane: r.lane.0,
-            created_ms: r.created_ms,
             updated_ms: r.updated_ms,
         }
     }

@@ -2,7 +2,6 @@ use async_trait::async_trait;
 use binone::boundary::*;
 use binone::config::Config;
 use binone::error::{CoreError, ErrorKind, ExternalService};
-use binone::keys::ApiKey;
 use binone::model::*;
 use binone::scheduler::Scheduler;
 use binone::service::*;
@@ -35,115 +34,21 @@ fn draft(title: &str) -> SaveDraft {
     }
 }
 
-fn todo(s: &Service, title: &str) -> Request {
-    let d = s.save_draft(draft(title)).unwrap();
-    s.submit_request(&d.id, d.version).unwrap()
-}
-
-// (e) a draft update with a stale version is a conflict
-#[test]
-fn stale_draft_update_is_a_conflict() {
-    let s = svc();
-    let d = s.save_draft(draft("first")).unwrap();
-    assert_eq!(d.version, Version(1));
-    let mut upd = draft("second");
-    upd.id = Some(d.id.clone());
-    upd.base_version = Some(d.version);
-    let d2 = s.save_draft(upd).unwrap();
-    assert_eq!(d2.version, Version(2));
-    // someone else still holds version 1
-    let mut stale = draft("third");
-    stale.id = Some(d.id.clone());
-    stale.base_version = Some(Version(1));
-    let err = s.save_draft(stale).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Conflict);
-    // stored content is the winner's
-    let list = s.list_requests(&ListFilter::default()).unwrap();
-    assert_eq!(list[0].title, "second");
-    // no version at all is bad input; unknown id is not found
-    let mut nov = draft("x");
-    nov.id = Some(d.id.clone());
-    assert_eq!(
-        s.save_draft(nov).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-    let mut gone = draft("x");
-    gone.id = Some(RequestId::new("nope"));
-    gone.base_version = Some(Version(1));
-    assert_eq!(s.save_draft(gone).unwrap_err().kind(), ErrorKind::NotFound);
-}
-
-// (f) recreating the Store restores requests, lanes, waits and intakes
-#[test]
-fn state_survives_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("b.db");
-    let (rid, key);
-    {
-        let store = Arc::new(Store::open(&path).unwrap());
-        let mut cfg = Config::default();
-        cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
-        let s = svc_with(store.clone(), cfg, Boundaries::unconnected());
-        let mut settings = s.settings().unwrap();
-        settings.lanes.push(LaneDef {
-            name: "review".into(),
-            label: None,
-        });
-        s.update_settings(settings).unwrap();
-        let r = todo(&s, "persist me");
-        rid = r.id.clone();
-        store.claim_intake(&rid, FIRST_STEP, 1, 1).unwrap();
-        store
-            .set_intake_state(&rid, FIRST_STEP, 1, IntakeState::Unknown, Some("lost"), 2)
-            .unwrap();
-        store
-            .insert_wait(&rid, "proposal", 1, &WaitKind::Time { due_ms: 99 }, 3)
-            .unwrap();
-        key = s
-            .issue_key("203.0.113.1".parse().unwrap())
-            .unwrap()
-            .unwrap();
-    }
-    let mut cfg = Config::default();
-    cfg.keys.allowed_ranges = vec!["203.0.113.0/24".into()];
-    let store = Arc::new(Store::open(&path).unwrap());
-    let s = svc_with(store.clone(), cfg, Boundaries::unconnected());
-    let list = s.list_requests(&ListFilter::default()).unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].lane, Lane::new("todo"));
-    let got = store.get_request(&rid).unwrap().unwrap();
-    assert_eq!(got.body, "# body\n\nMarkdown **kept** as is");
-    assert!(s
-        .settings()
-        .unwrap()
-        .lanes
-        .iter()
-        .any(|l| l.name == "review"));
-    let intakes = store.intakes(&rid).unwrap();
-    assert_eq!(intakes[0].state, IntakeState::Unknown);
-    assert_eq!(store.waits(&rid).unwrap().len(), 1);
-    // the key survives as a hash and is still valid; a wrong one is not
-    assert!(s.verify_key(&key).unwrap());
-    assert!(!s.verify_key(&ApiKey::from_presented("bk_wrong")).unwrap());
-}
-
 // (g) unconnected boundaries are distinguishable; scheduler does not advance
 #[tokio::test]
 async fn unconnected_boundaries_and_scheduler() {
     let s = svc();
-    let d = s.save_draft(draft("d")).unwrap();
-    let t = todo(&s, "t");
+    // binone keeps no row of a request: any id is only a name
+    let d = RequestId::generate();
+    let t = RequestId::generate();
 
     // errors are the "unavailable / not connected" kind, not empty results
     // reading an artifact: not connected, nothing is sent
-    let e = s.get_artifact(&t.id, "proposal").await.unwrap_err();
+    let e = s.get_artifact(&t, "proposal").await.unwrap_err();
     assert!(is_openspec_not_connected(&e), "{e:?}");
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
     assert_eq!(
-        s.register_conversation(&t.id, "c1")
-            .await
-            .unwrap_err()
-            .kind(),
+        s.register_conversation(&t, "c1").await.unwrap_err().kind(),
         ErrorKind::ExternalUnavailable
     );
     assert_eq!(
@@ -157,7 +62,7 @@ async fn unconnected_boundaries_and_scheduler() {
     // silently. openspec-mcp has no history, so it is not read for it; its
     // rows are those of the request it cannot draw (title, status, change and
     // body).
-    let detail = s.get_request(&t.id).await.unwrap();
+    let detail = s.get_request(&t).await.unwrap();
     let missing: Vec<_> = detail
         .missing_sources
         .iter()
@@ -192,10 +97,9 @@ async fn unconnected_boundaries_and_scheduler() {
         assert_eq!(rep, binone::scheduler::TickReport::default());
     }
     let store = s.store();
-    assert!(store.intakes(&t.id).unwrap().is_empty());
-    assert!(store.external_notes(&t.id).unwrap().is_empty());
-    assert!(store.external_notes(&d.id).unwrap().is_empty());
-    assert_eq!(store.actions(&t.id).unwrap().len(), 1); // only the user's register
+    assert!(store.intakes(&t).unwrap().is_empty());
+    assert!(store.external_notes(&t).unwrap().is_empty());
+    assert!(store.external_notes(&d).unwrap().is_empty());
 }
 
 /// The two reads of openspec-mcp a request's detail uses say "not connected"
@@ -239,13 +143,11 @@ async fn unconnected_save_draft_fails_and_keeps_nothing() {
     assert!(is_openspec_not_connected(&e), "{e:?}");
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
     assert!(e.to_string().contains("not_connected"), "{e}");
-    assert!(s.store().all_requests().unwrap().is_empty());
     let mut edit = draft("edit");
     edit.id = Some(RequestId::new("r-1"));
     edit.base_version = Some(Version(1));
     let e = s.save_draft_routed(edit).await.unwrap_err();
     assert!(is_openspec_not_connected(&e), "{e:?}");
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 /// Without an openspec-mcp endpoint the list, the todo change (one, many,
@@ -254,8 +156,8 @@ async fn unconnected_save_draft_fails_and_keeps_nothing() {
 #[tokio::test]
 async fn unconnected_list_todo_change_and_artifact_fail_and_change_nothing() {
     let s = svc();
-    let d = s.save_draft(draft("d")).unwrap();
-    let before = s.store().all_requests().unwrap();
+    let d = RequestId::generate();
+    let v = Version(1);
     let not_connected = |e: CoreError| {
         assert!(is_openspec_not_connected(&e), "{e:?}");
         assert_eq!(e.kind(), ErrorKind::ExternalUnavailable);
@@ -266,20 +168,14 @@ async fn unconnected_list_todo_change_and_artifact_fail_and_change_nothing() {
             .await
             .unwrap_err(),
     );
-    not_connected(s.check_submit_routed(&d.id, d.version).await.unwrap_err());
-    not_connected(s.submit_request_routed(&d.id, d.version).await.unwrap_err());
+    not_connected(s.check_submit_routed(&d, v).await.unwrap_err());
+    not_connected(s.submit_request_routed(&d, v).await.unwrap_err());
     not_connected(
-        s.submit_requests_routed(&[(d.id.clone(), d.version)])
+        s.submit_requests_routed(&[(d.clone(), v)])
             .await
             .unwrap_err(),
     );
-    not_connected(s.get_artifact(&d.id, "proposal").await.unwrap_err());
-    let after = s.store().all_requests().unwrap();
-    assert_eq!(format!("{after:?}"), format!("{before:?}"));
-    assert_eq!(
-        s.store().get_request(&d.id).unwrap().unwrap().lane,
-        Lane::new("draft")
-    );
+    not_connected(s.get_artifact(&d, "proposal").await.unwrap_err());
 }
 
 /// Without an endpoint the detail of a request does not fail: it gives what
@@ -288,9 +184,9 @@ async fn unconnected_list_todo_change_and_artifact_fail_and_change_nothing() {
 #[tokio::test]
 async fn unconnected_detail_gives_steps_and_the_rows_of_what_it_cannot_draw() {
     let s = svc();
-    let t = todo(&s, "t");
+    let t = RequestId::generate();
     let step = Step {
-        request_id: t.id.clone(),
+        request_id: t.clone(),
         key: "write".into(),
         position: 0,
         artifact: None,
@@ -298,9 +194,9 @@ async fn unconnected_detail_gives_steps_and_the_rows_of_what_it_cannot_draw() {
         status: StepStatus::Active,
     };
     s.store()
-        .replace_steps(&t.id, std::slice::from_ref(&step))
+        .replace_steps(&t, std::slice::from_ref(&step))
         .unwrap();
-    let d = s.request_detail(&t.id).await.unwrap();
+    let d = s.request_detail(&t).await.unwrap();
     assert_eq!(d.steps.len(), 1);
     assert_eq!(d.steps[0].key, "write");
     assert_eq!(d.lane, None);
@@ -376,34 +272,6 @@ fn with_bantou(mode: &'static str) -> (Arc<Service>, Arc<FakeBantou>) {
 }
 
 #[test]
-fn submit_checks_version_and_content() {
-    let s = svc();
-    let d = s.save_draft(draft("x")).unwrap();
-    assert_eq!(
-        s.submit_request(&d.id, Version(9)).unwrap_err().kind(),
-        ErrorKind::Conflict
-    );
-    let mut incomplete = draft("y");
-    incomplete.protocol = None;
-    let d2 = s.save_draft(incomplete).unwrap(); // drafts may be incomplete
-    assert_eq!(
-        s.submit_request(&d2.id, d2.version).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-    let t = s.submit_request(&d.id, d.version).unwrap();
-    assert_eq!(t.lane, Lane::new("todo"));
-    // already todo: no second submit, no more draft edits
-    assert_eq!(
-        s.submit_request(&d.id, t.version).unwrap_err().kind(),
-        ErrorKind::Conflict
-    );
-    let mut upd = draft("z");
-    upd.id = Some(d.id.clone());
-    upd.base_version = Some(t.version);
-    assert_eq!(s.save_draft(upd).unwrap_err().kind(), ErrorKind::Conflict);
-}
-
-#[test]
 fn approval_is_applied_once_against_the_current_version() {
     // the request has no row of binone's table: the wait alone decides
     let s = svc();
@@ -453,8 +321,6 @@ fn approval_is_applied_once_against_the_current_version() {
             .kind(),
         ErrorKind::Conflict
     );
-    // no record of operations is written
-    assert!(s.store().actions(&t).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -516,49 +382,6 @@ async fn unconfirmed_answer_is_not_recorded_as_answered() {
         .unwrap()
         .answer
         .is_none());
-}
-
-#[test]
-fn list_filters_are_or_within_and_across() {
-    let s = svc();
-    let mk = |title: &str, project: &str, kind: &str, tags: &[&str]| {
-        let mut d = draft(title);
-        d.project = project.into();
-        d.kind = kind.into();
-        d.tags = tags.iter().map(|t| t.to_string()).collect();
-        s.save_draft(d).unwrap();
-    };
-    mk("1", "p1", "task", &["x"]);
-    mk("2", "p1", "plan", &["y"]);
-    mk("3", "p2", "task", &["x", "y"]);
-    let f = |project: Option<&str>, kinds: &[&str], tags: &[&str]| ListFilter {
-        project: project.map(Into::into),
-        kinds: kinds.iter().map(|s| s.to_string()).collect(),
-        tags: tags.iter().map(|s| s.to_string()).collect(),
-        sort: SortOrder::ProjectAsc,
-    };
-    let titles = |l: Vec<RequestSummary>| {
-        let mut v: Vec<_> = l.into_iter().map(|r| r.title).collect();
-        v.sort();
-        v
-    };
-    assert_eq!(
-        titles(s.list_requests(&f(None, &["task", "plan"], &[])).unwrap()),
-        ["1", "2", "3"]
-    );
-    assert_eq!(
-        titles(s.list_requests(&f(None, &["task"], &["x"])).unwrap()),
-        ["1", "3"]
-    );
-    assert_eq!(
-        titles(s.list_requests(&f(Some("p1"), &[], &["x", "y"])).unwrap()),
-        ["1", "2"]
-    );
-    assert_eq!(
-        titles(s.list_requests(&f(Some("p2"), &["plan"], &[])).unwrap()),
-        Vec::<String>::new()
-    );
-    assert_eq!(s.list_projects().unwrap(), ["p1", "p2"]);
 }
 
 #[test]
@@ -644,8 +467,8 @@ async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
 async fn the_detail_carries_artifacts_and_rows_of_an_artifact() {
     use binone::content::{ARTIFACT_ITEM, BODY_ITEM};
     let s = svc();
-    let t = todo(&s, "t");
-    let mut d = s.get_request(&t.id).await.unwrap();
+    let t = RequestId::generate();
+    let mut d = s.get_request(&t).await.unwrap();
     let v = serde_json::to_value(&d).unwrap();
     assert_eq!(v["artifacts"], serde_json::json!([]));
 

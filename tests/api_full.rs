@@ -3,6 +3,7 @@
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
+use binone::model::RequestId;
 use binone::openspec::{OpenSpecRemote, RemoteConfig};
 use binone::service::Service;
 use binone::store::Store;
@@ -43,6 +44,20 @@ fn log_buf() -> &'static LogBuf {
             .init();
         b
     })
+}
+
+/// A request id that names a request binone keeps no row of (its
+/// content is a requirement; a test puts one in the mock when it needs it).
+struct Ghost {
+    id: binone::model::RequestId,
+}
+
+impl Ghost {
+    fn new() -> Ghost {
+        Ghost {
+            id: binone::model::RequestId::generate(),
+        }
+    }
 }
 
 struct Server {
@@ -279,7 +294,6 @@ async fn mcp_tools_share_the_service_with_graphql() {
             .contains("not_connected"),
         "{e}"
     );
-    assert!(s.svc.store().all_requests().unwrap().is_empty());
     let (err, i) = m.call("server_info", json!({})).await;
     assert!(!err, "{i}");
     assert_eq!(i["content_backend"], "requirement", "{i}");
@@ -360,7 +374,6 @@ async fn mcp_tools_share_the_service_with_graphql() {
         json!([{"id": id, "lane": "todo"}]),
         "{v}"
     );
-    assert!(s.svc.store().get_request(&d.id).unwrap().is_none());
     // from here the mock cannot `show` by id (2.0.0)
     mock.state.lock().unwrap().show_by_id = false;
 
@@ -457,16 +470,8 @@ async fn graphql_covers_the_remaining_operations() {
     assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
 
     // detail shows what could not be read
-    let d = s
-        .svc
-        .save_draft(binone::service::SaveDraft {
-            title: "t".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            protocol: Some("x".into()),
-            ..Default::default()
-        })
-        .unwrap();
+    let d = Ghost::new();
+    s.svc.create_project("p").unwrap();
     // the detail reads the request from its requirement (D4); its body is
     // read by its change, which openspec-mcp has
     {
@@ -509,16 +514,7 @@ async fn graphql_covers_the_remaining_operations() {
 async fn approval_through_both_entries_gives_the_same_result() {
     let s = start().await;
     let key = get_key(&s).await;
-    let d = s
-        .svc
-        .save_draft(binone::service::SaveDraft {
-            title: "t".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            protocol: Some("x".into()),
-            ..Default::default()
-        })
-        .unwrap();
+    let d = Ghost::new();
     let id = d.id.as_str().to_string();
     // nothing is waiting: both entries refuse the same way
     let v = gql(
@@ -626,16 +622,7 @@ async fn openspec_remote_binding_refuses_unsupported_operations_visibly() {
     b.openspec = remote.clone();
     let s = start_with(&[], b).await;
     let key = get_key(&s).await;
-    let d = s
-        .svc
-        .save_draft(binone::service::SaveDraft {
-            title: "t".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            protocol: Some("x".into()),
-            ..Default::default()
-        })
-        .unwrap();
+    let d = Ghost::new();
     let v = gql(
         &s,
         &key,
@@ -701,11 +688,6 @@ async fn mcp_without_a_valid_key_changes_no_state() {
         }
         assert_eq!(r.send().await.unwrap().status(), 401);
     }
-    assert!(s
-        .svc
-        .list_requests(&binone::service::ListFilter::default())
-        .unwrap()
-        .is_empty());
     assert!(s.svc.list_projects().unwrap().is_empty());
 }
 
@@ -801,21 +783,11 @@ fn requirement_in_change(s: &Server, m: &MockServer, change: &str) -> String {
     id
 }
 
-/// A request of project `alpha` with the change `change` (kept in SQLite).
+/// An id for a request of project `alpha` in the change `change` (no row of binone's; the mock has the requirement).
 fn request_in_change(s: &Server, change: &str) -> String {
-    s.svc
-        .save_draft(binone::service::SaveDraft {
-            title: format!("about {change}"),
-            project: "alpha".into(),
-            kind: "task".into(),
-            body: "b".into(),
-            change_ref: Some(change.into()),
-            ..Default::default()
-        })
-        .unwrap()
-        .id
-        .as_str()
-        .to_string()
+    s.svc.create_project("alpha").unwrap();
+    let _ = change;
+    RequestId::generate().as_str().to_string()
 }
 
 fn artifact_rows(detail: &Value) -> Vec<Value> {
@@ -981,20 +953,8 @@ async fn both_content_entries_give_the_text_after_the_frontmatter_without_a_vers
 async fn without_an_endpoint_the_detail_gives_steps_and_nulls_and_the_edit_read_fails() {
     let s = start().await;
     let key = get_key(&s).await;
-    let d = s
-        .svc
-        .save_draft(binone::service::SaveDraft {
-            title: "t".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            protocol: Some("spec-driven".into()),
-            tags: vec!["x".into()],
-            body: "# b".into(),
-            change_ref: Some("c1".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    let t = s.svc.submit_request(&d.id, d.version).unwrap();
+    let d = Ghost::new();
+    let t = d;
     s.svc
         .store()
         .replace_steps(

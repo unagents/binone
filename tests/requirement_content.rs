@@ -217,7 +217,6 @@ async fn a_tags_only_save_sends_the_body_only_with_the_tags_changed() {
     );
     assert_eq!(r.tags, vec!["b".to_string(), "c".to_string()]);
     assert_eq!(r.body, "the body\n");
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 /// A requirement with `aliases` in its block: changing the kind changes the
@@ -312,7 +311,6 @@ async fn a_requirement_made_outside_binone_is_updated_by_a_save() {
     assert_eq!(m.requirement("REQ-X").body, "new");
     assert_eq!(r.body, "new");
     assert_eq!(r.version, Version(m.requirement("REQ-X").updated_at));
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 /// When openspec-mcp refuses the update the save fails (and nothing is kept).
@@ -346,7 +344,6 @@ async fn a_save_fails_when_openspec_mcp_refuses_the_update() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
     assert_eq!(m.requirement("REQ-R").body, "old\n");
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 /// Create and edit write nothing into binone's table of requests.
@@ -358,8 +355,6 @@ async fn saving_writes_no_row_of_binones_table_of_requests() {
     e.title_unchanged = true;
     e.body = "other".into();
     s.save_draft_routed(e).await.unwrap();
-    assert!(s.store().all_requests().unwrap().is_empty());
-    assert!(s.store().get_request(&r.id).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -382,8 +377,6 @@ async fn a_new_draft_is_created_as_a_draft_requirement_and_its_id_is_the_request
         "id is the requirement's UUID"
     );
     // nothing is kept in binone's database
-    assert!(s.store().get_request(&r.id).unwrap().is_none());
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -418,10 +411,6 @@ async fn a_lost_answer_of_create_creates_no_request_and_returns_what_was_to_be_s
         other => panic!("expected an unknown outcome, got {other:?}"),
     }
     assert_eq!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
-    assert!(
-        s.store().all_requests().unwrap().is_empty(),
-        "no request was made"
-    );
     assert!(m.state.lock().unwrap().creates.is_empty());
 }
 
@@ -495,7 +484,6 @@ async fn a_change_of_managed_fields_only_is_an_update_of_the_body_only() {
     assert_eq!(r2.protocol.as_deref(), Some("other"));
     assert_eq!(r2.body, "body of t\n");
     assert_eq!(m.requirement(r.id.as_str()).title, "t");
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,32 +525,11 @@ async fn a_failed_update_changes_nothing_in_binone() {
         .await
         .unwrap_err();
     assert_ne!(e.kind(), ErrorKind::ExternalOutcomeUnknown);
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------- todo
 
 const OUTSIDE_HEAD: &str = "---\nprotocol: spec-driven\nproject: alpha\n---\n";
-
-/// A row of binone's table of requests (what an earlier server wrote) with
-/// the given lane, for a requirement of the same id.
-fn old_row(id: &str, lane: &str) -> binone::model::Request {
-    binone::model::Request {
-        id: RequestId::new(id),
-        title: String::new(),
-        project: "alpha".into(),
-        kind: "task".into(),
-        tags: vec![],
-        protocol: Some("spec-driven".into()),
-        change_ref: None,
-        lane: Lane::new(lane),
-        body: String::new(),
-        version: Version(1),
-        created_ms: 1,
-        updated_ms: 1,
-        body_missing: true,
-    }
-}
 
 /// A requirement made outside binone, with `project` and `protocol` in the
 /// frontmatter of its body, becomes `open`; binone records nothing.
@@ -587,8 +554,6 @@ async fn a_requirement_made_outside_binone_becomes_open_when_submitted() {
     let ups = m.updates();
     assert_eq!(ups.len(), 1);
     assert_eq!(ups[0].status.as_deref(), Some("open"));
-    assert!(s.store().all_requests().unwrap().is_empty());
-    assert!(s.store().actions(&id).map(|a| a.is_empty()).unwrap_or(true));
 }
 
 /// No `protocol` in the frontmatter: the check names it, nothing is sent.
@@ -648,7 +613,7 @@ async fn a_batch_with_an_outside_requirement_lacking_a_project_sends_nothing() {
 /// R1: the judgment follows the requirement, not a row of binone's table: a
 /// requirement that is `open` is refused although a row says draft.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_requirement_is_refused_although_a_row_says_draft() {
+async fn an_open_requirement_is_refused() {
     let (m, s) = direct_21();
     let at = m.state.lock().unwrap().put_requirement(
         "main",
@@ -658,12 +623,6 @@ async fn an_open_requirement_is_refused_although_a_row_says_draft() {
         None,
         &format!("{OUTSIDE_HEAD}body\n"),
     );
-    s.store()
-        .insert_request_with_content(
-            &old_row("REQ-O", Lane::DRAFT),
-            &binone::content::store_for("alpha", "main"),
-        )
-        .unwrap();
     let id = RequestId::new("REQ-O");
     let c = s.check_submit_routed(&id, Version(at)).await.unwrap();
     assert!(!c.ok);
@@ -675,7 +634,7 @@ async fn an_open_requirement_is_refused_although_a_row_says_draft() {
 /// R1, the other way: a draft requirement is submitted although a row says
 /// todo.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_draft_requirement_is_submitted_although_a_row_says_todo() {
+async fn a_draft_requirement_is_submitted() {
     let (m, s) = direct_21();
     let at = m.state.lock().unwrap().put_requirement(
         "main",
@@ -685,12 +644,6 @@ async fn a_draft_requirement_is_submitted_although_a_row_says_todo() {
         None,
         &format!("{OUTSIDE_HEAD}body\n"),
     );
-    s.store()
-        .insert_request_with_content(
-            &old_row("REQ-D", Lane::TODO),
-            &binone::content::store_for("alpha", "main"),
-        )
-        .unwrap();
     let id = RequestId::new("REQ-D");
     let r = s.submit_request_routed(&id, Version(at)).await.unwrap();
     assert_eq!(r.lane.as_str(), Lane::TODO);
@@ -831,7 +784,6 @@ async fn a_failed_update_in_a_batch_returns_the_done_ones_to_draft_and_changes_n
     );
     for r in [&a, &b, &c] {
         assert_eq!(m.requirement(r.id.as_str()).status, "draft");
-        assert!(s.store().get_request(&r.id).unwrap().is_none());
     }
     // a: open, b: open (refused), a: draft (put back); c was never sent
     let seq: Vec<_> = m
@@ -1349,12 +1301,10 @@ async fn a_peer_without_params_is_sent_no_write_and_every_request_stays() {
     // nothing was sent and everything is as it was
     assert!(!flat.received.any("create"), "no create was sent");
     assert!(!flat.received.any("update"), "no update was sent");
-    assert!(f.store().all_requests().unwrap().is_empty());
     for (r, t) in [(&a, "a"), (&b, "b")] {
         let q = v2.requirement(r.id.as_str());
         assert_eq!((q.title.as_str(), q.status.as_str()), (t, "draft"));
         assert_eq!(q.body, format!("{HEAD}body of {t}\n"));
-        assert!(f.store().get_request(&r.id).unwrap().is_none());
     }
 }
 
@@ -1400,10 +1350,6 @@ async fn against_the_1_0_0_form_saving_is_not_supported_and_not_done_in_sqlite()
         other => panic!("{other:?}"),
     }
     assert!(e.to_string().contains("未対応"));
-    assert!(
-        s.store().all_requests().unwrap().is_empty(),
-        "nothing fell back to SQLite"
-    );
     assert!(s
         .list_requests_routed(&ListFilter::default())
         .await
@@ -1424,7 +1370,6 @@ async fn without_an_endpoint_nothing_is_saved() {
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
     assert!(e.to_string().contains("not_connected"), "{e}");
-    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------- show by id
@@ -3249,44 +3194,6 @@ async fn a_request_without_a_change_does_not_ask_status() {
     assert!(!m.received.any("status"));
 }
 
-/// A request kept in SQLite reads its change in the store of its project.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_kept_in_sqlite_is_read_in_the_store_of_its_project() {
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let plain = Service::new(
-        store.clone(),
-        Arc::new(config_for(None)),
-        Boundaries::unconnected(),
-    )
-    .unwrap();
-    let mut input = draft("old", "beta");
-    input.change_ref = Some("add-old".into());
-    let old = plain.save_draft(input).unwrap();
-    let m = Mockd::start(Form::V2);
-    let cfg = config_for(Some(&m.url));
-    let remote = binone::openspec::from_config(&cfg).unwrap();
-    let mut b = Boundaries::unconnected();
-    b.openspec = remote.clone();
-    b.requirements = remote;
-    let s = Service::new(store, Arc::new(cfg), b).unwrap();
-    put_change(&m, "add-old");
-    put_document(&m, "beta", "add-old", "## Why\n");
-    // the detail reads the request from its requirement (D4), in the store of
-    // its project
-    m.state.lock().unwrap().put_requirement(
-        "beta",
-        old.id.as_str(),
-        "old",
-        "draft",
-        Some("add-old"),
-        "",
-    );
-    let d = s.request_detail(&old.id).await.unwrap();
-    assert_eq!(d.content, ContentBackend::Requirement);
-    assert_eq!(states(&d), vec![s4("proposal", "done", true, "none")]);
-    assert_eq!(m.state.lock().unwrap().status_stores, vec!["beta"]);
-}
-
 /// The one row of the reported artifact: `(reason, detail)`. The answer is a
 /// success, `artifacts` is empty, and what binone keeps is there.
 fn the_one_row(d: &binone::service::RequestDetail) -> (String, String) {
@@ -3361,15 +3268,6 @@ async fn a_status_that_does_not_come_gives_an_unavailable_row() {
     let (reason, detail) = the_one_row(&d);
     assert_eq!(reason, "unavailable");
     assert!(detail.contains("status"), "{detail}");
-    // not connected: a request kept in SQLite, no endpoint
-    let plain = service(config_for(None));
-    let mut input = draft("plain", "beta");
-    input.change_ref = Some("add-plain".into());
-    let r = plain.save_draft(input).unwrap();
-    let d = plain.request_detail(&r.id).await.unwrap();
-    let (reason, detail) = the_one_row(&d);
-    assert_eq!(reason, "unavailable");
-    assert!(detail.contains("no endpoint is set"), "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3674,25 +3572,6 @@ async fn a_content_that_cannot_be_read_is_a_failure_not_an_empty_text() {
     let e = s.get_artifact(&id, "proposal").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
     assert!(e.to_string().contains("add-empty"), "{e}");
-    // openspec-mcp is not reached
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let plain = Service::new(
-        store.clone(),
-        Arc::new(config_for(None)),
-        Boundaries::unconnected(),
-    )
-    .unwrap();
-    let mut input = draft("away", "beta");
-    input.change_ref = Some("add-away".into());
-    let r = plain.save_draft(input).unwrap();
-    let cfg = config_for(Some("http://127.0.0.1:1/mcp"));
-    let remote = binone::openspec::from_config(&cfg).unwrap();
-    let mut b = Boundaries::unconnected();
-    b.openspec = remote.clone();
-    b.requirements = remote;
-    let away = Service::new(store, Arc::new(cfg), b).unwrap();
-    let e = away.get_artifact(&r.id, "proposal").await.unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4350,4 +4229,161 @@ async fn a_cycle_that_cannot_list_a_store_changes_nothing() {
         .external_notes(&RequestId::new("REQ-S3"))
         .unwrap()
         .is_empty());
+}
+
+// ------------------------------------------- persistence: no table of requests
+
+/// A service on the database file `path` against `m`, with the key range open.
+fn service_on_file(m: &Mockd, path: &std::path::Path) -> Arc<Service> {
+    service_on(
+        Arc::new(Store::open(path).unwrap()),
+        config_for(Some(&m.url)),
+    )
+}
+
+/// After a restart the requests are still the requirements' (listed from
+/// openspec-mcp), and what binone keeps (steps' waits and intakes, settings,
+/// the key) is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_survives_restart_with_requests_in_the_requirement() {
+    use binone::model::{IntakeState, LaneDef, WaitKind};
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.db");
+    let (rid, key);
+    {
+        let s = service_on_file(&m, &path);
+        let store = s.store().clone();
+        let mut settings = s.settings().unwrap();
+        settings.lanes.push(LaneDef {
+            name: "review".into(),
+            label: None,
+        });
+        s.update_settings(settings).unwrap();
+        let d = made(&s, "persist me", "alpha").await;
+        let t = s.submit_request_routed(&d.id, d.version).await.unwrap();
+        assert_eq!(t.lane, Lane::new("todo"));
+        rid = t.id.clone();
+        store.claim_intake(&rid, "proposal", 1, 1).unwrap();
+        store
+            .set_intake_state(&rid, "proposal", 1, IntakeState::Unknown, Some("lost"), 2)
+            .unwrap();
+        store
+            .insert_wait(&rid, "proposal", 1, &WaitKind::Time { due_ms: 99 }, 3)
+            .unwrap();
+        key = s.issue_key("127.0.0.1".parse().unwrap()).unwrap().unwrap();
+    }
+    let s = service_on_file(&m, &path);
+    let list = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, rid);
+    assert_eq!(list[0].lane, Lane::new("todo"));
+    let r = s.get_request(&rid).await.unwrap().request;
+    assert_eq!(r.body, "body of persist me\n");
+    assert!(s
+        .settings()
+        .unwrap()
+        .lanes
+        .iter()
+        .any(|l| l.name == "review"));
+    let store = s.store();
+    assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Unknown);
+    assert_eq!(store.waits(&rid).unwrap().len(), 1);
+    assert!(s.verify_key(&key).unwrap());
+    assert!(!s
+        .verify_key(&binone::keys::ApiKey::from_presented("bk_wrong"))
+        .unwrap());
+}
+
+/// The list's filters: values of a field are OR-ed, fields are AND-ed; the
+/// projects are those saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_filters_are_or_within_and_across_over_requirements() {
+    use binone::service::SortOrder;
+    let (_m, s) = with_mock_21();
+    for (title, project, kind, tags) in [
+        ("1", "p1", "task", vec!["x"]),
+        ("2", "p1", "plan", vec!["y"]),
+        ("3", "p2", "task", vec!["x", "y"]),
+    ] {
+        let mut d = draft(title, project);
+        d.kind = kind.into();
+        d.tags = tags.into_iter().map(String::from).collect();
+        s.save_draft_routed(d).await.unwrap();
+    }
+    let f = |project: Option<&str>, kinds: &[&str], tags: &[&str]| ListFilter {
+        project: project.map(Into::into),
+        kinds: kinds.iter().map(|s| s.to_string()).collect(),
+        tags: tags.iter().map(|s| s.to_string()).collect(),
+        sort: SortOrder::ProjectAsc,
+    };
+    let titles = |l: Vec<binone::service::RequestSummary>| {
+        let mut v: Vec<_> = l.into_iter().map(|r| r.title).collect();
+        v.sort();
+        v
+    };
+    let list = |fl: ListFilter| {
+        let s = s.clone();
+        async move { titles(s.list_requests_routed(&fl).await.unwrap()) }
+    };
+    assert_eq!(list(f(None, &["task", "plan"], &[])).await, ["1", "2", "3"]);
+    assert_eq!(list(f(None, &["task"], &["x"])).await, ["1", "3"]);
+    assert_eq!(list(f(Some("p1"), &[], &["x", "y"])).await, ["1", "2"]);
+    assert_eq!(
+        list(f(Some("p2"), &["plan"], &[])).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(s.list_projects().unwrap(), ["p1", "p2"]);
+}
+
+/// A database file made by the previous server (with its three tables and
+/// rows) opens and starts; the tables and rows stay (nothing is dropped,
+/// read or written) and the requests are not listed from them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_with_the_previous_tables_and_rows_opens_and_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            r#"
+CREATE TABLE requests(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
+  tags TEXT NOT NULL, protocol TEXT, change_ref TEXT, lane TEXT NOT NULL, body TEXT NOT NULL,
+  version INTEGER NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+CREATE TABLE request_content(request_id TEXT PRIMARY KEY, store TEXT NOT NULL);
+CREATE TABLE actions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, step TEXT, kind TEXT NOT NULL,
+  detail TEXT, at_ms INTEGER NOT NULL);
+INSERT INTO requests VALUES('old-1','old','alpha','task','[]',NULL,NULL,'todo','b',3,1,2);
+INSERT INTO requests VALUES('old-2','older','alpha','task','[]',NULL,NULL,'draft','b',1,1,2);
+INSERT INTO request_content VALUES('old-1','alpha');
+INSERT INTO actions(request_id, kind, at_ms) VALUES('old-1','register',5);
+"#,
+        )
+        .unwrap();
+    }
+    let m = Mockd::start(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
+    let s = service_on_file(&m, &path);
+    let list = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    assert!(list.is_empty(), "{list:?}");
+    // a new request works beside them
+    made(&s, "new", "alpha").await;
+    drop(s);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let count = |t: &str| -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count("requests"), 2);
+    assert_eq!(count("request_content"), 1);
+    assert_eq!(count("actions"), 1);
 }

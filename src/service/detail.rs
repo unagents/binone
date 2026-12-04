@@ -107,9 +107,8 @@ impl Service {
         })
     }
 
-    /// The store and change of a request: for a request kept as a requirement
-    /// its recorded store and the change read from the list; for a request
-    /// kept in SQLite the store of its project ([`store_for`]) and its change.
+    /// The store and change of a request: its store and the change read from
+    /// the list.
     fn change_of(&self, detail: &RequestDetail, listing: Option<(String, Listing)>) -> ChangeOf {
         let change = detail.request.change_ref.clone().filter(|c| !c.is_empty());
         let store = match listing {

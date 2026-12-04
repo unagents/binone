@@ -3,7 +3,7 @@
 
 use binone::boundary::Boundaries;
 use binone::config::Config;
-use binone::service::{ListFilter, Service};
+use binone::service::Service;
 use binone::store::Store;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -182,19 +182,6 @@ fn lanes(mock: &MockV2Server) -> Vec<(String, i64)> {
     v
 }
 
-/// (lane, version) of the rows of binone's table of requests.
-fn db_lanes(s: &Server) -> Vec<(String, i64)> {
-    let mut v: Vec<_> = s
-        .svc
-        .list_requests(&ListFilter::default())
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.lane.0, r.version.0))
-        .collect();
-    v.sort();
-    v
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     let mock = MockV2Server::start();
@@ -364,18 +351,8 @@ async fn without_an_endpoint_both_entries_fail_with_not_connected() {
     let s = start().await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;
-    let d = s
-        .svc
-        .save_draft(binone::service::SaveDraft {
-            title: "a".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            protocol: Some("x".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    let (id, v) = (d.id.as_str().to_string(), d.version.0);
-    let before = db_lanes(&s);
+    // binone keeps no row of a request: an id and a version are only names
+    let (id, v) = (binone::model::RequestId::generate().as_str().to_string(), 1);
     let one = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane } }";
     let art = r#"query($i:String!){ artifact(requestId:$i, artifactRef:"proposal") }"#;
     for (q, vars) in [
@@ -422,6 +399,4 @@ async fn without_an_endpoint_both_entries_fail_with_not_connected() {
             "{tool}: {e}"
         );
     }
-    assert_eq!(db_lanes(&s), before);
-    assert_eq!(before, vec![("draft".into(), v)]);
 }

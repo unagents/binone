@@ -352,22 +352,24 @@ async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
     // the service runs with that boundary: drafts are saved, the missing source is shown
     let mut b = Boundaries::unconnected();
     b.openspec = remote.clone();
+    b.requirements = remote.clone();
+    let mut config = Config::default();
+    config.openspec.endpoint = Some("http://127.0.0.1:1/mcp".into());
     let svc = Service::new(
         Arc::new(Store::open_in_memory().unwrap()),
-        Arc::new(Config::default()),
+        Arc::new(config),
         b,
     )
     .unwrap();
-    let d = svc
-        .save_draft(SaveDraft {
-            title: "t".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let detail = svc.get_request(&d.id).await.unwrap();
-    assert!(!detail.missing_sources.is_empty());
+    // a save fails as unavailable and nothing is kept; binone itself still answers
+    let input = || SaveDraft {
+        title: "t".into(),
+        project: "p".into(),
+        kind: "task".into(),
+        ..Default::default()
+    };
+    assert_unavailable(svc.save_draft_routed(input()).await.unwrap_err());
+    assert!(svc.list_projects().unwrap().is_empty());
 
     // dropped while a call is waiting for its answer
     let mut srv = Server::start(0);
@@ -381,14 +383,9 @@ async fn c_unreachable_or_dropped_is_unavailable_and_binone_keeps_working() {
     let e: CoreError = pending.await.unwrap().unwrap_err().into();
     assert_unavailable(e);
     assert!(started.elapsed() < Duration::from_secs(10));
-    // and a draft is still saved afterwards
-    svc.save_draft(SaveDraft {
-        title: "t2".into(),
-        project: "p".into(),
-        kind: "task".into(),
-        ..Default::default()
-    })
-    .unwrap();
+    // and binone still answers, saving fails as unavailable
+    assert_unavailable(svc.save_draft_routed(input()).await.unwrap_err());
+    assert!(svc.list_projects().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

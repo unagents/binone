@@ -104,8 +104,8 @@ pub trait OpenSpecClient: Send + Sync {
 /// Where the content of a request (title, body, state, change) lives when
 /// openspec-mcp keeps it: the requirement documents of a store. Only the
 /// connected implementation ([`crate::openspec::OpenSpecRemote`]) is
-/// `configured`; with the unconnected one binone keeps the content in its own
-/// SQLite (see [`crate::content`]).
+/// `configured`; the unconnected one fails every call as `not_connected`
+/// (see [`crate::content`]).
 ///
 /// The state-changing calls (`create`, `update`) report a lost answer as
 /// [`OpenspecError::outcome_unknown`]; they are never resent here.

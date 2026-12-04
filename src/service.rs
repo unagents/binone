@@ -483,147 +483,10 @@ impl Service {
 
     // ---- requests -------------------------------------------------------
 
-    fn load(&self, id: &RequestId) -> Result<Request> {
-        self.store
-            .get_request(id)?
-            .ok_or_else(|| CoreError::NotFound(format!("request {id}")))
-    }
-
-    fn ensure_allowed(&self, req: &Request, op: Operation) -> Result<()> {
-        let waits = self.store.waits(&req.id)?;
-        if allowed_operations(req, &waits).contains(&op) {
-            Ok(())
-        } else {
-            Err(CoreError::Conflict(format!(
-                "operation {op:?} is not allowed for request {} in lane {}",
-                req.id, req.lane
-            )))
-        }
-    }
-
-    /// Save a new or edited draft. Incomplete fields are allowed. Updates
-    /// require the version read earlier; a stale version is a conflict.
-    pub fn save_draft(&self, input: SaveDraft) -> Result<Request> {
-        let settings = self.settings()?;
-        let keeps_kind = input.id.is_some() && input.kind_unchanged;
-        if !keeps_kind
-            && !input.kind.is_empty()
-            && !settings.kinds.is_empty()
-            && !settings.kinds.contains(&input.kind)
-        {
-            return Err(CoreError::InvalidInput(format!(
-                "unknown kind: {}",
-                input.kind
-            )));
-        }
-        let now = now_ms();
-        let tags = dedup(input.tags);
-        let saved = match input.id {
-            None => {
-                let r = Request {
-                    id: RequestId::generate(),
-                    title: input.title,
-                    project: input.project.trim().to_string(),
-                    kind: input.kind,
-                    tags,
-                    protocol: input.protocol.filter(|p| !p.is_empty()),
-                    change_ref: input.change_ref.filter(|p| !p.is_empty()),
-                    lane: Lane::new(Lane::DRAFT),
-                    body: input.body,
-                    version: Version(1),
-                    created_ms: now,
-                    updated_ms: now,
-                    body_missing: false,
-                };
-                self.store.insert_request(&r)?;
-                r
-            }
-            Some(id) => {
-                let base = input.base_version.ok_or_else(|| {
-                    CoreError::InvalidInput("base_version is required to update a draft".into())
-                })?;
-                let cur = self.load(&id)?;
-                self.ensure_allowed(&cur, Operation::SaveDraft)?;
-                if cur.version != base {
-                    return Err(CoreError::Conflict(format!(
-                        "request {id} was changed (stored version {}, given {})",
-                        cur.version.0, base.0
-                    )));
-                }
-                // A field that was not sent is unchanged; only a sent (even
-                // empty) value replaces it.
-                let next = Request {
-                    title: if input.title_unchanged {
-                        cur.title.clone()
-                    } else {
-                        input.title
-                    },
-                    project: if input.project_unchanged {
-                        cur.project.clone()
-                    } else {
-                        input.project.trim().to_string()
-                    },
-                    kind: if input.kind_unchanged {
-                        cur.kind.clone()
-                    } else {
-                        input.kind
-                    },
-                    tags: if input.tags_unchanged {
-                        cur.tags.clone()
-                    } else {
-                        tags
-                    },
-                    protocol: if input.protocol_unchanged {
-                        cur.protocol.clone()
-                    } else {
-                        input.protocol.filter(|p| !p.is_empty())
-                    },
-                    change_ref: if input.change_unchanged {
-                        cur.change_ref.clone()
-                    } else {
-                        input.change_ref.filter(|p| !p.is_empty())
-                    },
-                    body: if input.body_unchanged {
-                        cur.body.clone()
-                    } else {
-                        input.body
-                    },
-                    version: Version(cur.version.0 + 1),
-                    updated_ms: now.max(cur.updated_ms),
-                    ..cur
-                };
-                if !self.store.update_request_cas(&next, base, None)? {
-                    return Err(CoreError::Conflict(format!("request {id} was changed")));
-                }
-                next
-            }
-        };
-        if !saved.project.is_empty() {
-            self.store.add_project(&saved.project, now)?;
-        }
-        Ok(saved)
-    }
-
     /// The one judgment of "may this draft become a todo now?", shared by the
-    /// dry-run check, the batch and the single submit. Order: exists, is a
-    /// draft, version matches, fields complete (all missing fields are
-    /// listed). Reads only. `Err` is a storage failure; a refusal is `Ok(Err(..))`.
-    fn judge_submit(
-        &self,
-        id: &RequestId,
-        version: Version,
-    ) -> Result<std::result::Result<Request, SubmitRefusal>> {
-        let Some(cur) = self.store.get_request(id)? else {
-            return Ok(Err(SubmitRefusal {
-                code: RefusalCode::NotFound,
-                missing: vec![],
-                message: format!("not found: request {id}"),
-            }));
-        };
-        self.judge_submit_of(cur, version, None, None)
-    }
-
-    /// [`Service::judge_submit`] for a request already read: `cur` (for a
+    /// dry-run check, the batch and the single submit. Order: is a draft,
+    /// version matches, fields complete (all missing fields are listed).
+    /// `Err` is a storage failure; a refusal is `Ok(Err(..))`. `cur` (for a
     /// request kept as a requirement: built from its `list` row and the
     /// frontmatter of its body, with the title of the requirement), and
     /// `version` compared with `current` when given (the update time of its
@@ -692,141 +555,6 @@ impl Service {
             updated_ms: now.max(cur.updated_ms),
             ..cur.clone()
         }
-    }
-
-    /// Dry run of `submit_request`: changes nothing.
-    pub fn check_submit(&self, id: &RequestId, version: Version) -> Result<SubmitCheck> {
-        Ok(SubmitCheck::from_judgment(
-            id,
-            self.judge_submit(id, version)?.map(|_| ()),
-        ))
-    }
-
-    /// draft -> todo. Requires the version the caller looked at and a
-    /// confirmed protocol.
-    pub fn submit_request(&self, id: &RequestId, version: Version) -> Result<Request> {
-        let cur = match self.judge_submit(id, version)? {
-            Ok(cur) => cur,
-            Err(refusal) => return Err(CoreError::SubmitRefused(refusal)),
-        };
-        let next = Self::todo_of(&cur, now_ms());
-        if !self.store.update_request_cas(
-            &next,
-            version,
-            Some((ActionKind::Register, None, None)),
-        )? {
-            return Err(CoreError::Conflict(format!("request {id} was changed")));
-        }
-        Ok(next)
-    }
-
-    /// Turn several drafts into todos all together or not at all. Only when
-    /// every item passes the same judgment as `submit_request` are they
-    /// written, in one transaction (one `register` action per request). If any
-    /// item is refused, nothing changes and the per-item results come back.
-    /// Empty input and repeated ids are invalid input.
-    pub fn submit_requests(&self, items: &[(RequestId, Version)]) -> Result<SubmitBatch> {
-        if items.is_empty() {
-            return Err(CoreError::InvalidInput("items must not be empty".into()));
-        }
-        let mut seen = std::collections::HashSet::new();
-        for (id, _) in items {
-            if !seen.insert(id.as_str()) {
-                return Err(CoreError::InvalidInput(format!(
-                    "request {id} is listed more than once"
-                )));
-            }
-        }
-        let judge_all = || -> Result<Vec<std::result::Result<Request, SubmitRefusal>>> {
-            items
-                .iter()
-                .map(|(id, v)| self.judge_submit(id, *v))
-                .collect()
-        };
-        let judged = judge_all()?;
-        if judged.iter().any(|j| j.is_err()) {
-            return Ok(SubmitBatch::refused(items, judged));
-        }
-        let now = now_ms();
-        let writes: Vec<_> = judged
-            .iter()
-            .zip(items)
-            .map(|(j, (_, v))| {
-                let cur = j.as_ref().expect("checked above");
-                (
-                    Self::todo_of(cur, now),
-                    *v,
-                    (ActionKind::Register, None, None),
-                )
-            })
-            .collect();
-        if self.store.update_requests_cas_all(&writes)? {
-            return Ok(SubmitBatch {
-                ok: true,
-                results: items
-                    .iter()
-                    .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
-                    .collect(),
-                requests: writes.into_iter().map(|(r, _, _)| r).collect(),
-                unreverted: vec![],
-            });
-        }
-        // Something changed between the judgment and the write; nothing was
-        // written. Report why, per item.
-        let again = judge_all()?;
-        if again.iter().any(|j| j.is_err()) {
-            return Ok(SubmitBatch::refused(items, again));
-        }
-        Err(CoreError::Conflict(
-            "requests were changed while submitting; nothing was changed".into(),
-        ))
-    }
-
-    pub fn list_requests(&self, filter: &ListFilter) -> Result<Vec<RequestSummary>> {
-        let mut rows: Vec<Request> = self
-            .store
-            .all_requests()?
-            .into_iter()
-            .filter(|r| filter.project.as_ref().is_none_or(|p| &r.project == p))
-            .filter(|r| filter.kinds.is_empty() || filter.kinds.contains(&r.kind))
-            .filter(|r| filter.tags.is_empty() || r.tags.iter().any(|t| filter.tags.contains(t)))
-            .collect();
-        match filter.sort {
-            SortOrder::ProjectAsc => rows.sort_by(|a, b| {
-                a.project
-                    .cmp(&b.project)
-                    .then(b.updated_ms.cmp(&a.updated_ms))
-            }),
-            SortOrder::ProjectDesc => rows.sort_by(|a, b| {
-                b.project
-                    .cmp(&a.project)
-                    .then(b.updated_ms.cmp(&a.updated_ms))
-            }),
-            SortOrder::UpdatedDesc => rows.sort_by_key(|r| std::cmp::Reverse(r.updated_ms)),
-            SortOrder::UpdatedAsc => rows.sort_by_key(|r| r.updated_ms),
-        }
-        rows.into_iter()
-            .map(|r| {
-                let current_step = self
-                    .store
-                    .steps(&r.id)?
-                    .into_iter()
-                    .find(|s| s.status == StepStatus::Active)
-                    .map(|s| s.key);
-                Ok(RequestSummary {
-                    id: r.id,
-                    version: r.version,
-                    title: r.title,
-                    project: r.project,
-                    kind: r.kind,
-                    tags: r.tags,
-                    lane: r.lane,
-                    current_step,
-                    updated_ms: r.updated_ms,
-                    change: r.change_ref,
-                })
-            })
-            .collect()
     }
 
     /// Detail with merged history. External sources that cannot be read are
@@ -964,9 +692,7 @@ impl Service {
                 (WaitState::RevisionRequested, Some(instruction.clone()))
             }
         };
-        let applied = self
-            .store
-            .resolve_wait(wait.id, to, note.as_deref(), None, now_ms())?;
+        let applied = self.store.resolve_wait(wait.id, to, note.as_deref())?;
         if !applied {
             return Err(CoreError::Conflict(
                 "the approval was already decided".into(),
@@ -1003,11 +729,9 @@ impl Service {
         if !self.store.mark_answered(&q.id, &input.choice)? {
             return Err(CoreError::Conflict("question already answered".into()));
         }
-        let now = now_ms();
         for w in self.store.waits(&rid)? {
             if matches!(&w.kind, WaitKind::Answer { question_id } if *question_id == q.id) {
-                self.store
-                    .resolve_wait(w.id, WaitState::Satisfied, None, None, now)?;
+                self.store.resolve_wait(w.id, WaitState::Satisfied, None)?;
             }
         }
         Ok(())

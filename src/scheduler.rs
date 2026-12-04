@@ -98,7 +98,6 @@ impl Scheduler {
                 lane: row.lane,
                 body: String::new(),
                 version: row.version,
-                created_ms: row.updated_ms,
                 updated_ms: row.updated_ms,
                 body_missing: true,
             };

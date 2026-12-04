@@ -102,7 +102,6 @@ pub struct Request {
     pub lane: Lane,
     pub body: String,
     pub version: Version,
-    pub created_ms: i64,
     pub updated_ms: i64,
     /// `true` when the content lives in openspec-mcp and its body cannot be
     /// read: `body` is then empty and must not be shown as an empty body.
@@ -248,47 +247,6 @@ pub struct Intake {
     pub state: IntakeState,
     pub detail: Option<String>,
     pub updated_ms: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionKind {
-    /// draft -> todo registration.
-    Register,
-    Approve,
-    Revise,
-    Answer,
-}
-
-impl ActionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ActionKind::Register => "register",
-            ActionKind::Approve => "approve",
-            ActionKind::Revise => "revise",
-            ActionKind::Answer => "answer",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "register" => Some(ActionKind::Register),
-            "approve" => Some(ActionKind::Approve),
-            "revise" => Some(ActionKind::Revise),
-            "answer" => Some(ActionKind::Answer),
-            _ => None,
-        }
-    }
-}
-
-/// A recorded user operation (利用者の操作の記録).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserAction {
-    pub id: i64,
-    pub request_id: RequestId,
-    pub step: Option<String>,
-    pub kind: ActionKind,
-    pub detail: Option<String>,
-    pub at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
