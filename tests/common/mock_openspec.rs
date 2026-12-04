@@ -296,7 +296,9 @@ pub struct CreateArgs {
     /// The schema (top level). Required for a schema artifact; a requirement
     /// belongs to no schema: giving it for a requirement is an error.
     pub schema: Option<String>,
-    /// The items: a requirement's (`title`, `body`, `status`, `change`), or a
+    /// 7.0.0: the id of the requirement of the change (a schema artifact).
+    pub requirement: Option<String>,
+    /// The items: a requirement's (`title`, `body`, `steps`, `tags`), or a
     /// schema artifact's (`change`, `body`, and `capability` for `specs`).
     pub params: Option<serde_json::Value>,
     /// Not an input of 4.x: a `body` on the top level is refused.
@@ -311,6 +313,7 @@ impl CreateArgs {
             ("store", self.store.is_some()),
             ("artifact", self.artifact.is_some()),
             ("schema", self.schema.is_some()),
+            ("requirement", self.requirement.is_some()),
             ("params", self.params.is_some()),
         ]
         .into_iter()
@@ -329,12 +332,19 @@ pub struct RequirementParams {
     /// openspec-mcp 5.0.0: the state is `steps`; `status` is refused (see
     /// [`STATUS_NOT_A_FIELD`]).
     pub steps: Option<String>,
-    pub change: Option<String>,
+    /// openspec-mcp 7.0.0: written in `params`, kept as the tags.
+    pub tags: Option<Vec<String>>,
 }
 
 /// What openspec-mcp 5.0.0 says to `status` in the params of a requirement.
 pub const STATUS_NOT_A_FIELD: &str =
-    "params.status is not a field of requirement (it has title, body, steps, change)";
+    "params.status is not a field of requirement (it has title, body, steps, tags)";
+
+/// What openspec-mcp 7.0.0 says to `change` in the params of a requirement
+/// (`artifacts` is refused the same way): a change is linked by the `change` tool.
+pub fn not_a_field(item: &str) -> String {
+    format!("params.{item} is not a field of requirement (it has title, body, steps, tags)")
+}
 
 /// What openspec-mcp says when `schema` is given for a requirement.
 const NO_SCHEMA: &str = "A requirement belongs to no schema: giving `schema` for it is an error.";
@@ -355,6 +365,11 @@ fn requirement_params(v: &Option<serde_json::Value>) -> Result<RequirementParams
     }
     if v.get("status").is_some() {
         return Err(failed(STATUS_NOT_A_FIELD.into()));
+    }
+    for item in ["change", "artifacts"] {
+        if v.get(item).is_some() {
+            return Err(failed(not_a_field(item)));
+        }
     }
     serde_json::from_value(v.clone()).map_err(|e| failed(format!("params: {e}")))
 }
@@ -409,6 +424,8 @@ pub struct ChangeArgs {
     pub name: Option<String>,
     pub description: Option<String>,
     pub goal: Option<String>,
+    /// 7.0.0: the id of the requirement that gets the change (or `goal`).
+    pub requirement: Option<String>,
     pub schema: Option<String>,
 }
 
@@ -856,7 +873,7 @@ impl MockV2 {
                 title,
                 status: p.steps.clone().unwrap_or_else(|| "draft".into()),
                 legacy: false,
-                change: p.change.clone(),
+                change: None,
                 body: with_newline(body),
                 updated_at: 1_700_000_000_000 + st.clock,
             };
@@ -900,6 +917,29 @@ impl MockV2 {
         if artifact == "specs" && p.capability.as_deref().unwrap_or_default().is_empty() {
             return failed("capability is required for specs".into());
         }
+        let requirement = match a.requirement.as_deref().filter(|r| !r.is_empty()) {
+            Some(r) => r.to_string(),
+            None => {
+                return failed(format!(
+                    "requirement is required for {artifact}: the id of the requirement of change {change}"
+                ))
+            }
+        };
+        let store_of = a.store.clone().unwrap_or_default();
+        match st
+            .requirements
+            .iter()
+            .find(|r| r.id == requirement && r.store == store_of)
+        {
+            None => return failed(format!("no requirement with id {requirement:?}")),
+            Some(r) if r.change.as_deref() != Some(change.as_str()) => {
+                return failed(format!(
+                    "requirement {requirement:?} has change {:?}, not {change:?}",
+                    r.change
+                ))
+            }
+            Some(_) => {}
+        }
         st.clock += 1;
         let id = uuid::Uuid::new_v4().to_string();
         let doc = Doc {
@@ -931,16 +971,60 @@ impl MockV2 {
             Ok(n) => n.to_string(),
             Err(e) => return e,
         };
+        if a.goal.is_some() == a.requirement.is_some() {
+            return failed("new needs exactly one of requirement and goal".into());
+        }
         if name == "hang" {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
+        let store = a.store.clone().unwrap_or_default();
         let mut st = self.state.lock().unwrap();
         if st.changes.iter().any(|(n, _)| *n == name) {
             return failed(format!("Change '{name}' already exists"));
         }
+        if let Some(id) = &a.requirement {
+            match st
+                .requirements
+                .iter()
+                .find(|r| r.id == *id && r.store == store)
+            {
+                None => return failed(format!("no requirement with id {id:?}")),
+                Some(r) if r.change.is_some() => {
+                    return failed(format!("requirement {id:?} already has a change"))
+                }
+                Some(_) => {}
+            }
+        }
         let schema = a.schema.clone().unwrap_or_else(|| "spec-driven".into());
         st.changes.push((name.clone(), schema));
-        change_text(&name)
+        st.clock += 1;
+        let at = 1_700_000_000_000 + st.clock;
+        let id = match &a.requirement {
+            Some(id) => {
+                let r = st.requirements.iter_mut().find(|r| r.id == *id).unwrap();
+                r.change = Some(name.clone());
+                r.updated_at = at;
+                id.clone()
+            }
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                st.requirements.push(Requirement {
+                    id: id.clone(),
+                    store,
+                    title: name.clone(),
+                    status: "draft".into(),
+                    legacy: false,
+                    change: Some(name.clone()),
+                    body: with_newline(a.goal.clone().unwrap_or_default()),
+                    updated_at: at,
+                });
+                id
+            }
+        };
+        ok(
+            serde_json::json!({ "change": name, "requirement": id }).to_string(),
+            "",
+        )
     }
 
     #[tool(description = "update a requirement")]
@@ -972,19 +1056,19 @@ impl MockV2 {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if p.steps.is_none() && p.change.is_none() && p.title.is_none() && p.body.is_none() {
-            return failed("params needs at least one of steps, change, title, body".into());
+        if p.steps.is_none() && p.tags.is_none() && p.title.is_none() && p.body.is_none() {
+            return failed("params needs at least one of steps, tags, title, body".into());
         }
         let a = UpdateIn {
             store: a.store,
             status: p.steps,
-            change: p.change,
+            change: None,
             title: p.title,
             body: p.body,
         };
         let empty = |v: &Option<String>| v.as_deref() == Some("");
-        if empty(&a.status) || empty(&a.title) || empty(&a.change) {
-            return failed("steps, title and change must not be empty".into());
+        if empty(&a.status) || empty(&a.title) {
+            return failed("steps and title must not be empty".into());
         }
         let store = a.store.clone().unwrap_or_default();
         let (hang, fail) = {

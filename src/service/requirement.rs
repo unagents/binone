@@ -77,6 +77,21 @@ fn nonempty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
 
+/// A save does not write the change of a request (openspec-mcp 7.0.0: the
+/// `change` tool links a requirement). A value that is empty or the same as
+/// the current one is accepted (a client sends back what it read); another
+/// non-empty value fails before anything is sent.
+fn check_change_unchanged(given: Option<&str>, current: Option<&str>) -> Result<()> {
+    let given = given.filter(|s| !s.is_empty());
+    match given {
+        Some(g) if Some(g) != current.filter(|s| !s.is_empty()) => Err(CoreError::InvalidInput(
+            "the change of a request cannot be set by a save: link it with the change tool of openspec-mcp"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl Service {
     /// A new draft is kept as a requirement (an openspec-mcp endpoint is set).
     fn requirements_configured(&self) -> bool {
@@ -263,7 +278,9 @@ impl Service {
         self.ensure_requirements_supported().await?;
         let project = input.project.trim().to_string();
         let store = store_for(&project, &self.config.openspec.store);
-        let change = nonempty(input.change_ref.clone());
+        // The link of a request and a change is made by the `change` tool of
+        // openspec-mcp: a new requirement has no change to keep.
+        check_change_unchanged(input.change_ref.as_deref(), None)?;
         let tags = dedup(input.tags.clone());
         let protocol = nonempty(input.protocol.clone());
         let managed = ManagedUpdate {
@@ -276,7 +293,6 @@ impl Service {
             title: input.title.clone(),
             body: write_managed(&input.body, &managed),
             status: Some(STATUS_DRAFT.into()),
-            change: change.clone(),
         };
         let attempted = Self::attempted_of(&input);
         let id = self
@@ -299,7 +315,7 @@ impl Service {
             kind: input.kind,
             tags,
             protocol,
-            change_ref: change,
+            change_ref: None,
             lane: Lane::new(Lane::DRAFT),
             body: input.body,
             version,
@@ -402,15 +418,12 @@ impl Service {
         } else {
             text.body.clone()
         };
-        let change = if input.change_unchanged {
-            None
-        } else {
-            nonempty(input.change_ref.clone())
-        };
+        if !input.change_unchanged {
+            check_change_unchanged(input.change_ref.as_deref(), doc.change.as_deref())?;
+        }
         let new_text = write_managed(&format!("{head}{rest}"), &managed);
         let update = RequirementUpdate {
             status: None,
-            change: change.clone(),
             title: (!input.title_unchanged).then(|| input.title.clone()),
             body: (shown && new_text != doc.body).then(|| new_text.clone()),
         };
@@ -445,11 +458,7 @@ impl Service {
             kind: after.managed.kind,
             tags: after.managed.tags,
             protocol: nonempty(Some(after.managed.protocol)),
-            change_ref: if input.change_unchanged {
-                nonempty(doc.change.clone())
-            } else {
-                change
-            },
+            change_ref: nonempty(doc.change.clone()),
             lane,
             body: if shown { after.body } else { String::new() },
             version,

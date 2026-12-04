@@ -275,7 +275,6 @@ async fn new_form(r: &OpenSpecRemote, name: &str) {
             title: name.to_string(),
             body: "made by binone's live test; safe to delete".into(),
             status: Some("draft".into()), // sent as `steps` (5.0.0 refuses `status`)
-            ..Default::default()
         })
         .await
         .unwrap_or_else(|e| panic!("tool `create` (requirement): {e}"));
@@ -458,15 +457,25 @@ async fn show_by_id(r: &OpenSpecRemote, name: &str) {
 /// `show` must return the text as written, the block at its head.
 async fn written_document(r: &OpenSpecRemote, name: &str) {
     let store = store_name();
+    // 7.0.0: the requirement comes first; the `change` tool links it
+    let requirement = r
+        .create_requirement(&NewRequirement {
+            title: name.to_string(),
+            body: "made by binone's live test (written document); safe to delete".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("tool `create` (requirement of change {name}): {e}"));
     let made = r
         .create_change(&NewChange {
             name: name.to_string(),
             description: Some("made by binone's live test; safe to delete".into()),
+            requirement: Some(requirement.clone()),
             ..Default::default()
         })
         .await
         .unwrap_or_else(|e| panic!("tool `change` (name {name}): {e}"));
-    println!("create change: `{made}` (no delete tool: remove it by hand if wanted)");
+    println!("create change: `{made}` (requirement {requirement}; delete both by hand if wanted)");
     let text = format!(
         "---\nlive_check: binone\nmade_for: frontmatter\n---\n# {name}\n\nMade by binone's live test; safe to delete.\n"
     );
@@ -474,6 +483,7 @@ async fn written_document(r: &OpenSpecRemote, name: &str) {
         .create_artifact(&NewArtifact {
             artifact: CHECKED_ARTIFACT.into(),
             change: name.to_string(),
+            requirement: requirement.clone(),
             body: text.clone(),
             capability: None,
         })

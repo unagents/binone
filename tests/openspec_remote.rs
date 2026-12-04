@@ -757,13 +757,32 @@ async fn k_v2_every_method_works_and_filter_matches() {
         Some(ListForm::Artifact)
     );
 
+    // requirement: create (status defaults to draft), list without body
+    let id1 = r
+        .create_requirement(&NewRequirement {
+            title: "Login".into(),
+            body: "people log in".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(id1.len(), 36, "{id1}");
+    let id2 = r
+        .create_requirement(&NewRequirement {
+            title: "Logout".into(),
+            body: "people log out".into(),
+            status: Some("open".into()),
+        })
+        .await
+        .unwrap();
     // change: the answer is the change name; a duplicate is the other side's failure
     let nc = NewChange {
         name: "add-auth".into(),
         description: Some("login".into()),
-        goal: Some("let people in".into()),
-        schema: None,
+        requirement: Some(id2.clone()),
+        ..Default::default()
     };
+    // 7.0.0: the change is linked to a requirement by the `change` tool
     assert_eq!(r.create_change(&nc).await.unwrap(), "add-auth");
     assert!(tool_failed(r.create_change(&nc).await.unwrap_err()).contains("already exists"));
     let names: Vec<_> = r
@@ -787,25 +806,6 @@ async fn k_v2_every_method_works_and_filter_matches() {
         .unwrap()
         .is_empty());
 
-    // requirement: create (status defaults to draft), list without body
-    let id1 = r
-        .create_requirement(&NewRequirement {
-            title: "Login".into(),
-            body: "people log in".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(id1.len(), 36, "{id1}");
-    let id2 = r
-        .create_requirement(&NewRequirement {
-            title: "Logout".into(),
-            body: "people log out".into(),
-            status: Some("open".into()),
-            change: Some("add-auth".into()),
-        })
-        .await
-        .unwrap();
     let all = r.list_requirements(None).await.unwrap();
     assert_eq!(all.len(), 2);
     let first = all.iter().find(|x| x.id == id1).unwrap();
@@ -832,7 +832,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
             calls[1].params,
             serde_json::json!({
                 "title": "Logout", "body": "people log out",
-                "steps": "open", "change": "add-auth"
+                "steps": "open"
             })
         );
     }
@@ -878,6 +878,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
     let art = |a: &str, cap: Option<&str>| NewArtifact {
         artifact: a.into(),
         change: "add-auth".into(),
+        requirement: id2.clone(),
         body: "## Why".into(),
         capability: cap.map(String::from),
     };
@@ -908,7 +909,6 @@ async fn k_v2_every_method_works_and_filter_matches() {
             &id1,
             &RequirementUpdate {
                 status: Some("open".into()),
-                change: Some("add-auth".into()),
                 ..Default::default()
             },
         )
@@ -919,7 +919,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
     let u = now.iter().find(|x| x.id == id1).unwrap();
     assert_eq!(
         (Some(u.state()), u.change.as_deref(), u.title.as_deref()),
-        (Some("open"), Some("add-auth"), Some("Login"))
+        (Some("open"), None, Some("Login"))
     );
     assert!(u.updated_at > first.updated_at);
     r.update_requirement(
@@ -968,7 +968,6 @@ async fn k_v2_update_sends_only_the_given_items_in_params() {
             title: "Login".into(),
             body: "people log in".into(),
             status: Some("draft".into()),
-            change: Some("add-auth".into()),
         })
         .await
         .unwrap();
@@ -1003,7 +1002,7 @@ async fn k_v2_update_sends_only_the_given_items_in_params() {
         (
             "Login".to_string(),
             "draft".to_string(),
-            Some("add-auth".to_string()),
+            None,
             "people sign in".to_string()
         )
     );
@@ -1020,7 +1019,7 @@ async fn k_v2_update_sends_only_the_given_items_in_params() {
         (
             "Login".to_string(),
             "open".to_string(),
-            Some("add-auth".to_string()),
+            None,
             "people sign in".to_string()
         )
     );
@@ -1077,7 +1076,11 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         .as_str()
         .expect("the answer is {\"id\":\"<UUID>\"}")
         .to_string();
-    let (e, _) = call("change", json!({"store":"s","operation":"new","name":"c1"})).await;
+    let (e, _) = call(
+        "change",
+        json!({"store":"s","operation":"new","name":"c1","requirement":id}),
+    )
+    .await;
     assert!(!e);
     // (tool, input, text that must be in the failure)
     let bad: Vec<(&str, Value, &str)> = vec![
@@ -1149,7 +1152,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ("change", json!({"store":"s","operation":"new"}), "name"),
         (
             "change",
-            json!({"store":"s","operation":"new","name":"c1"}),
+            json!({"store":"s","operation":"new","name":"c1","goal":"g"}),
             "already exists",
         ),
         (
@@ -1186,7 +1189,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         (
             "update",
             json!({"store":"s","artifact":"requirement","id":id,"params":{}}),
-            "params needs at least one of steps, change, title, body",
+            "params needs at least one of steps, tags, title, body",
         ),
         (
             "update",
@@ -1211,12 +1214,53 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         (
             "update",
             json!({"store":"s","artifact":"requirement","id":id,"params":{"steps":""}}),
-            "steps, title and change must not be empty",
+            "steps and title must not be empty",
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":id,"params":{"change":"c1","title":""}}),
-            "steps, title and change must not be empty",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"title":""}}),
+            "steps and title must not be empty",
+        ),
+        // 7.0.0: a change is linked by the `change` tool, never in `params`
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","params":{"title":"t","body":"b","change":"c1"}}),
+            "params.change is not a field of requirement (it has title, body, steps, tags)",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","params":{"title":"t","body":"b","artifacts":[]}}),
+            "params.artifacts is not a field of requirement",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"change":"c1"}}),
+            "params.change is not a field of requirement (it has title, body, steps, tags)",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"artifacts":[]}}),
+            "params.artifacts is not a field of requirement",
+        ),
+        (
+            "change",
+            json!({"store":"s","operation":"new","name":"c2"}),
+            "new needs exactly one of requirement and goal",
+        ),
+        (
+            "change",
+            json!({"store":"s","operation":"new","name":"c2","goal":"g","requirement":id}),
+            "new needs exactly one of requirement and goal",
+        ),
+        (
+            "change",
+            json!({"store":"s","operation":"new","name":"c2","requirement":id}),
+            "already has a change",
+        ),
+        (
+            "create",
+            json!({"store":"s","schema":"spec-driven","artifact":"proposal","params":{"body":"b","change":"c1"}}),
+            "requirement is required for proposal",
         ),
         (
             "create",
@@ -1230,8 +1274,8 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "show",
-            json!({"store":"s","artifact":"requirement","change":"c1"}),
-            "No requirement of change c1 in store s",
+            json!({"store":"s","artifact":"requirement","change":"c9"}),
+            "No requirement of change c9 in store s",
         ),
     ];
     for (tool, input, needle) in bad {
@@ -1365,17 +1409,22 @@ async fn l_v21_mock_has_show_by_id_and_v2_has_not() {
             .as_str()
             .unwrap()
             .to_string();
-        let (_, c) = call("change", json!({"store":"s","operation":"new","name":"c1"})).await;
-        assert!(c.contains("c1"));
         let (_, b) = call(
             "create",
-            json!({"store":"s","artifact":"requirement","params":{"title":"u","body":"b2","change":"c1"}}),
+            json!({"store":"s","artifact":"requirement","params":{"title":"u","body":"b2"}}),
         )
         .await;
         let b = serde_json::from_str::<Value>(&b).unwrap()["id"]
             .as_str()
             .unwrap()
             .to_string();
+        // 7.0.0: the change is linked to the requirement by the `change` tool
+        let (_, c) = call(
+            "change",
+            json!({"store":"s","operation":"new","name":"c1","requirement":b}),
+        )
+        .await;
+        assert!(c.contains("c1"));
         if !new {
             // 2.0.0: `change` is needed; an `id` is not an item of `show`
             let (e, t) = call("show", json!({"store":"s","artifact":"requirement"})).await;
@@ -1424,6 +1473,7 @@ async fn l2_v2_change_list_has_the_shape_of_2_0_0_and_is_read() {
     let r = OpenSpecRemote::new(cfg(&srv.url()));
     r.create_change(&NewChange {
         name: "c1".into(),
+        goal: Some("g".into()),
         ..Default::default()
     })
     .await
@@ -1521,6 +1571,7 @@ async fn m_v2_state_changing_calls_cut_after_sending_are_outcome_unknown() {
         |r: Arc<OpenSpecRemote>, _t: String| async move {
             r.create_change(&NewChange {
                 name: "hang".into(),
+                goal: Some("g".into()),
                 ..Default::default()
             })
             .await
@@ -1559,6 +1610,7 @@ async fn m_v2_state_changing_calls_cut_after_sending_are_outcome_unknown() {
     let err = r
         .create_change(&NewChange {
             name: "hang".into(),
+            goal: Some("g".into()),
             ..Default::default()
         })
         .await
@@ -1610,6 +1662,7 @@ async fn n_v1_new_operations_are_not_supported_and_not_sent() {
         .create_artifact(&NewArtifact {
             artifact: "proposal".into(),
             change: "c".into(),
+            requirement: "r".into(),
             body: "b".into(),
             capability: None,
         })
@@ -1619,6 +1672,7 @@ async fn n_v1_new_operations_are_not_supported_and_not_sent() {
     let change = r
         .create_change(&NewChange {
             name: "c".into(),
+            goal: Some("g".into()),
             ..Default::default()
         })
         .await
@@ -1815,6 +1869,7 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
     let (here, other) = (OpenSpecRemote::new(here), OpenSpecRemote::new(other));
     here.create_change(&NewChange {
         name: "c1".into(),
+        goal: Some("g".into()),
         ..Default::default()
     })
     .await
@@ -1824,9 +1879,20 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
         status_word(&here.status_of_change("here", "c1").await.unwrap(), KIND).as_deref(),
         Some("ready")
     );
+    let requirement = srv
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .find(|r| r.change.as_deref() == Some("c1"))
+        .unwrap()
+        .id
+        .clone();
     here.create_artifact(&NewArtifact {
         artifact: KIND.into(),
         change: "c1".into(),
+        requirement,
         body: "# Why\n".into(),
         capability: None,
     })
@@ -1909,7 +1975,10 @@ async fn s_v2_status_failures_can_be_switched_on() {
     let srv = Server::start_form(0, Form::V2);
     let raw = RawClient::connect(&srv.url()).await;
     let (e, _) = raw
-        .call("change", json!({"store":"s","operation":"new","name":"c1"}))
+        .call(
+            "change",
+            json!({"store":"s","operation":"new","name":"c1","goal":"g"}),
+        )
         .await;
     assert!(!e);
     // nothing switched: the usual answer, with the artifact in it
@@ -1966,6 +2035,7 @@ async fn t_status_is_read_in_the_given_store_and_its_failures_are_told_apart() {
     let r = OpenSpecRemote::new(cfg(&srv.url()));
     r.create_change(&NewChange {
         name: "c1".into(),
+        goal: Some("g".into()),
         ..Default::default()
     })
     .await

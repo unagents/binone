@@ -607,7 +607,6 @@ pub struct NewRequirement {
     pub body: String,
     /// openspec-mcp uses `draft` when omitted.
     pub status: Option<String>,
-    pub change: Option<String>,
 }
 
 /// Input of `create` for an artifact of a change's schema (`proposal`, `specs`, ..).
@@ -615,6 +614,8 @@ pub struct NewRequirement {
 pub struct NewArtifact {
     pub artifact: String,
     pub change: String,
+    /// The id of the requirement of `change` (openspec-mcp 7.0.0 requires it).
+    pub requirement: String,
     pub body: String,
     /// Required by openspec-mcp for `specs`.
     pub capability: Option<String>,
@@ -629,7 +630,11 @@ pub const ARTIFACT_SCHEMA: &str = "spec-driven";
 pub struct NewChange {
     pub name: String,
     pub description: Option<String>,
+    /// Exactly one of `goal` and `requirement` (openspec-mcp 7.0.0): `goal`
+    /// makes a requirement of its own; `requirement` is the id of one that
+    /// gets this change.
     pub goal: Option<String>,
+    pub requirement: Option<String>,
     pub schema: Option<String>,
 }
 
@@ -637,7 +642,6 @@ pub struct NewChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequirementUpdate {
     pub status: Option<String>,
-    pub change: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
 }
@@ -896,8 +900,9 @@ impl OpenSpecRemote {
     }
 
     /// [`OpenSpecRemote::create_requirement`] in the store `store`. `store` and
-    /// `artifact` go on the top level; `title`, `body` and the `status` and
-    /// `change` that have a value go in `params` (openspec-mcp 4.0.0).
+    /// `artifact` go on the top level; `title`, `body` and the `status`
+    /// that has a value go in `params`. `change` is never sent (openspec-mcp
+    /// 7.0.0 refuses it; the `change` tool links a requirement).
     pub async fn create_requirement_in(
         &self,
         store: &str,
@@ -907,7 +912,6 @@ impl OpenSpecRemote {
         p.insert("title".into(), r.title.clone().into());
         p.insert("body".into(), r.body.clone().into());
         put(&mut p, "steps", &r.status); // 5.0.0: `status` is refused
-        put(&mut p, "change", &r.change);
         let mut a = Args::new();
         a.insert("artifact".into(), "requirement".into());
         a.insert("params".into(), Value::Object(p));
@@ -927,6 +931,7 @@ impl OpenSpecRemote {
         p.insert("body".into(), r.body.clone().into());
         put(&mut p, "capability", &r.capability);
         let mut a = Args::new();
+        a.insert("requirement".into(), r.requirement.clone().into());
         a.insert("schema".into(), ARTIFACT_SCHEMA.into());
         a.insert("artifact".into(), r.artifact.clone().into());
         a.insert("params".into(), Value::Object(p));
@@ -936,11 +941,18 @@ impl OpenSpecRemote {
     /// `change` with `operation: "new"`: create a change. Returns the change
     /// name.
     pub async fn create_change(&self, c: &NewChange) -> std::result::Result<String, OpenspecError> {
+        if c.goal.is_some() == c.requirement.is_some() {
+            // Nothing is sent.
+            return Err(OpenspecError::ToolFailed(
+                "change `new` needs exactly one of requirement and goal".into(),
+            ));
+        }
         let mut a = Args::new();
         a.insert("operation".into(), "new".into());
         a.insert("name".into(), c.name.clone().into());
         put(&mut a, "description", &c.description);
         put(&mut a, "goal", &c.goal);
+        put(&mut a, "requirement", &c.requirement);
         put(&mut a, "schema", &c.schema);
         self.state_call_in(&self.cfg.store, "change", a).await
     }
@@ -966,7 +978,6 @@ impl OpenSpecRemote {
     ) -> std::result::Result<String, OpenspecError> {
         let mut p = Args::new();
         put(&mut p, "steps", &u.status); // 5.0.0: `status` is refused
-        put(&mut p, "change", &u.change);
         put(&mut p, "title", &u.title);
         put(&mut p, "body", &u.body);
         let mut a = Args::new();

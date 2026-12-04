@@ -486,25 +486,73 @@ async fn a_change_of_managed_fields_only_is_an_update_of_the_body_only() {
     assert_eq!(m.requirement(r.id.as_str()).title, "t");
 }
 
+/// 7.0.0: a save never puts `change` in `params`. A value that differs from
+/// the requirement's change is `invalid_input` and nothing is sent; the same
+/// value or an empty one is accepted (a client sends back what it read).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_name_is_sent_as_the_requirements_change() {
+async fn a_save_does_not_write_the_change_and_refuses_another_one() {
     let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
-    s.save_draft_routed(SaveDraft {
+    let save = |change: Option<&str>, version: Version| SaveDraft {
         id: Some(r.id.clone()),
-        base_version: Some(r.version),
+        base_version: Some(version),
         title_unchanged: true,
         body_unchanged: true,
-        change_ref: Some("add-login".into()),
+        project_unchanged: true,
+        kind_unchanged: true,
+        change_ref: change.map(Into::into),
         project: "alpha".into(),
         ..Default::default()
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        m.requirement(r.id.as_str()).change.as_deref(),
-        Some("add-login")
-    );
+    };
+    // no change yet: a non-empty value is refused, nothing is sent
+    let e = s
+        .save_draft_routed(save(Some("add-login"), r.version))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, binone::CoreError::InvalidInput(_)), "{e:?}");
+    assert!(m.updates().is_empty(), "nothing was sent");
+    assert_eq!(m.requirement(r.id.as_str()).change, None);
+    // an empty value is accepted; what it sends (the body's own head, as for a
+    // save with no change at all) never has `change`
+    s.save_draft_routed(save(Some(""), r.version))
+        .await
+        .unwrap();
+    assert!(m
+        .updates()
+        .iter()
+        .all(|u| !u.params.contains(&"change".to_string())));
+    // linked by the `change` tool: the same value passes, another is refused
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter_mut()
+        .find(|q| q.id == r.id.as_str())
+        .unwrap()
+        .change = Some("add-login".into());
+    let version = Version(m.requirement(r.id.as_str()).updated_at);
+    s.save_draft_routed(save(Some("add-login"), version))
+        .await
+        .unwrap();
+    assert!(m
+        .updates()
+        .iter()
+        .all(|u| !u.params.contains(&"change".to_string())));
+    let sent = m.updates().len();
+    let e = s
+        .save_draft_routed(save(Some("other"), version))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, binone::CoreError::InvalidInput(_)), "{e:?}");
+    assert_eq!(m.updates().len(), sent, "nothing was sent");
+    // a save that does send an update never has `change` in params
+    let mut with_title = save(Some("add-login"), version);
+    with_title.title_unchanged = false;
+    with_title.title = "t2".into();
+    s.save_draft_routed(with_title).await.unwrap();
+    let ups = m.updates();
+    assert_eq!(ups.len(), sent + 1);
+    assert_eq!(ups[sent].params, vec!["title".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1157,13 +1205,26 @@ async fn show_reads_the_documents_of_a_change_and_refuses_what_it_does_not_name(
     remote
         .create_change(&NewChange {
             name: "add-auth".into(),
+            goal: Some("g".into()),
             ..Default::default()
         })
         .await
         .unwrap();
+    // 7.0.0: a `goal` makes a requirement of its own; an artifact names it
+    let requirement = m
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .find(|r| r.change.as_deref() == Some("add-auth"))
+        .unwrap()
+        .id
+        .clone();
     let artifact = |a: &str, cap: Option<&str>, body: &str| NewArtifact {
         artifact: a.into(),
         change: "add-auth".into(),
+        requirement: requirement.clone(),
         body: body.into(),
         capability: cap.map(str::to_string),
     };
@@ -2490,7 +2551,7 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
     };
     let none = upd(RequirementUpdate::default()).await.unwrap_err();
     assert!(
-        format!("{none}").contains("params needs at least one of steps, change, title, body"),
+        format!("{none}").contains("params needs at least one of steps, tags, title, body"),
         "{none}"
     );
     for u in [
@@ -2502,14 +2563,10 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
             title: Some(String::new()),
             ..Default::default()
         },
-        RequirementUpdate {
-            change: Some(String::new()),
-            ..Default::default()
-        },
     ] {
         let e = upd(u).await.unwrap_err();
         assert!(
-            format!("{e}").contains("steps, title and change must not be empty"),
+            format!("{e}").contains("steps and title must not be empty"),
             "{e}"
         );
     }
@@ -2990,7 +3047,7 @@ async fn a_new_draft_answers_what_request_reads_in_graphql_and_mcp() {
         &h,
         &k,
         &format!("mutation($i:SaveDraftInput!){{ saveDraft(input:$i){{ {READ_FIELDS} }} }}"),
-        json!({"i":{"title":"T","body":"B","project":"alpha","kind":"task","change":"add-auth"}}),
+        json!({"i":{"title":"T","body":"B","project":"alpha","kind":"task"}}),
     )
     .await;
     assert!(g["errors"].is_null(), "{g}");
@@ -3006,21 +3063,22 @@ async fn a_new_draft_answers_what_request_reads_in_graphql_and_mcp() {
     // the mock has no such change, so the body is not readable; the rest is
     assert_eq!(saved["title"], "T");
     assert_eq!(saved["title"], read["title"]);
-    assert_eq!(saved["change"], "add-auth");
+    // 7.0.0: a new draft is linked to no change (openspec-mcp's `change` tool does that)
+    assert!(saved["change"].is_null(), "{saved}");
     assert_eq!(saved["change"], read["change"]);
     assert_eq!(saved["body"], "B");
 
     let (err, saved) = mcp
         .call(
             "save_draft",
-            json!({"title":"T2","body":"B2","project":"alpha","kind":"task","change":"add-auth"}),
+            json!({"title":"T2","body":"B2","project":"alpha","kind":"task"}),
         )
         .await;
     assert!(!err, "{saved}");
     let (_, d) = mcp.call("get_request", json!({"id": saved["id"]})).await;
     assert_eq!(saved["title"], "T2");
     assert_eq!(saved["title"], d["request"]["title"]);
-    assert_eq!(saved["change_ref"], "add-auth");
+    assert!(saved["change_ref"].is_null(), "{saved}");
     assert_eq!(saved["change_ref"], d["request"]["change_ref"]);
     assert_eq!(saved["body"], "B2");
 }
@@ -3455,9 +3513,19 @@ async fn reading_again_gives_the_approval_written_since() {
 /// read through the mock.
 async fn sqlite_request_with_change(m: &Mockd, change: &str) -> (Arc<Service>, RequestId) {
     let s = service(config_for(Some(&m.url)));
-    let mut input = draft("kept here", "beta");
-    input.change_ref = Some(change.into());
-    let r = s.save_draft_routed(input).await.unwrap();
+    let r = s
+        .save_draft_routed(draft("kept here", "beta"))
+        .await
+        .unwrap();
+    // 7.0.0: a save never writes the change; the `change` tool did
+    m.state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter_mut()
+        .find(|q| q.id == r.id.as_str())
+        .unwrap()
+        .change = Some(change.into());
     put_change(m, change);
     (s, r.id)
 }

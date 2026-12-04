@@ -880,7 +880,7 @@ async fn other_entries_ask_neither_status_nor_show() {
         &key,
         r#"mutation($i:SaveDraftInput!){ saveDraft(input:$i) { id } }"#,
         json!({"i": {"title": "new", "project": "alpha", "kind": "task",
-            "body": "b", "change": "add-auth"}}),
+            "body": "b"}}),
     )
     .await;
     // saving a draft asks neither status nor show either
