@@ -12,6 +12,7 @@ import type {
   Request,
   RequestDetail,
   RequestFilter,
+  RequestLaneRow,
   RequestSummary,
   ServerInfo,
   Settings,
@@ -24,6 +25,7 @@ import type {
 export const OPERATION_NAMES = [
   "serverInfo",
   "requests",
+  "requestLanes",
   "request",
   "requestDetail",
   "artifact",
@@ -60,6 +62,8 @@ export const MUTATIONS: readonly OperationName[] = [
 export interface OperationTable {
   serverInfo: { args: undefined; result: ServerInfo };
   requests: { args: { filter?: RequestFilter | null } | undefined; result: RequestSummary[] };
+  /** The list for the request list screen: no managed item. A server older than this change does not know it (`unsupported`). */
+  requestLanes: { args: undefined; result: RequestLaneRow[] };
   request: { args: { id: string }; result: Request };
   requestDetail: { args: { id: string }; result: RequestDetail };
   artifact: { args: { requestId: string; artifactRef: string }; result: Artifact };

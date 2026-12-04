@@ -7,6 +7,12 @@ import {
   previewView,
   currentStep,
   describeBodyUnreadable,
+  describeEditUnreadable,
+  describeOpenFailure,
+  canStartEditing,
+  laneShown,
+  managedView,
+  visibleHistory,
   describeMissingSource,
   missingReasonText,
   emptyForm,
@@ -34,7 +40,6 @@ const request: Request = {
   protocol: null,
   change: "chg",
   lane: "draft",
-  createdMs: 1,
   updatedMs: 2,
 };
 
@@ -289,5 +294,77 @@ describe("previewView", () => {
   it("is never content for an empty text", () => {
     expect(previewView({ pending: false, data: { content: "" }, error: null }).kind).toBe("failed");
     expect(previewView({ pending: false, data: { content: "  \n" }, error: null }).kind).toBe("failed");
+  });
+});
+
+const record = { id: "r", title: "t", project: "p", kind: "task", tags: ["x"], protocol: "spec", change_ref: null, lane: "todo" as const, body: "b", version: 3, updated_ms: 2 };
+const detailOf = (over: Partial<RequestDetail> = {}, req: Partial<RequestDetail["request"]> = {}): RequestDetail => ({
+  request: { ...record, ...req },
+  lane: "todo",
+  steps: [],
+  waits: [],
+  intakes: [],
+  allowed_operations: [],
+  history: [],
+  missing_sources: [],
+  external_notes: [],
+  ...over,
+});
+const bodyRow = { item: "body", service: "open_spec" as const, kind: "external_unavailable" as const, detail: "x", reason: "unavailable" };
+
+describe("the managed items of the status screen", () => {
+  it("show the values read", () => {
+    const v = managedView(detailOf());
+    expect([v.project.text, v.kindItem.text, v.protocol.text]).toEqual(["p", "task", "spec"]);
+    expect(v.tags.map((t) => t.text)).toEqual(["x"]);
+  });
+  it("say 読めません, not empty, when a row of the body is among the missing sources", () => {
+    const v = managedView(detailOf({ missing_sources: [bodyRow] }, { project: "", kind: "", tags: [], protocol: null, body: null }));
+    for (const item of [v.project, v.kindItem, v.protocol]) expect(item).toEqual({ kind: "unreadable", text: "読めません" });
+    expect(v.tagsUnreadable).toBe(true);
+  });
+  it("are empty when the request was read but has no frontmatter", () => {
+    const v = managedView(detailOf({}, { project: "", kind: "", tags: [], protocol: null }));
+    expect(v.project.kind).toBe("empty");
+    expect(v.protocol).toEqual({ kind: "empty", text: "未設定" });
+    expect(v.tagsUnreadable).toBe(false);
+    expect(v.tags).toEqual([]);
+  });
+  it("are 読めません, and nothing throws, when the server gave them as null (the request could not be drawn)", () => {
+    const d = detailOf({ lane: null }, { title: null, project: null, kind: null, tags: null, protocol: null, change_ref: null, lane: null, version: null });
+    const v = managedView(d);
+    expect(v.project.kind).toBe("unreadable");
+    expect(v.tagsUnreadable).toBe(true);
+    expect(laneShown(d)).toBeNull();
+  });
+});
+
+describe("the lane and the history of the status screen", () => {
+  it("shows no lane when the lane is null, and the lane when it is given", () => {
+    expect(laneShown(detailOf({ lane: null }))).toBeNull();
+    expect(laneShown(detailOf())).toBe("todo");
+  });
+  it("leaves out the rows of source binone that an older server sends", () => {
+    const rows = [
+      { source: "binone", at_ms: 3, summary: "登録" },
+      { source: "bantou", at_ms: 2, summary: "a" },
+      { source: "openspec", at_ms: 1, summary: "b" },
+    ];
+    expect(visibleHistory(rows).map((h) => h.source)).toEqual(["bantou", "openspec"]);
+  });
+});
+
+describe("the edit screen", () => {
+  it("says the managed items cannot be read either when the body cannot", () => {
+    const text = describeEditUnreadable([{ ...bodyRow, reason: "change_not_set" }]);
+    expect(text).toContain("change が未記入");
+    expect(text).toContain("protocol・プロジェクト・種別・タグも読めません");
+  });
+  it("says it cannot open the request and why, and does not start editing", () => {
+    expect(describeOpenFailure({ kind: "not_found", detail: "no such request" })).toEqual({ title: "この依頼を開けません", reason: "見つかりません（消された可能性があります）（no such request）" });
+    expect(describeOpenFailure({ kind: "external_unavailable", detail: "" }).reason).toBe("届きません");
+    expect(describeOpenFailure({ kind: "unreachable", detail: "" }).reason).toBe("届きません");
+    expect(canStartEditing({ kind: "not_found", detail: "x" })).toBe(false);
+    expect(canStartEditing(null)).toBe(true);
   });
 });

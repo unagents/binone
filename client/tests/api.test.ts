@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { API_ERROR_KINDS, describeApiError, isApiError, pointsToConnection, toApiError } from "../app/utils/api/errors";
 import { createLoader, type LoaderState } from "../app/utils/api/loader";
 import { MUTATIONS, OPERATION_NAMES } from "../app/utils/api/operations";
+import { readLaneRows } from "../app/utils/api/lanes";
 import { createSampleServer } from "../app/utils/api/sample";
 
 const ops = readFileSync(new URL("../src-tauri/src/api/ops.rs", import.meta.url), "utf8");
@@ -181,5 +182,37 @@ describe("the sample server", () => {
     const view = (await call(server, "settings")) as { settings: { lanes: { name: string }[] } };
     const lanes = [...view.settings.lanes].reverse();
     await expect(call(server, "updateSettings", { settings: { ...view.settings, lanes } })).rejects.toMatchObject({ kind: "invalid_input" });
+  });
+});
+
+describe("the rows of the request list", () => {
+  const row = { id: "a", version: 1, title: "t", lane: "todo", updatedMs: 5, change: "c" };
+  const summary = { id: "b", version: 2, title: "u", project: "p", kind: "k", tags: ["x"], lane: "draft", currentStep: null, updatedMs: 6 };
+  it("come from requestLanes when the server knows it", async () => {
+    let asked = 0;
+    const rows = await readLaneRows({ requestLanes: async () => [row], requests: async () => { asked++; return []; } });
+    expect(rows).toEqual([row]);
+    expect(asked).toBe(0);
+  });
+  it("come from requests, as the same rows, when the server does not know requestLanes (unsupported)", async () => {
+    const rows = await readLaneRows({
+      requestLanes: async () => { throw { kind: "unsupported", detail: 'Unknown field "requestLanes"' }; },
+      requests: async () => [summary],
+    });
+    expect(rows).toEqual([{ id: "b", version: 2, title: "u", lane: "draft", updatedMs: 6, change: null }]);
+  });
+  it("fail as they are for any other failure, without asking requests", async () => {
+    let asked = 0;
+    const failure = { kind: "external_unavailable", detail: "store a" };
+    await expect(readLaneRows({ requestLanes: async () => { throw failure; }, requests: async () => { asked++; return []; } })).rejects.toBe(failure);
+    expect(asked).toBe(0);
+  });
+  it("are answered by the sample server without a managed item, and are the lanes of requests", async () => {
+    const server = createSampleServer({ now: 1_000_000_000 });
+    const lanes = (await server("api_call", { op: "requestLanes", args: null })) as Record<string, unknown>[];
+    const listed = (await server("api_call", { op: "requests", args: {} })) as { id: string; lane: string }[];
+    expect(lanes.length).toBe(listed.length);
+    for (const r of lanes) expect(Object.keys(r).sort()).toEqual(["change", "id", "lane", "title", "updatedMs", "version"]);
+    expect(Object.fromEntries(lanes.map((r) => [r.id, r.lane]))).toEqual(Object.fromEntries(listed.map((r) => [r.id, r.lane])));
   });
 });

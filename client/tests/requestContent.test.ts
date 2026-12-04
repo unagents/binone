@@ -31,7 +31,6 @@ const unreadable: Request = {
   protocol: "proto",
   change: null,
   lane: "draft",
-  createdMs: 1,
   updatedMs: 2,
 };
 const readable: Request = { ...unreadable, body: "本文", bodyMissing: false };
@@ -208,10 +207,18 @@ describe("a failed save is told apart, and is sent once", () => {
 });
 
 describe("where a save goes", () => {
-  const info = { version: "1", contentBackend: "sqlite", contentSupported: true, contentMissingTools: [], contentDetail: null };
-  it("says the server's own store for sqlite and requirement for openspec-mcp", () => {
-    expect(describeSaveTarget(info)).toBe("保存先: サーバーの中");
-    expect(describeSaveTarget({ ...info, contentBackend: "requirement" })).toBe("保存先: requirement（openspec-mcp）");
+  const info = { version: "1", contentBackend: "requirement", contentSupported: true, contentMissingTools: [], contentDetail: null };
+  it("says requirement for openspec-mcp", () => {
+    expect(describeSaveTarget(info)).toBe("保存先: requirement（openspec-mcp）");
+  });
+  it("shows the name an older server gives (sqlite) without claiming more", () => {
+    expect(describeSaveTarget({ ...info, contentBackend: "sqlite" })).toBe("保存先: sqlite");
+  });
+  it("shows the server's reason when it is unsupported and no tool is lacking (no connection)", () => {
+    const text = describeSaveTarget({ ...info, contentSupported: false, contentDetail: "openspec-mcp の接続先が設定されていません" });
+    expect(text).toContain("未対応のため保存できません");
+    expect(text).toContain("openspec-mcp の接続先が設定されていません");
+    expect(text).not.toContain("欠けているツール");
   });
   it("says it cannot be saved, with the missing tools, when openspec-mcp lacks them", () => {
     const text = describeSaveTarget({ ...info, contentBackend: "requirement", contentSupported: false, contentMissingTools: ["create", "update"] });

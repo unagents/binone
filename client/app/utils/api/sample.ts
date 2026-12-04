@@ -13,6 +13,7 @@ import type {
   Request,
   RequestDetail,
   RequestFilter,
+  RequestLaneRow,
   RequestSummary,
   SettingsView,
   SubmitCheck,
@@ -78,7 +79,16 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     { ...sample("req_8", "設定の保存先を選べるようにする", "binone", "feature", [], "prepare", now - 30 * MINUTE), change: "choose-save-target" },
     { ...sample("req_9", "memory の索引を作り直す", "memory", "feature", [], "prepare", now - 40 * MINUTE), change: "rebuild-memory-index" },
     { ...sample("req_10", "bantou の報告の形を揃える", "bantou", "feature", [], "doing", now - 50 * MINUTE), change: "align-report-shape" },
+    // Made outside binone, with no frontmatter: its managed items are empty (not "unreadable").
+    { ...sample("req_11", "外で作った依頼（frontmatter なし）", "", "", [], "todo", now - 70 * MINUTE), body: "frontmatter の無い本文です。" },
   ];
+  // The version is the update time; a change moves it on, even within one millisecond.
+  let lastTick = 0;
+  const touch = (r: Request) => {
+    lastTick = Math.max(Date.now(), lastTick + 1, r.version + 1);
+    r.updatedMs = lastTick;
+    r.version = lastTick;
+  };
   const entry = (status: string, approval: ArtifactEntry["approval"] = { state: "none" }): ArtifactEntry => ({ name: "proposal", status, present: status === "done", approval });
   /** The artifacts of the requests with a change; every other request has none. */
   const artifactsOf: Record<string, ArtifactEntry[]> = {
@@ -114,6 +124,10 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     { id: 2, source_session: null, summary: "定期処理が終わりました", request_id: null, question_id: null, at_ms: now - 40 * MINUTE },
   ];
 
+  function laneRow(r: Request): RequestLaneRow {
+    return { id: r.id, version: r.version, title: r.title, lane: r.lane, updatedMs: r.updatedMs, change: r.change };
+  }
+
   function summary(r: Request): RequestSummary {
     return { id: r.id, version: r.version, title: r.title, project: r.project, kind: r.kind, tags: r.tags, lane: r.lane, currentStep: r.lane === "doing" ? "実装" : null, updatedMs: r.updatedMs };
   }
@@ -139,13 +153,13 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
 
   function detail(r: Request): RequestDetail {
     return {
-      request: { id: r.id, title: r.title, project: r.project, kind: r.kind, tags: r.tags, protocol: r.protocol, change_ref: r.change, lane: r.lane, body: r.bodyMissing ? null : r.body, body_missing: r.bodyMissing, version: r.version, created_ms: r.createdMs, updated_ms: r.updatedMs },
+      request: { id: r.id, title: r.title, project: r.project, kind: r.kind, tags: r.tags, protocol: r.protocol, change_ref: r.change, lane: r.lane, body: r.bodyMissing ? null : r.body, body_missing: r.bodyMissing, version: r.version, updated_ms: r.updatedMs },
       lane: r.lane,
       steps: [],
       waits: [],
       intakes: [],
       allowed_operations: r.lane === "draft" ? ["save_draft", "submit_request"] : [],
-      history: [{ source: "binone", at_ms: r.createdMs, summary: "登録" }],
+      history: [],
       missing_sources: r.bodyMissing
         ? [{ item: "body", service: "open_spec", kind: "external_unavailable", detail: "openspec-mcp has no tool that reads the body of a requirement", reason: "show_unsupported" }]
         : [...(artifactRows[r.id] ?? [])],
@@ -166,7 +180,8 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
   }
 
   const operations: Record<OperationName, (args: Record<string, unknown>) => unknown> = {
-    serverInfo: () => ({ version: "sample", contentBackend: "sqlite", contentSupported: true, contentMissingTools: [], contentDetail: null }),
+    serverInfo: () => ({ version: "sample", contentBackend: "requirement", contentSupported: true, contentMissingTools: [], contentDetail: null }),
+    requestLanes: () => [...requests].sort((a, b) => b.updatedMs - a.updatedMs).map(laneRow),
     requests: (a) => filtered(a.filter as RequestFilter | null | undefined),
     request: (a) => find(String(a.id)),
     requestDetail: (a) => detail(find(String(a.id))),
@@ -182,20 +197,23 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
         const created = sample(`req_${nextId++}`, String(a.title ?? ""), String(a.project ?? ""), String(a.kind ?? ""), (a.tags as string[] | undefined) ?? [], "draft", Date.now());
         created.body = String(a.body ?? "");
         created.protocol = typeof a.protocol === "string" && a.protocol !== "" ? a.protocol : null;
+        touch(created);
         requests.push(created);
         return created;
       }
       const current = find(id);
       if (current.version !== a.version) fail("conflict", "version moved on");
       // A title or a body that is not given is left as it is.
-      Object.assign(current, { title: typeof a.title === "string" ? a.title : current.title, body: typeof a.body === "string" ? a.body : current.body, project: String(a.project ?? ""), kind: String(a.kind ?? ""), tags: (a.tags as string[] | undefined) ?? [], protocol: typeof a.protocol === "string" && a.protocol !== "" ? a.protocol : null, version: current.version + 1, updatedMs: Date.now() });
+      Object.assign(current, { title: typeof a.title === "string" ? a.title : current.title, body: typeof a.body === "string" ? a.body : current.body, project: String(a.project ?? ""), kind: String(a.kind ?? ""), tags: (a.tags as string[] | undefined) ?? [], protocol: typeof a.protocol === "string" && a.protocol !== "" ? a.protocol : null });
+      touch(current);
       return current;
     },
     submitRequest: (a) => {
       const current = find(String(a.id));
       if (current.version !== a.version) fail("conflict", "version moved on");
       if (current.lane !== "draft") fail("conflict", "not a draft");
-      Object.assign(current, { lane: "todo", version: current.version + 1, updatedMs: Date.now() });
+      Object.assign(current, { lane: "todo" });
+      touch(current);
       return current;
     },
     checkSubmitRequest: (a) => judge(String(a.id), a.version),
@@ -206,7 +224,8 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
       if (!results.every((r) => r.ok)) return { ok: false, results, requests: [] };
       const done = items.map((item) => {
         const current = find(item.id);
-        Object.assign(current, { lane: "todo", version: current.version + 1, updatedMs: Date.now() });
+        Object.assign(current, { lane: "todo" });
+        touch(current);
         return current;
       });
       return { ok: true, results, requests: done };
@@ -296,5 +315,5 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
 }
 
 function sample(id: string, title: string, project: string, kind: string, tags: string[], lane: string, updatedMs: number): Request {
-  return { id, version: 1, title, body: "", bodyMissing: false, project, kind, tags, protocol: null, change: null, lane, createdMs: updatedMs - 60_000, updatedMs };
+  return { id, version: updatedMs, title, body: "", bodyMissing: false, project, kind, tags, protocol: null, change: null, lane, updatedMs };
 }

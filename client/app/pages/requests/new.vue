@@ -4,7 +4,9 @@ import type { MissingSource, Request, ServerInfo } from "~/types/binone";
 import {
   addTag,
   baseFromRequest,
-  describeBodyUnreadable,
+  canStartEditing,
+  describeEditUnreadable,
+  describeOpenFailure,
   emptyForm,
   formFromRequest,
   formatDateTime,
@@ -78,7 +80,7 @@ const storeText = computed(() => describeSaveTarget(info.value));
 const bodyUnreadable = computed(() => base.value?.bodyUnreadable === true);
 // Why the body cannot be read: asked of the status record, only when it cannot. Not getting it is not an error here.
 const bodySources = ref<MissingSource[]>([]);
-const bodyUnreadableText = computed(() => describeBodyUnreadable(bodySources.value));
+const bodyUnreadableText = computed(() => describeEditUnreadable(bodySources.value));
 
 async function loadOptions() {
   optionsError.value = null;
@@ -278,6 +280,7 @@ async function createProject() {
 
         <p v-if="storeText" class="text-xs text-muted" data-testid="save-target">{{ storeText }}</p>
         <p v-if="loading" class="text-sm text-muted" data-testid="loading">読み込んでいます…</p>
+        <UAlert v-if="loadError && !canStartEditing(loadError)" color="warning" variant="subtle" :title="describeOpenFailure(loadError).title" :description="describeOpenFailure(loadError).reason" data-testid="open-failed" />
         <ApiErrorAlert v-if="loadError" :error="loadError" />
         <ApiErrorAlert v-if="optionsError" :error="optionsError" />
 

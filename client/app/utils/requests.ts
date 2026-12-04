@@ -1,5 +1,6 @@
 // The request screens' pure parts: the draft form, what the list shows, what the status shows.
 // Nothing here talks to the server; the screens call these and the API separately.
+import type { ApiError } from "~/utils/api/errors";
 import type { Artifact, ArtifactEntry, DraftInput, HistoryEntry, LaneDef, MissingSource, Request, RequestDetail, ServerInfo, Step } from "~/types/binone";
 
 /** The editable fields of a draft, as the form holds them. */
@@ -65,6 +66,83 @@ export function describeBodyUnreadable(sources: readonly MissingSource[] | null 
   if (known) return known;
   const detail = source?.detail?.trim();
   return detail ? `本文を取り出せません（${detail}）` : BODY_UNREADABLE_TEXT;
+}
+
+/** The words for an item of the managed ones (protocol, project, kind, tags) that could not be read. */
+export const MANAGED_UNREADABLE_TEXT = "読めません";
+
+/**
+ * The sentence of the edit screen for a body that cannot be read: the body's sentence, and that the managed items
+ * (protocol, project, kind, tags) are not readable either (they are read from the same text).
+ */
+export function describeEditUnreadable(sources: readonly MissingSource[] | null | undefined): string {
+  return `${describeBodyUnreadable(sources)}。protocol・プロジェクト・種別・タグも読めません`;
+}
+
+/**
+ * The edit screen when the request cannot be opened (`request` failed): says that it cannot be opened and why
+ * (not reached, not found, other). Editing does not start (`canStartEditing`).
+ */
+export function describeOpenFailure(error: Pick<ApiError, "kind" | "detail">): { title: string; reason: string } {
+  const reason =
+    error.kind === "not_found"
+      ? "見つかりません（消された可能性があります）"
+      : ["external_unavailable", "unreachable", "not_connected", "outcome_unknown"].includes(error.kind)
+        ? "届きません"
+        : "読み出しに失敗しました";
+  const detail = error.detail?.trim();
+  return { title: "この依頼を開けません", reason: detail ? `${reason}（${detail}）` : reason };
+}
+
+/** Editing starts only when the request was opened. */
+export function canStartEditing(loadError: unknown): boolean {
+  return !loadError;
+}
+
+/** What one of the managed items shows on the status screen: the value, an empty one, or "not readable". */
+export type ManagedItem = { kind: "value"; text: string } | { kind: "empty"; text: string } | { kind: "unreadable"; text: string };
+
+export interface ManagedView {
+  protocol: ManagedItem;
+  project: ManagedItem;
+  kindItem: ManagedItem;
+  tags: ManagedItem[];
+  tagsUnreadable: boolean;
+}
+
+/**
+ * The managed items of the status screen. When the body could not be read (a `body` row in the missing sources,
+ * or no body), or the server gave the item as `null` (the request could not be drawn), they are "読めません", never
+ * empty. A request that was read but has no frontmatter has them empty (`—`, `未設定` for the protocol).
+ */
+export function managedView(detail: Pick<RequestDetail, "request" | "missing_sources">): ManagedView {
+  const r = detail.request;
+  // `title: null` is how the server marks a request it could not draw: all of its items are null then (a protocol
+  // of null alone only says that none is set).
+  const unreadable = isDetailBodyUnreadable(detail) || r.title === null;
+  const bad: ManagedItem = { kind: "unreadable", text: MANAGED_UNREADABLE_TEXT };
+  const text = (v: string | null | undefined, empty: string): ManagedItem => {
+    if (unreadable) return bad;
+    return v === "" || v === null || v === undefined ? { kind: "empty", text: empty } : { kind: "value", text: v };
+  };
+  const tagsUnreadable = unreadable || !Array.isArray(r.tags);
+  return {
+    protocol: text(r.protocol, "未設定"),
+    project: text(r.project, "—"),
+    kindItem: text(r.kind, "—"),
+    tags: tagsUnreadable ? [] : (r.tags ?? []).map((t) => ({ kind: "value" as const, text: t })),
+    tagsUnreadable,
+  };
+}
+
+/** The lane to show on the status screen: none when the server gave none (`null`). */
+export function laneShown(detail: Pick<RequestDetail, "lane">): string | null {
+  return detail.lane ?? null;
+}
+
+/** The history without the `binone` rows that a server older than this change still sends. */
+export function visibleHistory(history: readonly HistoryEntry[]): HistoryEntry[] {
+  return history.filter((h) => h.source !== "binone");
 }
 
 export function emptyForm(project = ""): DraftForm {
@@ -380,11 +458,15 @@ export function describeSaveTarget(info: Partial<ServerInfo> | null): string | n
   if (info.contentBackend === "requirement") {
     if (info.contentSupported === false) {
       const missing = info.contentMissingTools ?? [];
-      return `保存先: requirement（openspec-mcp）— 未対応のため保存できません${missing.length ? `（欠けているツール: ${missing.join("、")}）` : ""}`;
+      // No tool is lacking: the server gives its own reason (e.g. no openspec-mcp to connect to). Show it as given.
+      const detail = info.contentDetail?.trim();
+      const why = missing.length ? `（欠けているツール: ${missing.join("、")}）` : detail ? `（${detail}）` : "";
+      return `保存先: requirement（openspec-mcp）— 未対応のため保存できません${why}`;
     }
     return "保存先: requirement（openspec-mcp）";
   }
-  return info.contentBackend === "sqlite" ? "保存先: サーバーの中" : `保存先: ${info.contentBackend}`;
+  // A server older than this change may still say `sqlite`: show the name it gives, nothing more is claimed.
+  return `保存先: ${info.contentBackend}`;
 }
 
 /**

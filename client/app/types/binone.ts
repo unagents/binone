@@ -33,8 +33,8 @@ export interface SettingsView {
   listen_port: number;
 }
 
-/** Where the content of a request (title, body, state) is kept: binone's own store or openspec-mcp requirements. */
-export type ContentBackend = "sqlite" | "requirement";
+/** Where the content of a request (title, body, state) is kept: openspec-mcp requirements. A server older than this change may still say `sqlite`; that is shown as the name it gives. */
+export type ContentBackend = "requirement";
 
 export interface ServerInfo {
   version: string;
@@ -61,7 +61,6 @@ export interface Request {
   protocol: string | null;
   change: string | null;
   lane: LaneName;
-  createdMs: number;
   updatedMs: number;
 }
 
@@ -77,6 +76,16 @@ export interface RequestSummary {
   lane: LaneName;
   currentStep: string | null;
   updatedMs: number;
+}
+
+/** A row of the list of lanes (`requestLanes`): no managed item (project, kind, tags, protocol), no body. */
+export interface RequestLaneRow {
+  id: string;
+  version: number;
+  title: string;
+  lane: LaneName;
+  updatedMs: number;
+  change: string | null;
 }
 
 /**
@@ -145,18 +154,23 @@ export interface DraftInput {
 /** The server's own request record inside `RequestDetail` (snake_case, `change_ref`). */
 export interface RequestRecord {
   id: string;
-  title: string;
-  project: string;
-  kind: string;
-  tags: string[];
+  /**
+   * `null` in all of the fields below that are nullable when the server could not draw the request (no
+   * openspec-mcp to read it from): never an empty value standing in for them.
+   */
+  title: string | null;
+  project: string | null;
+  kind: string | null;
+  tags: string[] | null;
   protocol: string | null;
   change_ref: string | null;
-  lane: LaneName;
+  lane: LaneName | null;
   /** `null` when `body_missing`. */
   body: string | null;
   body_missing?: boolean;
-  version: number;
-  created_ms: number;
+  version: number | null;
+  /** Only an older server sends it; it is not shown. */
+  created_ms?: number;
   updated_ms: number;
 }
 
@@ -205,7 +219,7 @@ export interface Intake {
 export type AllowedOperation = "save_draft" | "submit_request" | "decide_approval" | "answer_question";
 
 export interface HistoryEntry {
-  /** `binone` (the user's operations), `bantou` or `openspec`. */
+  /** `bantou` or `openspec`. An older server may also send `binone`; it is not shown. */
   source: string;
   at_ms: number;
   summary: string;
@@ -252,7 +266,8 @@ export interface ExternalNote {
 
 export interface RequestDetail {
   request: RequestRecord;
-  lane: LaneName;
+  /** `null`: the request could not be drawn (its title, state, change, version and managed items are `null` too). */
+  lane: LaneName | null;
   steps: Step[];
   waits: Wait[];
   intakes: Intake[];

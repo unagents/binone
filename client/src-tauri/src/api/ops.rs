@@ -14,7 +14,7 @@ use super::error::{ApiError, ApiErrorKind};
 const MAX_ARGS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fields of a request, as the server's `GqlRequest` has them.
-const REQUEST_FIELDS: &str = "id version title body bodyMissing project kind tags protocol change lane createdMs updatedMs";
+const REQUEST_FIELDS: &str = "id version title body bodyMissing project kind tags protocol change lane updatedMs";
 
 /// The allowlist. The names are the server's GraphQL field names. `ALL` and `name` must agree
 /// with `OPERATION_NAMES` in `app/utils/api/operations.ts` (a test in the client checks it).
@@ -22,6 +22,7 @@ const REQUEST_FIELDS: &str = "id version title body bodyMissing project kind tag
 pub enum Operation {
     ServerInfo,
     Requests,
+    RequestLanes,
     Request,
     RequestDetail,
     Artifact,
@@ -80,9 +81,10 @@ impl Prepared {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 19] = [
+    pub const ALL: [Operation; 20] = [
         Operation::ServerInfo,
         Operation::Requests,
+        Operation::RequestLanes,
         Operation::Request,
         Operation::RequestDetail,
         Operation::Artifact,
@@ -107,6 +109,7 @@ impl Operation {
         match self {
             Operation::ServerInfo => "serverInfo",
             Operation::Requests => "requests",
+            Operation::RequestLanes => "requestLanes",
             Operation::Request => "request",
             Operation::RequestDetail => "requestDetail",
             Operation::Artifact => "artifact",
@@ -162,7 +165,7 @@ impl Operation {
             | Operation::CheckSubmitRequest
             | Operation::SubmitRequests
             | Operation::UpdateSettings => Shape::Object,
-            Operation::Requests | Operation::Notifications | Operation::Projects | Operation::DecideApproval => {
+            Operation::Requests | Operation::RequestLanes | Operation::Notifications | Operation::Projects | Operation::DecideApproval => {
                 Shape::Array
             }
             Operation::CreateProject => Shape::String,
@@ -176,6 +179,7 @@ impl Operation {
         match self {
             Operation::ServerInfo => "query { serverInfo { version contentBackend contentSupported contentMissingTools contentDetail } }".to_owned(),
             Operation::Requests => "query($filter: RequestFilter) { requests(filter: $filter) { id version title project kind tags lane currentStep updatedMs } }".to_owned(),
+            Operation::RequestLanes => "query { requestLanes { id version title lane updatedMs change } }".to_owned(),
             Operation::Request => format!("query($id: String!) {{ request(id: $id) {{ {f} }} }}"),
             Operation::RequestDetail => "query($id: String!) { requestDetail(id: $id) }".to_owned(),
             Operation::Artifact => "query($requestId: String!, $artifactRef: String!) { artifact(requestId: $requestId, artifactRef: $artifactRef) }".to_owned(),
@@ -209,7 +213,7 @@ impl Operation {
 
     fn variables(self, args: Value) -> Result<Value, ApiError> {
         match self {
-            Operation::ServerInfo | Operation::Projects | Operation::Settings | Operation::AgentMcpConfig => {
+            Operation::ServerInfo | Operation::RequestLanes | Operation::Projects | Operation::Settings | Operation::AgentMcpConfig => {
                 let Empty {} = parse(self, args)?;
                 Ok(json!({}))
             }

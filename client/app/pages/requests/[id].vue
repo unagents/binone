@@ -7,6 +7,9 @@ import {
   describeBodyUnreadable,
   describeMissingSource,
   formatDateTime,
+  laneShown,
+  managedView,
+  visibleHistory,
   historySourceName,
   isDetailBodyUnreadable,
   newestFirst,
@@ -25,7 +28,7 @@ const { data, error, loading, reload } = useScreenData(async () => {
 });
 
 const detail = computed(() => data.value?.detail ?? null);
-const history = computed(() => newestFirst(detail.value?.history ?? []));
+const history = computed(() => newestFirst(visibleHistory(detail.value?.history ?? [])));
 const steps = computed(() => [...(detail.value?.steps ?? [])].sort((a, b) => a.position - b.position));
 const current = computed(() => currentStep(detail.value?.steps ?? []));
 const missing = computed(() => (detail.value?.missing_sources ?? []).map(describeMissingSource));
@@ -51,6 +54,8 @@ watch(present, (p) => {
 });
 const bodyUnreadable = computed(() => (detail.value ? isDetailBodyUnreadable(detail.value) : false));
 const bodyUnreadableText = computed(() => describeBodyUnreadable(detail.value?.missing_sources));
+const managed = computed(() => (detail.value ? managedView(detail.value) : null));
+const laneName = computed(() => (detail.value ? laneShown(detail.value) : null));
 const editable = computed(() => (detail.value ? canEditDraft(detail.value) : false));
 </script>
 
@@ -69,19 +74,20 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
 
         <template v-if="detail">
           <section class="rounded-lg border border-default p-4" data-testid="request-fields">
-            <div class="mb-3 flex flex-wrap items-center gap-2">
-              <RequestsLaneBadge :lane="detail.lane" :lanes="data?.lanes" />
-              <span class="text-xs text-muted">版 {{ detail.request.version }}</span>
+            <div v-if="laneName" class="mb-3 flex flex-wrap items-center gap-2">
+              <RequestsLaneBadge :lane="laneName" :lanes="data?.lanes" />
             </div>
-            <dl class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-4 gap-y-3 text-sm">
-              <div><dt class="text-xs text-muted">プロジェクト</dt><dd class="text-default">{{ detail.request.project || "—" }}</dd></div>
-              <div><dt class="text-xs text-muted">種別</dt><dd class="text-default">{{ detail.request.kind || "—" }}</dd></div>
-              <div><dt class="text-xs text-muted">protocol</dt><dd class="text-default">{{ detail.request.protocol ?? "未設定" }}</dd></div>
+            <p v-else class="mb-3 text-sm text-warning" data-testid="lane-unreadable">この依頼の状態（レーン）を読めませんでした。</p>
+            <p v-if="!detail.request.title" class="mb-3 text-sm text-warning" data-testid="title-unreadable">タイトルを読めませんでした。</p>
+            <dl v-if="managed" class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-4 gap-y-3 text-sm">
+              <div><dt class="text-xs text-muted">プロジェクト</dt><dd :class="managed.project.kind === 'unreadable' ? 'text-warning' : 'text-default'" data-testid="managed-project">{{ managed.project.text }}</dd></div>
+              <div><dt class="text-xs text-muted">種別</dt><dd :class="managed.kindItem.kind === 'unreadable' ? 'text-warning' : 'text-default'" data-testid="managed-kind">{{ managed.kindItem.text }}</dd></div>
+              <div><dt class="text-xs text-muted">protocol</dt><dd :class="managed.protocol.kind === 'unreadable' ? 'text-warning' : 'text-default'" data-testid="managed-protocol">{{ managed.protocol.text }}</dd></div>
               <div>
                 <dt class="text-xs text-muted">タグ</dt>
-                <dd class="flex flex-wrap gap-1"><UBadge v-for="t in detail.request.tags" :key="t" variant="subtle" size="sm">{{ t }}</UBadge><span v-if="!detail.request.tags.length">—</span></dd>
+                <dd v-if="managed.tagsUnreadable" class="text-warning" data-testid="managed-tags">読めません</dd>
+                <dd v-else class="flex flex-wrap gap-1" data-testid="managed-tags"><UBadge v-for="t in managed.tags" :key="t.text" variant="subtle" size="sm">{{ t.text }}</UBadge><span v-if="!managed.tags.length">—</span></dd>
               </div>
-              <div><dt class="text-xs text-muted">登録</dt><dd class="text-default">{{ formatDateTime(detail.request.created_ms) }}</dd></div>
               <div><dt class="text-xs text-muted">更新</dt><dd class="text-default">{{ formatDateTime(detail.request.updated_ms) }}</dd></div>
             </dl>
             <div class="mt-4 border-t border-default pt-3 text-default" data-testid="request-body">

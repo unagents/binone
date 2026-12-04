@@ -20,6 +20,7 @@ export function useApi() {
     call: callApi,
     serverInfo: () => callApi("serverInfo"),
     requests: (args?: ArgsOf<"requests">) => (args ? callApi("requests", args) : callApi("requests", {})),
+    requestLanes: () => callApi("requestLanes"),
     request: (id: string) => callApi("request", { id }),
     requestDetail: (id: string) => callApi("requestDetail", { id }),
     artifact: (requestId: string, artifactRef: string) => callApi("artifact", { requestId, artifactRef }),
