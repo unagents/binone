@@ -326,9 +326,15 @@ impl CreateArgs {
 pub struct RequirementParams {
     pub title: Option<String>,
     pub body: Option<String>,
-    pub status: Option<String>,
+    /// openspec-mcp 5.0.0: the state is `steps`; `status` is refused (see
+    /// [`STATUS_NOT_A_FIELD`]).
+    pub steps: Option<String>,
     pub change: Option<String>,
 }
+
+/// What openspec-mcp 5.0.0 says to `status` in the params of a requirement.
+pub const STATUS_NOT_A_FIELD: &str =
+    "params.status is not a field of requirement (it has title, body, steps, change)";
 
 /// What openspec-mcp says when `schema` is given for a requirement.
 const NO_SCHEMA: &str = "A requirement belongs to no schema: giving `schema` for it is an error.";
@@ -346,6 +352,9 @@ fn requirement_params(v: &Option<serde_json::Value>) -> Result<RequirementParams
     };
     if !v.is_object() {
         return Err(failed("params must be an object".into()));
+    }
+    if v.get("status").is_some() {
+        return Err(failed(STATUS_NOT_A_FIELD.into()));
     }
     serde_json::from_value(v.clone()).map_err(|e| failed(format!("params: {e}")))
 }
@@ -438,7 +447,11 @@ pub struct Requirement {
     pub id: String,
     pub store: String,
     pub title: String,
+    /// The state (`steps` in 5.0.0).
     pub status: String,
+    /// The requirement was written before 5.0.0: list and show give it as
+    /// `status` and give no `steps`.
+    pub legacy: bool,
     pub change: Option<String>,
     pub body: String,
     pub updated_at: i64,
@@ -535,6 +548,7 @@ impl StateV2 {
             store: store.into(),
             title: title.into(),
             status: status.into(),
+            legacy: false,
             change: change.map(str::to_string),
             body: body.into(),
             updated_at: at,
@@ -745,7 +759,7 @@ impl MockV2 {
             .filter(|r| r.store == store)
             .map(|r| {
                 let mut o = serde_json::json!({
-                    "id": r.id, "title": r.title, "status": r.status, "updatedAt": r.updated_at
+                    "id": r.id, "title": r.title, r.state_key(): r.status, "updatedAt": r.updated_at
                 });
                 if let Some(c) = &r.change {
                     o["change"] = c.clone().into();
@@ -821,7 +835,8 @@ impl MockV2 {
                 id: uuid::Uuid::new_v4().to_string(),
                 store: a.store.clone().unwrap_or_default(),
                 title,
-                status: p.status.clone().unwrap_or_else(|| "draft".into()),
+                status: p.steps.clone().unwrap_or_else(|| "draft".into()),
+                legacy: false,
                 change: p.change.clone(),
                 body: with_newline(body),
                 updated_at: 1_700_000_000_000 + st.clock,
@@ -938,19 +953,19 @@ impl MockV2 {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if p.status.is_none() && p.change.is_none() && p.title.is_none() && p.body.is_none() {
-            return failed("params needs at least one of status, change, title, body".into());
+        if p.steps.is_none() && p.change.is_none() && p.title.is_none() && p.body.is_none() {
+            return failed("params needs at least one of steps, change, title, body".into());
         }
         let a = UpdateIn {
             store: a.store,
-            status: p.status,
+            status: p.steps,
             change: p.change,
             title: p.title,
             body: p.body,
         };
         let empty = |v: &Option<String>| v.as_deref() == Some("");
         if empty(&a.status) || empty(&a.title) || empty(&a.change) {
-            return failed("status, title and change must not be empty".into());
+            return failed("steps, title and change must not be empty".into());
         }
         let store = a.store.clone().unwrap_or_default();
         let (hang, fail) = {
@@ -1078,7 +1093,7 @@ impl MockV2 {
                     .iter()
                     .map(|r| {
                         serde_json::json!({
-                            "id": r.id, "title": r.title, "status": r.status,
+                            "id": r.id, "title": r.title, r.state_key(): r.status,
                             "change": change, "updatedAt": r.updated_at, "body": r.body
                         })
                     })
@@ -1220,7 +1235,7 @@ impl MockV2 {
         }
         ok(
             serde_json::json!({ "requirements": [{
-                "id": r.id, "title": r.title, "status": r.status,
+                "id": r.id, "title": r.title, r.state_key(): r.status,
                 "change": r.change, "updatedAt": r.updated_at, "body": r.body
             }] })
             .to_string(),
@@ -1439,6 +1454,18 @@ impl Drop for MockV2Server {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
+        }
+    }
+}
+
+impl Requirement {
+    /// The item that carries the state in `list` and `show`: `steps`, or
+    /// `status` for a requirement written before 5.0.0.
+    pub fn state_key(&self) -> &'static str {
+        if self.legacy {
+            "status"
+        } else {
+            "steps"
         }
     }
 }

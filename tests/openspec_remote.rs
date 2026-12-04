@@ -813,7 +813,8 @@ async fn k_v2_every_method_works_and_filter_matches() {
     assert_eq!(all.len(), 2);
     let first = all.iter().find(|x| x.id == id1).unwrap();
     assert_eq!(first.title.as_deref(), Some("Login"));
-    assert_eq!(first.status.as_deref(), Some("draft"));
+    assert_eq!(first.state(), "draft");
+    assert_eq!(first.status, None, "5.0.0 gives `steps`, not `status`");
     assert_eq!(first.change, None, "an item that is not there stays None");
     assert!(first.updated_at.is_some());
     let second = all.iter().find(|x| x.id == id2).unwrap();
@@ -834,7 +835,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
             calls[1].params,
             serde_json::json!({
                 "title": "Logout", "body": "people log out",
-                "status": "open", "change": "add-auth"
+                "steps": "open", "change": "add-auth"
             })
         );
     }
@@ -846,20 +847,20 @@ async fn k_v2_every_method_works_and_filter_matches() {
     let f = |k: &str, v: &str| Filter::new(k, v);
     assert_eq!(
         ids(r
-            .list_requirements(Some(&f("status", "draft")))
+            .list_requirements(Some(&f("steps", "draft")))
             .await
             .unwrap()),
         std::slice::from_ref(&id1)
     );
     assert_eq!(
         ids(r
-            .list_requirements(Some(&f("status", "open")))
+            .list_requirements(Some(&f("steps", "open")))
             .await
             .unwrap()),
         std::slice::from_ref(&id2)
     );
     assert!(r
-        .list_requirements(Some(&f("status", "done")))
+        .list_requirements(Some(&f("steps", "done")))
         .await
         .unwrap()
         .is_empty());
@@ -920,7 +921,7 @@ async fn k_v2_every_method_works_and_filter_matches() {
     let now = r.list_requirements(None).await.unwrap();
     let u = now.iter().find(|x| x.id == id1).unwrap();
     assert_eq!(
-        (u.status.as_deref(), u.change.as_deref(), u.title.as_deref()),
+        (Some(u.state()), u.change.as_deref(), u.title.as_deref()),
         (Some("open"), Some("add-auth"), Some("Login"))
     );
     assert!(u.updated_at > first.updated_at);
@@ -1016,7 +1017,7 @@ async fn k_v2_update_sends_only_the_given_items_in_params() {
         ..Default::default()
     };
     r.update_requirement(&id, &open).await.unwrap();
-    assert_eq!(last(&srv), (top.clone(), vec!["status".to_string()]));
+    assert_eq!(last(&srv), (top.clone(), vec!["steps".to_string()]));
     assert_eq!(
         doc(&srv),
         (
@@ -1033,7 +1034,7 @@ async fn k_v2_update_sends_only_the_given_items_in_params() {
         ..Default::default()
     };
     r.update_requirement(&id, &back).await.unwrap();
-    assert_eq!(last(&srv), (top, vec!["status".to_string()]));
+    assert_eq!(last(&srv), (top, vec!["steps".to_string()]));
     assert_eq!(doc(&srv).1, "draft");
 }
 
@@ -1188,7 +1189,7 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         (
             "update",
             json!({"store":"s","artifact":"requirement","id":id,"params":{}}),
-            "params needs at least one of status, change, title, body",
+            "params needs at least one of steps, change, title, body",
         ),
         (
             "update",
@@ -1212,13 +1213,23 @@ async fn l_v2_mock_checks_its_inputs_as_specified() {
         ),
         (
             "update",
-            json!({"store":"s","artifact":"requirement","id":id,"params":{"status":""}}),
-            "status, title and change must not be empty",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"steps":""}}),
+            "steps, title and change must not be empty",
         ),
         (
             "update",
             json!({"store":"s","artifact":"requirement","id":id,"params":{"change":"c1","title":""}}),
-            "status, title and change must not be empty",
+            "steps, title and change must not be empty",
+        ),
+        (
+            "create",
+            json!({"store":"s","artifact":"requirement","params":{"title":"t","body":"b","status":"draft"}}),
+            "params.status is not a field of requirement",
+        ),
+        (
+            "update",
+            json!({"store":"s","artifact":"requirement","id":id,"params":{"status":"open"}}),
+            "params.status is not a field of requirement",
         ),
         (
             "show",
@@ -1714,6 +1725,19 @@ fn q_answers_of_the_new_tools_are_read() {
         ),
         (None, None, None, None)
     );
+    // `steps` is the state; a requirement from before 5.0.0 has `status`
+    // only; none of the two (or an empty one) is a draft
+    let l = parse_requirement_list(
+        r#"{"requirements":[{"id":"a","steps":"open"},{"id":"b","status":"open"},{"id":"c"},{"id":"d","steps":""},{"id":"e","steps":"open","status":"draft"}]}"#,
+    )
+    .unwrap();
+    let states: Vec<&str> = l.iter().map(|q| q.state()).collect();
+    assert_eq!(states, ["open", "open", "draft", "draft", "open"]);
+    let docs = binone::openspec::parse_requirement_show(
+        r#"{"requirements":[{"id":"a","status":"open","body":"x"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(docs[0].state(), "open");
     assert!(parse_requirement_list("plain")
         .unwrap_err()
         .contains("not JSON"));

@@ -247,12 +247,12 @@ D-13 and D-14 are made):
   Changes made to a requirement by other tools are not detected.
 - A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
   error carries `attempted`, the content that was to be sent.
-- Making a todo sets `status: open` and the lane `todo`; it creates no change and writes no change name.
+- Making a todo sets `steps: open` and the lane `todo`; it creates no change and writes no change name.
   A requirement without a change shows `change: null`. `submitRequests` first sends every `update`, and writes
   SQLite once only when all succeeded; if one fails, the ones done (and the failed one if its outcome is unknown)
   are updated back to `draft`, the answer is `ok: false` with per item codes `rolled_back`, `content_update_failed`,
   `rollback_failed`, `not_attempted`, and `unreverted` lists the ids that stayed `open` in openspec-mcp.
-- `requests` joins openspec-mcp's `list` (id, title, status, change, updatedAt) with binone's fields. A requirement
+- `requests` joins openspec-mcp's `list` (id, title, steps, change, updatedAt) with binone's fields. A requirement
   only openspec-mcp has gets lane `draft` (status `draft`) or `todo` (any other), empty managed fields and version 0.
 - `request` returns title, change, managed fields and lane. The body is read with openspec-mcp's `show`
   (artifact `requirement`). If the peer's `show` takes `id` (told by its input schema, not by a version; 2.1.0), the

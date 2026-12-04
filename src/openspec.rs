@@ -449,13 +449,42 @@ pub struct RequirementSummary {
     pub id: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// The state before openspec-mcp 5.0.0 (`status`); only a requirement
+    /// that was written before has it. Read through [`state`](Self::state).
     #[serde(default)]
     pub status: Option<String>,
+    /// The state since openspec-mcp 5.0.0.
+    #[serde(default)]
+    pub steps: Option<String>,
     #[serde(default)]
     pub change: Option<String>,
     /// Milliseconds.
     #[serde(default)]
     pub updated_at: Option<i64>,
+}
+
+/// The state of a requirement: `steps`, else the old `status`, else `draft`
+/// (an absent or empty item counts as not there).
+pub fn requirement_state<'a>(steps: Option<&'a str>, status: Option<&'a str>) -> &'a str {
+    [steps, status]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .unwrap_or("draft")
+}
+
+impl RequirementSummary {
+    /// See [`requirement_state`].
+    pub fn state(&self) -> &str {
+        requirement_state(self.steps.as_deref(), self.status.as_deref())
+    }
+}
+
+impl RequirementDoc {
+    /// See [`requirement_state`].
+    pub fn state(&self) -> &str {
+        requirement_state(self.steps.as_deref(), self.status.as_deref())
+    }
 }
 
 /// Read the text of a requirement `list`: `{"requirements":[{id,..}]}`.
@@ -489,8 +518,13 @@ pub struct RequirementDoc {
     pub id: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// The state before openspec-mcp 5.0.0 (`status`); only a requirement
+    /// that was written before has it. Read through [`state`](Self::state).
     #[serde(default)]
     pub status: Option<String>,
+    /// The state since openspec-mcp 5.0.0.
+    #[serde(default)]
+    pub steps: Option<String>,
     #[serde(default)]
     pub change: Option<String>,
     /// Milliseconds.
@@ -872,7 +906,7 @@ impl OpenSpecRemote {
         let mut p = Args::new();
         p.insert("title".into(), r.title.clone().into());
         p.insert("body".into(), r.body.clone().into());
-        put(&mut p, "status", &r.status);
+        put(&mut p, "steps", &r.status); // 5.0.0: `status` is refused
         put(&mut p, "change", &r.change);
         let mut a = Args::new();
         a.insert("artifact".into(), "requirement".into());
@@ -931,7 +965,7 @@ impl OpenSpecRemote {
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError> {
         let mut p = Args::new();
-        put(&mut p, "status", &u.status);
+        put(&mut p, "steps", &u.status); // 5.0.0: `status` is refused
         put(&mut p, "change", &u.change);
         put(&mut p, "title", &u.title);
         put(&mut p, "body", &u.body);

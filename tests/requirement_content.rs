@@ -579,8 +579,8 @@ async fn what_got_no_answer_is_not_sent_again() {
     assert_eq!(
         seq,
         vec![
-            (a.id.to_string(), vec!["status".to_string()], "open".into()),
-            (a.id.to_string(), vec!["status".to_string()], "draft".into()),
+            (a.id.to_string(), vec!["steps".to_string()], "open".into()),
+            (a.id.to_string(), vec!["steps".to_string()], "draft".into()),
         ]
     );
     // a batch: the one that got no answer is put back, and its `open` is not sent again
@@ -653,6 +653,7 @@ async fn the_list_joins_requirements_with_managed_fields_and_lanes() {
                 store: store.into(),
                 title: format!("theirs {i}"),
                 status: status.into(),
+                legacy: false,
                 change: change.map(Into::into),
                 body: "b".into(),
                 updated_at: 1_000 + i as i64,
@@ -2122,7 +2123,7 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
     };
     let none = upd(RequirementUpdate::default()).await.unwrap_err();
     assert!(
-        format!("{none}").contains("params needs at least one of status, change, title, body"),
+        format!("{none}").contains("params needs at least one of steps, change, title, body"),
         "{none}"
     );
     for u in [
@@ -2141,7 +2142,7 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
     ] {
         let e = upd(u).await.unwrap_err();
         assert!(
-            format!("{e}").contains("status, title and change must not be empty"),
+            format!("{e}").contains("steps, title and change must not be empty"),
             "{e}"
         );
     }
@@ -3763,4 +3764,59 @@ async fn the_history_after_saving_and_making_a_todo_has_no_binone_row() {
         "{:?}",
         d.history
     );
+}
+
+/// openspec-mcp 5.0.0 writes the state as `steps`; a requirement written
+/// before it shows `status` only and is still read (lane from its state); one
+/// with neither is a draft.
+#[tokio::test]
+async fn requirement_with_status_only_is_read_from_status() {
+    let (m, s) = with_mock(Form::V2);
+    {
+        let mut st = m.state.lock().unwrap();
+        for (i, (legacy, status)) in [(true, "open"), (true, "draft"), (false, "open")]
+            .into_iter()
+            .enumerate()
+        {
+            st.requirements.push(Requirement {
+                id: format!("00000000-0000-4000-8000-00000000010{i}"),
+                store: "default".into(),
+                title: format!("old {i}"),
+                status: status.into(),
+                legacy,
+                change: None,
+                body: "b".into(),
+                updated_at: 1_000 + i as i64,
+            });
+        }
+    }
+    let rows = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    let lane = |t: &str| rows.iter().find(|r| r.title == t).unwrap().lane.clone();
+    assert_eq!(lane("old 0").as_str(), Lane::TODO);
+    assert_eq!(lane("old 1").as_str(), Lane::DRAFT);
+    assert_eq!(lane("old 2").as_str(), Lane::TODO);
+}
+
+/// A requirement that shows both `steps` and `status` (the real server's
+/// shape) is read from `steps`: steps=draft with status=open is a draft, and
+/// steps=open with status=draft is a todo; an empty `steps` falls back to
+/// `status`.
+#[test]
+fn steps_and_status_that_differ_give_the_lane_of_steps() {
+    use binone::content::lane_for_status;
+    use binone::openspec::{requirement_state, RequirementSummary};
+    let parse = |steps: &str, status: &str| -> RequirementSummary {
+        serde_json::from_value(serde_json::json!({
+            "id": "r", "steps": steps, "status": status
+        }))
+        .unwrap()
+    };
+    let lane = |q: &RequirementSummary| lane_for_status(Some(q.state())).as_str().to_string();
+    assert_eq!(lane(&parse("draft", "open")), Lane::DRAFT);
+    assert_eq!(lane(&parse("open", "draft")), Lane::TODO);
+    assert_eq!(lane(&parse("", "open")), Lane::TODO);
+    assert_eq!(requirement_state(None, None), "draft");
 }

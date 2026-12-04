@@ -205,7 +205,7 @@ pub struct MissingSource {
     pub service: ExternalService,
     pub kind: ErrorKind,
     pub detail: String,
-    /// Which item could not be read (`body`, `title, status, change`); absent
+    /// Which item could not be read (`body`, `title, steps, change`); absent
     /// when the whole source could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,

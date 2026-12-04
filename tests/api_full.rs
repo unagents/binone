@@ -1013,7 +1013,7 @@ async fn without_an_endpoint_the_detail_gives_steps_and_nulls_and_the_edit_read_
             assert!(g["request"][k].is_null(), "{k}: {g}");
         }
         let rows = g["missing_sources"].as_array().unwrap();
-        for item in ["title, status, change", "body"] {
+        for item in ["title, steps, change", "body"] {
             let row = rows
                 .iter()
                 .find(|r| r["item"] == item)

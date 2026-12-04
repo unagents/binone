@@ -57,9 +57,9 @@ pub struct ContentInfo {
     pub detail: Option<String>,
 }
 
-/// `status` of a requirement of a draft.
+/// `steps` of a requirement of a draft (`status` before openspec-mcp 5.0.0).
 pub const STATUS_DRAFT: &str = "draft";
-/// `status` of a requirement from todo on.
+/// `steps` of a requirement from todo on.
 pub const STATUS_OPEN: &str = "open";
 /// A todo does not write a change into the requirement (change creation is
 /// not part of making a todo yet).
@@ -70,7 +70,7 @@ pub const BODY_ITEM: &str = "body";
 /// change whose presence could not be read; the row's `artifact` names which.
 pub const ARTIFACT_ITEM: &str = "artifact";
 /// Items read from `list`.
-pub const LIST_ITEMS: &str = "title, status, change";
+pub const LIST_ITEMS: &str = "title, steps, change";
 
 /// D-6: the store id of a request is its project's name; no project = the
 /// configured default store.
