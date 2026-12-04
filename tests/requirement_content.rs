@@ -636,7 +636,13 @@ async fn a_stale_version_in_a_batch_is_refused_and_nothing_is_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_joins_requirements_with_managed_fields_and_lanes() {
     let (m, s) = with_mock(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
     let a = made(&s, "mine", "alpha").await;
+    // the managed items are in the body of the requirement
+    m.state
+        .lock()
+        .unwrap()
+        .manage_requirement(a.id.as_str(), "alpha", "task", &[]);
     // only openspec-mcp has these
     {
         let mut st = m.state.lock().unwrap();
@@ -690,7 +696,8 @@ async fn the_list_joins_requirements_with_managed_fields_and_lanes() {
         "the version is the update time though binone has no row for it"
     );
     // after a todo the lane is binone's, the title still openspec-mcp's
-    s.submit_request_routed(&a.id, a.version).await.unwrap();
+    let at = Version(m.requirement(a.id.as_str()).updated_at);
+    s.submit_request_routed(&a.id, at).await.unwrap();
     m.state
         .lock()
         .unwrap()
@@ -1103,7 +1110,9 @@ async fn a_request_kept_in_sqlite_before_the_endpoint_was_set_stays_there() {
         .list_requests_routed(&ListFilter::default())
         .await
         .unwrap();
-    assert_eq!(rows.iter().find(|r| r.id == old.id).unwrap().title, "old");
+    // the list is the requirements: a request only in SQLite is not in it
+    assert!(rows.iter().all(|r| r.id != old.id), "{rows:?}");
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 // ---------------------------------------------------------------- show by id
@@ -1173,6 +1182,24 @@ async fn a_requirement_with_a_change_is_read_by_id_and_the_change_is_not_sent() 
     assert!(!m.received.has("show:add-auth"));
     assert!(show_calls(&m).iter().all(|t| !t.contains("+change")));
     assert!(show_calls(&m).iter().any(|t| t == &format!("show:id={id}")));
+}
+
+/// The row of the body carries the sentence `show` failed with.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_row_of_the_body_carries_the_failure_of_show() {
+    let (m, s) = with_mock_21();
+    let r = made(&s, "mine", "alpha").await;
+    m.state.lock().unwrap().show_omit.push(r.id.to_string());
+    let d = s.get_request(&r.id).await.unwrap();
+    assert!(d.request.body_missing);
+    let row = body_source(&d).unwrap();
+    assert_eq!(row.reason, Some(binone::service::MissingReason::NotFound));
+    assert!(
+        row.detail
+            .contains(&format!("No requirement {} in store alpha", r.id)),
+        "{}",
+        row.detail
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1291,22 +1318,31 @@ async fn saves_and_submits_answer_what_request_answers_next() {
     }
 }
 
-/// `requests` does not call `show` for each item (in both shapes).
+/// `requests` is one `list` per store and one `show` by id per requirement;
+/// a peer that cannot `show` by id (2.0.0) fails the whole list.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_list_does_not_call_show() {
-    for by_id in [true, false] {
-        let (m, s) = with_mock_shape(by_id);
-        made(&s, "a", "alpha").await;
-        made(&s, "b", "alpha").await;
-        // (a save on 2.1.0 reads its answer back: count from here)
-        let before = show_calls(&m).len();
-        let rows = s
-            .list_requests_routed(&ListFilter::default())
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(show_calls(&m).len(), before, "{:?}", show_calls(&m));
-    }
+async fn the_list_is_one_list_per_store_and_one_show_per_requirement() {
+    let (m, s) = with_mock_shape(true);
+    made(&s, "a", "alpha").await;
+    made(&s, "b", "alpha").await;
+    // (a save on 2.1.0 reads its answer back: count from here)
+    let shows = show_calls(&m).len();
+    let lists = m.received.tags("list").len();
+    let rows = s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(show_calls(&m).len(), shows + 2, "{:?}", show_calls(&m));
+    let listed = m.received.tags("list");
+    eprintln!("LISTS {:?}", &listed[lists..]);
+
+    let (_m, s) = with_mock_shape(false);
+    made(&s, "a", "alpha").await;
+    assert!(s
+        .list_requests_routed(&ListFilter::default())
+        .await
+        .is_err());
 }
 
 // ---------------------------------------------------------------- GraphQL = MCP
@@ -1386,13 +1422,20 @@ async fn graphql_and_mcp_read_the_body_by_id_and_answer_alike() {
                 "2.0.0 is never asked without a change"
             );
         }
-        // the list never calls `show`
         let before = m.received.tags("show").len();
+        let n = m.state.lock().unwrap().requirements.len();
         let g = gql(&h, &k, "{ requests { id title } }", json!({})).await;
-        assert!(g["errors"].is_null(), "{g}");
         let (err, _) = mcp.call("list_requests", json!({})).await;
-        assert!(!err);
-        assert_eq!(m.received.tags("show").len(), before);
+        if by_id {
+            // the list shows each requirement once, through each entry
+            assert!(g["errors"].is_null(), "{g}");
+            assert!(!err);
+            assert_eq!(m.received.tags("show").len(), before + 2 * n);
+        } else {
+            // 2.0.0 cannot show by id: the whole list fails, in both entries
+            assert!(!g["errors"].is_null(), "{g}");
+            assert!(err);
+        }
     }
 }
 
@@ -1583,6 +1626,18 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
         .unwrap()
         .iter()
         .any(|m| m["item"] == "body"));
+}
+
+/// The list, a check and a batch submit through both entries (2.1.0: the
+/// list shows each requirement by id).
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_and_mcp_give_the_same_list_and_batch() {
+    let (m, s) = with_mock_21();
+    made(&s, "via gql", "alpha").await;
+    made(&s, "via mcp", "alpha").await;
+    let h = serve(s.clone()).await;
+    let k = key(&h).await;
+    let mut mcp = Mcp::open(&h, &k).await;
 
     // list
     let g = gql(
@@ -1593,7 +1648,7 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
     )
     .await;
     let (err, l) = mcp.call("list_requests", json!({})).await;
-    assert!(!err);
+    assert!(!err, "{l}");
     let gl = g["data"]["requests"].as_array().unwrap();
     assert_eq!(gl.len(), 2);
     for row in gl {
@@ -1636,7 +1691,8 @@ async fn graphql_and_mcp_give_the_same_answers_for_requirements() {
     assert_eq!(g["data"]["submitRequests"]["ok"], true);
     for r in g["data"]["submitRequests"]["requests"].as_array().unwrap() {
         assert_eq!(r["lane"], "todo");
-        assert!(r["body"].is_null());
+        assert_eq!(r["bodyMissing"], false, "2.1.0 reads the body by id");
+        assert!(r["body"].is_string());
     }
     for id in &ids {
         assert_eq!(m.requirement(id).status, "open");
@@ -2011,6 +2067,7 @@ fn an_item_the_tool_does_not_name_is_reported_and_an_unknown_schema_is_not_judge
 async fn the_id_is_taken_from_the_json_answer_and_the_next_update_works() {
     // The mock answers {"id":"<UUID>"}; the id must be the UUID, not the text.
     let (m, s) = with_mock(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
     let r = made(&s, "t", "alpha").await;
     assert!(uuid::Uuid::parse_str(r.id.as_str()).is_ok(), "{}", r.id);
     let r2 = s
@@ -3493,6 +3550,7 @@ async fn an_unchanged_requirement_is_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_update_time_is_answered_as_the_version() {
     let (m, s) = with_mock(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
     let r = made(&s, "t", "alpha").await;
     m.state
         .lock()
@@ -3772,6 +3830,7 @@ async fn the_history_after_saving_and_making_a_todo_has_no_binone_row() {
 #[tokio::test]
 async fn requirement_with_status_only_is_read_from_status() {
     let (m, s) = with_mock(Form::V2);
+    m.state.lock().unwrap().show_by_id = true;
     {
         let mut st = m.state.lock().unwrap();
         for (i, (legacy, status)) in [(true, "open"), (true, "draft"), (false, "open")]

@@ -350,9 +350,11 @@ async fn mcp_tools_share_the_service_with_graphql() {
     assert!(!err, "{r}");
     assert_eq!(r["lane"], "todo");
 
-    // the same request is visible through GraphQL
+    // a request only in SQLite is not in the list (it lists requirements)
     let v = gql(&s, &key, "{ requests { id lane } }", json!({})).await;
-    assert_eq!(v["data"]["requests"][0]["id"], id.as_str());
+    assert_eq!(v["data"]["requests"], json!([]), "{v}");
+    let row = s.svc.store().get_request(&d.id).unwrap().unwrap();
+    assert_eq!(row.lane.as_str(), "todo");
 
     // failure to read an external source is reported (for the request kept
     // as a requirement, as the detail reads it)
@@ -378,7 +380,8 @@ async fn mcp_tools_share_the_service_with_graphql() {
     assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
 
     let (_, l) = m.call("list_requests", json!({"project":"p"})).await;
-    assert_eq!(l.as_array().unwrap().len(), 1);
+    // the mock cannot `show` by id (2.0.0): the whole list fails (D5)
+    assert_eq!(l["error"]["code"], "external_unavailable", "{l}");
     let (err, _) = m.call("create_project", json!({"name":"proj-a"})).await;
     assert!(!err);
     let (_, p) = m.call("list_projects", json!({})).await;
@@ -887,8 +890,9 @@ async fn other_entries_ask_neither_status_nor_show() {
     .await;
     // a request only in binone's database is not a requirement (D4)
     assert_eq!(v["errors"][0]["extensions"]["code"], "NOT_FOUND", "{v}");
+    // nor is it in the list: the list is the requirements (specs, D3)
     let v = gql(&s, &key, "{ requests { id } }", json!({})).await;
-    assert_eq!(v["data"]["requests"][0]["id"], id.as_str(), "{v}");
+    assert_eq!(v["data"]["requests"], json!([]), "{v}");
     let v = gql(
         &s,
         &key,

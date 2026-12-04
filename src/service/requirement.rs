@@ -15,6 +15,7 @@ use crate::content::{
     STATUS_DRAFT, STATUS_OPEN,
 };
 use crate::openspec::RequirementDoc;
+use futures_util::StreamExt as _;
 use std::collections::HashMap;
 
 /// Where a request's requirement is (design D3).
@@ -52,6 +53,9 @@ fn content_err(e: OpenspecError, attempted: serde_json::Value) -> CoreError {
         e => e.into(),
     }
 }
+
+/// How many `show` the list view has in flight at once.
+const LIST_SHOW_AT_ONCE: usize = 8;
 
 fn nonempty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
@@ -894,21 +898,50 @@ impl Service {
         if !self.requirements_configured() {
             return self.list_requests(filter);
         }
-        let backed = self.store.content_stores()?;
         let stores = self.stores_to_read()?;
         self.ensure_requirements_supported().await?;
-        let index = self.requirement_index(&stores).await?;
-
+        // D3: the first store (in reading order) that lists an id keeps it.
+        let mut seen_stores: Vec<String> = Vec::new();
+        let mut found: Vec<(String, RequirementSummary)> = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for st in stores {
+            if seen_stores.contains(&st) {
+                continue;
+            }
+            let items = self.boundaries.requirements.list(&st).await.map_err(|e| {
+                content_err(
+                    OpenspecError::ToolFailed(format!("store {st} could not be listed: {e}")),
+                    serde_json::Value::Null,
+                )
+            })?;
+            seen_stores.push(st.clone());
+            for i in items {
+                if ids.insert(i.id.clone()) {
+                    found.push((st.clone(), i));
+                }
+            }
+        }
+        let shown: Vec<Result<RequirementDoc>> = futures_util::stream::iter(
+            found
+                .into_iter()
+                .map(|(st, item)| async move { self.show_for_list(&st, item).await }),
+        )
+        .buffer_unordered(LIST_SHOW_AT_ONCE)
+        .collect()
+        .await;
         let mut rows: Vec<RequestSummary> = Vec::new();
-        for r in self.store.all_requests()? {
+        for doc in shown {
+            let doc = doc?;
+            let id = RequestId::new(doc.id.clone());
             let current_step = self
                 .store
-                .steps(&r.id)?
+                .steps(&id)?
                 .into_iter()
                 .find(|s| s.status == StepStatus::Active)
                 .map(|s| s.key);
-            let mut summary = RequestSummary {
-                id: r.id.clone(),
+            let r = self.requirement_request(&id, doc, None);
+            rows.push(RequestSummary {
+                id,
                 version: r.version,
                 title: r.title,
                 project: r.project,
@@ -918,34 +951,6 @@ impl Service {
                 current_step,
                 updated_ms: r.updated_ms,
                 change: r.change_ref,
-            };
-            if backed.contains_key(r.id.as_str()) {
-                if let Some(q) = index.get(r.id.as_str()) {
-                    summary.title = q.title.clone().unwrap_or_default();
-                    summary.change = q.change.clone();
-                    summary.version = version_of(q);
-                    summary.updated_ms = q.updated_at.unwrap_or(0).max(summary.updated_ms);
-                }
-            }
-            rows.push(summary);
-        }
-        let known: std::collections::HashSet<String> =
-            rows.iter().map(|r| r.id.as_str().to_string()).collect();
-        for q in index.values() {
-            if known.contains(&q.id) {
-                continue;
-            }
-            rows.push(RequestSummary {
-                id: RequestId::new(q.id.clone()),
-                version: version_of(q),
-                title: q.title.clone().unwrap_or_default(),
-                project: String::new(),
-                kind: String::new(),
-                tags: vec![],
-                lane: lane_for_status(Some(q.state())),
-                current_step: None,
-                updated_ms: q.updated_at.unwrap_or(0),
-                change: q.change.clone(),
             });
         }
         let rows = rows
@@ -981,6 +986,29 @@ impl Service {
         Ok(rows)
     }
 
+    /// `show` of one listed requirement for the list view; any failure fails
+    /// the list and names the store and the id.
+    async fn show_for_list(&self, store: &str, item: RequirementSummary) -> Result<RequirementDoc> {
+        let fail = |why: String| {
+            content_err(
+                OpenspecError::ToolFailed(format!(
+                    "requirement {} of store {store} could not be shown: {why}",
+                    item.id
+                )),
+                serde_json::Value::Null,
+            )
+        };
+        let docs = self
+            .boundaries
+            .requirements
+            .show_requirement_by_id(store, &item.id)
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        docs.into_iter()
+            .find(|d| d.id == item.id)
+            .ok_or_else(|| fail("show did not return it".into()))
+    }
+
     /// One request read from its requirement (D4): the store from
     /// [`Service::locate_requirement`], then one `show` by id; title, state,
     /// change, update time and body come from that answer, the managed items
@@ -993,14 +1021,14 @@ impl Service {
         id: &RequestId,
     ) -> Result<(Request, Option<MissingReason>)> {
         let (_, request, missing) = self.read_located(id).await?;
-        Ok((request, missing))
+        Ok((request, missing.map(|m| m.0)))
     }
 
     /// [`Service::read_requirement`], with the store the request was found in.
     pub(super) async fn read_located(
         &self,
         id: &RequestId,
-    ) -> Result<(String, Request, Option<MissingReason>)> {
+    ) -> Result<(String, Request, Option<(MissingReason, Option<String>)>)> {
         let (store, item) = match self.locate_requirement(id.as_str()).await? {
             Located::Found { store, item } => (store, item),
             Located::Missing => return Err(CoreError::NotFound(format!("request {id}"))),
@@ -1035,22 +1063,31 @@ impl Service {
                 }
                 None => {
                     let r = Some(MissingReason::ChangeNotSet);
-                    return Ok((store, self.requirement_request(id, listed, r), r));
+                    return Ok((
+                        store,
+                        self.requirement_request(id, listed, r),
+                        r.map(|r| (r, None)),
+                    ));
                 }
             }
         };
+        // the sentence of the failure goes to the row of the body
         let (doc, missing) = match result {
             Ok(docs) => match docs.into_iter().find(|d| d.id == id.as_str()) {
                 Some(d) => (d, None),
-                None => (listed, Some(MissingReason::NotFound)),
+                None => (listed, Some((MissingReason::NotFound, None))),
             },
-            Err(OpenspecError::NotSupported { .. }) => {
-                (listed, Some(MissingReason::ShowUnsupported))
+            Err(e) => {
+                let reason = match e {
+                    OpenspecError::NotSupported { .. } => MissingReason::ShowUnsupported,
+                    OpenspecError::ToolFailed(_) => MissingReason::NotFound,
+                    _ => MissingReason::Unavailable,
+                };
+                (listed, Some((reason, Some(e.to_string()))))
             }
-            Err(OpenspecError::ToolFailed(_)) => (listed, Some(MissingReason::NotFound)),
-            Err(_) => (listed, Some(MissingReason::Unavailable)),
         };
-        Ok((store, self.requirement_request(id, doc, missing), missing))
+        let request = self.requirement_request(id, doc, missing.as_ref().map(|m| m.0));
+        Ok((store, request, missing))
     }
 
     /// The request read from requirement `doc`; no body when it is
@@ -1111,7 +1148,11 @@ pub(super) enum Listing {
 
 /// The row of the body of request `id` when `show` could not be read for
 /// `reason`.
-pub(super) fn body_row(id: &RequestId, reason: MissingReason) -> MissingSource {
+pub(super) fn body_row(
+    id: &RequestId,
+    reason: MissingReason,
+    cause: Option<&str>,
+) -> MissingSource {
     let (kind, detail) = match reason {
         MissingReason::ChangeNotSet => (ErrorKind::ExternalUnavailable, CHANGE_UNSET_DETAIL.into()),
         MissingReason::NotFound => (
@@ -1126,6 +1167,11 @@ pub(super) fn body_row(id: &RequestId, reason: MissingReason) -> MissingSource {
             ErrorKind::ExternalUnavailable,
             format!("the requirement {id} could not be read with show"),
         ),
+    };
+    // the failure of `show`, as it was said
+    let detail = match cause {
+        Some(c) => format!("{detail}: {c}"),
+        None => detail,
     };
     body_missing_source(kind, reason, detail)
 }

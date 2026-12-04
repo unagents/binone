@@ -310,14 +310,24 @@ async fn list_filters_or_within_and_across() {
     let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
     let p = "203.0.113.3";
-    for (proj, kind, tags) in [
+    mock.state.lock().unwrap().show_by_id = true;
+    let specs = [
         ("p1", "feature", vec!["a"]),
         ("p1", "bug", vec!["b"]),
         ("p2", "feature", vec!["a", "b"]),
-    ] {
-        seed(&svc, "t", proj, kind, &tags).await;
+    ];
+    for (proj, kind, tags) in &specs {
+        seed(&svc, "t", proj, kind, tags).await;
     }
     assert_eq!(mock.requirement_count(), 3);
+    // the list reads the managed items from the body of each requirement
+    {
+        let mut st = mock.state.lock().unwrap();
+        let ids: Vec<String> = st.requirements.iter().map(|r| r.id.clone()).collect();
+        for (id, (proj, kind, tags)) in ids.iter().zip(&specs) {
+            st.manage_requirement(id, proj, kind, tags);
+        }
+    }
     let q = "query($f: RequestFilter){ requests(filter:$f){ project kind } }";
     let count = |v: &Value| v["data"]["requests"].as_array().unwrap().len();
     let (_, v) = send(
@@ -362,6 +372,7 @@ async fn data_and_keys_survive_reopen() {
     let svc = service_on_mock(Store::open(&db).unwrap(), &mock);
     let r = binone::api::router(svc.clone());
     let k = get_key(&r).await;
+    mock.state.lock().unwrap().show_by_id = true;
     seed(&svc, "keep", "", "", &[]).await;
     drop(r);
     drop(svc);

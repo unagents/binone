@@ -241,6 +241,7 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn both_entries_turn_all_drafts_into_todos() {
     let mock = MockV2Server::start();
+    mock.state.lock().unwrap().show_by_id = true;
     let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;

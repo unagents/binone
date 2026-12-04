@@ -864,8 +864,8 @@ impl Service {
         history.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
         let (request, lane, listing) = match read {
             Ok((store, request, reason)) => {
-                if let Some(reason) = reason {
-                    missing.push(requirement::body_row(id, reason));
+                if let Some((reason, cause)) = reason {
+                    missing.push(requirement::body_row(id, reason, cause.as_deref()));
                 }
                 let lane = Some(request.lane.clone());
                 (request, lane, Some((store, requirement::Listing::Found)))

@@ -556,6 +556,25 @@ impl StateV2 {
         at
     }
 
+    /// Writes the managed items (project, kind, tags) of `id` into the head of
+    /// its body, as binone's write side does; the update time moves on.
+    pub fn manage_requirement(&mut self, id: &str, project: &str, kind: &str, tags: &[&str]) {
+        let body = self
+            .requirements
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.body.clone())
+            .unwrap();
+        let update = binone::frontmatter::ManagedUpdate {
+            project: Some(project.into()),
+            kind: Some(kind.into()),
+            tags: Some(tags.iter().map(|t| t.to_string()).collect()),
+            ..Default::default()
+        };
+        let body = binone::frontmatter::write_managed(&body, &update);
+        self.rewrite_requirement_body(id, &body);
+    }
+
     /// Removes the requirement `id` from every store, as if deleted outside binone.
     pub fn remove_requirement(&mut self, id: &str) {
         self.requirements.retain(|r| r.id != id);
