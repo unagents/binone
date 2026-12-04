@@ -153,6 +153,10 @@ fn with_mock(form: Form) -> (Mockd, Arc<Service>) {
     (m, s)
 }
 
+/// The head of the body of a requirement made by [`draft`] (alpha): its
+/// managed items.
+const HEAD: &str = "---\nprotocol: spec-driven\nproject: alpha\nkind: task\n---\n";
+
 fn draft(title: &str, project: &str) -> SaveDraft {
     SaveDraft {
         title: title.into(),
@@ -164,21 +168,236 @@ fn draft(title: &str, project: &str) -> SaveDraft {
     }
 }
 
+/// A draft saved (a requirement only), and the row of binone's table of
+/// requests that the todo change (4.2) still reads: the save no longer writes
+/// it, so this helper does, as the save did, until 4.2 removes that reading.
 async fn made(s: &Service, title: &str, project: &str) -> binone::model::Request {
+    let r = made_only(s, title, project).await;
+    keep_row(s, &r);
+    r
+}
+
+/// The row that the todo change (4.2) still reads, for a saved draft.
+fn keep_row(s: &Service, r: &binone::model::Request) {
+    let now = r.updated_ms;
+    let row = binone::model::Request {
+        title: String::new(),
+        change_ref: None,
+        body: String::new(),
+        version: Version(1),
+        created_ms: now,
+        updated_ms: now,
+        body_missing: true,
+        ..r.clone()
+    };
+    let store = binone::content::store_for(&row.project, "main");
+    s.store().insert_request_with_content(&row, &store).unwrap();
+}
+
+/// [`keep_row`] for a request saved through an entry (by its id).
+async fn keep_row_of(s: &Service, id: &str) {
+    let r = s.get_request(&RequestId::new(id)).await.unwrap().request;
+    keep_row(s, &r);
+}
+
+/// A draft saved, nothing else.
+async fn made_only(s: &Service, title: &str, project: &str) -> binone::model::Request {
     s.save_draft_routed(draft(title, project)).await.unwrap()
 }
 
 // ---------------------------------------------------------------- create
 
+/// A tags-only edit of a requirement that has tags in its frontmatter, an
+/// item binone does not manage and a body: `update` gets `body` only; only the
+/// tag line changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tags_only_save_sends_the_body_only_with_the_tags_changed() {
+    let (m, s) = direct_21();
+    let text = "---\nproject: alpha\ntags: [a]\naliases: [x]\n---\nthe body\n";
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-T", "t", "draft", None, text);
+    let r = s
+        .save_draft_routed(SaveDraft {
+            id: Some(RequestId::new("REQ-T")),
+            base_version: Some(Version(at)),
+            title_unchanged: true,
+            body_unchanged: true,
+            project_unchanged: true,
+            kind_unchanged: true,
+            protocol_unchanged: true,
+            change_unchanged: true,
+            tags: vec!["b".into(), "c".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ups = m.updates();
+    assert_eq!(ups.len(), 1);
+    assert_eq!(ups[0].params, vec!["body".to_string()]);
+    assert_eq!(
+        ups[0].body.as_deref(),
+        Some("---\nproject: alpha\ntags: [b, c]\naliases: [x]\n---\nthe body\n")
+    );
+    assert_eq!(r.tags, vec!["b".to_string(), "c".to_string()]);
+    assert_eq!(r.body, "the body\n");
+    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+/// A requirement with `aliases` in its block: changing the kind changes the
+/// `kind` line only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kind_only_save_changes_the_kind_line_and_keeps_aliases() {
+    let (m, s) = direct_21();
+    let text = "---\naliases: [a, b]\nkind: task\n---\nthe body\n";
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-K", "t", "draft", None, text);
+    let mut e = SaveDraft {
+        id: Some(RequestId::new("REQ-K")),
+        base_version: Some(Version(at)),
+        title_unchanged: true,
+        body_unchanged: true,
+        project_unchanged: true,
+        tags_unchanged: true,
+        protocol_unchanged: true,
+        change_unchanged: true,
+        ..Default::default()
+    };
+    e.kind = "bug".into();
+    s.save_draft_routed(e).await.unwrap();
+    assert_eq!(
+        m.updates()[0].body.as_deref(),
+        Some("---\naliases: [a, b]\nkind: bug\n---\nthe body\n")
+    );
+}
+
+/// A block that is not a YAML mapping stays in the body when tags are added.
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_on_a_requirement_with_an_unreadable_block_keep_the_block() {
+    let (m, s) = direct_21();
+    let text = "---\n- not\n- a mapping\n---\nthe body\n";
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-U", "t", "draft", None, text);
+    let r = s
+        .save_draft_routed(SaveDraft {
+            id: Some(RequestId::new("REQ-U")),
+            base_version: Some(Version(at)),
+            title_unchanged: true,
+            body_unchanged: true,
+            project_unchanged: true,
+            kind_unchanged: true,
+            protocol_unchanged: true,
+            change_unchanged: true,
+            tags: vec!["x".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sent = m.updates()[0].body.clone().unwrap();
+    assert!(sent.starts_with("---\ntags: [x]\n---\n"), "{sent:?}");
+    assert!(
+        sent.ends_with("---\n- not\n- a mapping\n---\nthe body\n"),
+        "{sent:?}"
+    );
+    assert_eq!(r.tags, vec!["x".to_string()]);
+}
+
+/// A requirement made directly in openspec-mcp (no row in binone) is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requirement_made_outside_binone_is_updated_by_a_save() {
+    let (m, s) = direct_21();
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-X", "t", "draft", None, "old\n");
+    let r = s
+        .save_draft_routed(SaveDraft {
+            id: Some(RequestId::new("REQ-X")),
+            base_version: Some(Version(at)),
+            title_unchanged: true,
+            body: "new".into(),
+            project_unchanged: true,
+            kind_unchanged: true,
+            tags_unchanged: true,
+            protocol_unchanged: true,
+            change_unchanged: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.updates().len(), 1);
+    assert_eq!(m.requirement("REQ-X").body, "new");
+    assert_eq!(r.body, "new");
+    assert_eq!(r.version, Version(m.requirement("REQ-X").updated_at));
+    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+/// When openspec-mcp refuses the update the save fails (and nothing is kept).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_fails_when_openspec_mcp_refuses_the_update() {
+    let (m, s) = direct_21();
+    let at = m
+        .state
+        .lock()
+        .unwrap()
+        .put_requirement("main", "REQ-R", "t", "draft", None, "old\n");
+    m.state
+        .lock()
+        .unwrap()
+        .fail_status
+        .push(("REQ-R".into(), String::new()));
+    let e = s
+        .save_draft_routed(SaveDraft {
+            id: Some(RequestId::new("REQ-R")),
+            base_version: Some(Version(at)),
+            title_unchanged: true,
+            body: "new".into(),
+            project_unchanged: true,
+            kind_unchanged: true,
+            tags_unchanged: true,
+            protocol_unchanged: true,
+            change_unchanged: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ExternalUnavailable, "{e:?}");
+    assert_eq!(m.requirement("REQ-R").body, "old\n");
+    assert!(s.store().all_requests().unwrap().is_empty());
+}
+
+/// Create and edit write nothing into binone's table of requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_writes_no_row_of_binones_table_of_requests() {
+    let (_m, s) = with_mock_21();
+    let r = made_only(&s, "t", "alpha").await;
+    let mut e = edit_of(&r);
+    e.title_unchanged = true;
+    e.body = "other".into();
+    s.save_draft_routed(e).await.unwrap();
+    assert!(s.store().all_requests().unwrap().is_empty());
+    assert!(s.store().get_request(&r.id).unwrap().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_draft_is_created_as_a_draft_requirement_and_its_id_is_the_requests() {
     let (m, s) = with_mock(Form::V2);
-    let r = made(&s, "Add login", "alpha").await;
+    let r = made_only(&s, "Add login", "alpha").await;
     let q = m.requirement(r.id.as_str());
     assert_eq!(q.title, "Add login");
     assert_eq!(
-        q.body, "body of Add login\n",
-        "2.0.0 keeps a newline at the end"
+        q.body,
+        format!("{HEAD}body of Add login\n"),
+        "the managed items first, then the body; 2.0.0 keeps a newline at the end"
     );
     assert_eq!(q.status, "draft");
     assert_eq!(q.store, "alpha", "the store is the project's name");
@@ -188,17 +407,9 @@ async fn a_new_draft_is_created_as_a_draft_requirement_and_its_id_is_the_request
         uuid::Uuid::parse_str(r.id.as_str()).is_ok(),
         "id is the requirement's UUID"
     );
-    // binone keeps managed fields and lane, and no copy of title / body
-    let row = s.store().get_request(&r.id).unwrap().unwrap();
-    assert_eq!(row.project, "alpha");
-    assert_eq!(row.kind, "task");
-    assert_eq!(row.protocol.as_deref(), Some("spec-driven"));
-    assert_eq!(row.title, "");
-    assert_eq!(row.body, "");
-    assert_eq!(
-        s.store().content_store(&r.id).unwrap().as_deref(),
-        Some("alpha")
-    );
+    // nothing is kept in binone's database
+    assert!(s.store().get_request(&r.id).unwrap().is_none());
+    assert!(s.store().all_requests().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -244,7 +455,7 @@ async fn a_lost_answer_of_create_creates_no_request_and_returns_what_was_to_be_s
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_sends_only_the_given_items_and_a_stale_version_sends_nothing() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
     // body only
     let edit = SaveDraft {
@@ -261,7 +472,10 @@ async fn an_edit_sends_only_the_given_items_and_a_stale_version_sends_nothing() 
     assert_eq!(r2.version, Version(m.requirement(r.id.as_str()).updated_at));
     let ups = m.updates();
     assert_eq!(ups.len(), 1);
-    assert_eq!(ups[0].body.as_deref(), Some("new body"));
+    assert_eq!(
+        ups[0].body.as_deref(),
+        Some(format!("{HEAD}new body").as_str())
+    );
     assert_eq!(
         (&ups[0].title, &ups[0].status, &ups[0].change),
         (&None, &None, &None)
@@ -278,8 +492,8 @@ async fn an_edit_sends_only_the_given_items_and_a_stale_version_sends_nothing() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_of_managed_fields_only_does_not_call_openspec_mcp() {
-    let (m, s) = with_mock(Form::V2);
+async fn a_change_of_managed_fields_only_is_an_update_of_the_body_only() {
+    let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
     let r2 = s
         .save_draft_routed(SaveDraft {
@@ -295,17 +509,28 @@ async fn a_change_of_managed_fields_only_does_not_call_openspec_mcp() {
         })
         .await
         .unwrap();
-    assert_eq!(r2.version, r.version);
-    assert!(m.updates().is_empty(), "no update call");
-    let row = s.store().get_request(&r.id).unwrap().unwrap();
-    assert_eq!(row.tags, vec!["x".to_string(), "y".to_string()]);
-    assert_eq!(row.protocol.as_deref(), Some("other"));
-    assert_eq!(row.title, "", "still no copy");
+    let ups = m.updates();
+    assert_eq!(ups.len(), 1, "one update");
+    assert_eq!(ups[0].params, vec!["body".to_string()], "the body only");
+    assert_eq!(
+        ups[0].body.as_deref(),
+        Some("---\nprotocol: other\nproject: alpha\nkind: task\ntags: [x, y]\n---\nbody of t\n")
+    );
+    assert_eq!(r2.version, Version(m.requirement(r.id.as_str()).updated_at));
+    assert_eq!(r2.tags, vec!["x".to_string(), "y".to_string()]);
+    assert_eq!(r2.protocol.as_deref(), Some("other"));
+    assert_eq!(r2.body, "body of t\n");
+    assert_eq!(m.requirement(r.id.as_str()).title, "t");
+    assert_eq!(
+        s.store().all_requests().unwrap().len(),
+        1,
+        "only the bridging row of the helper"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_name_is_sent_as_the_requirements_change() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
     s.save_draft_routed(SaveDraft {
         id: Some(r.id.clone()),
@@ -390,6 +615,7 @@ async fn an_incomplete_draft_is_refused_before_anything_is_sent() {
         })
         .await
         .unwrap();
+    keep_row(&s, &r);
     let e = s.submit_request_routed(&r.id, r.version).await.unwrap_err();
     match e {
         CoreError::SubmitRefused(x) => {
@@ -447,6 +673,7 @@ async fn a_refused_item_stops_a_batch_before_any_update() {
         })
         .await
         .unwrap();
+    keep_row(&s, &bad);
     let out = s.submit_requests_routed(&pairs(&[&a, &bad])).await.unwrap();
     assert!(!out.ok);
     assert_eq!(out.results[1].code, Some(RefusalCode::Incomplete));
@@ -1007,7 +1234,7 @@ async fn a_peer_without_params_is_sent_no_write_and_every_request_stays() {
     for (r, t) in [(&a, "a"), (&b, "b")] {
         let q = v2.requirement(r.id.as_str());
         assert_eq!((q.title.as_str(), q.status.as_str()), (t, "draft"));
-        assert_eq!(q.body, format!("body of {t}\n"));
+        assert_eq!(q.body, format!("{HEAD}body of {t}\n"));
         let row = f.store().get_request(&r.id).unwrap().unwrap();
         assert_eq!(row.lane.as_str(), Lane::DRAFT);
         assert_eq!(row.version, Version(1));
@@ -1122,6 +1349,14 @@ fn with_mock_21() -> (Mockd, Arc<Service>) {
     let m = Mockd::start(Form::V2);
     m.state.lock().unwrap().show_by_id = true;
     let s = service(config_for(Some(&m.url)));
+    (m, s)
+}
+
+/// A 2.1.0 peer whose default store is `main`, for requirements put in it
+/// directly (made outside binone).
+fn direct_21() -> (Mockd, Arc<Service>) {
+    let (m, s) = located_setup(&[]);
+    m.state.lock().unwrap().show_by_id = true;
     (m, s)
 }
 
@@ -1287,15 +1522,26 @@ async fn saves_and_submits_answer_what_request_answers_next() {
         let mut e = edit_of(&t);
         e.title_unchanged = true;
         e.body = "new body".into();
-        let b = s.save_draft_routed(e).await.unwrap();
+        let b = if by_id {
+            s.save_draft_routed(e).await.unwrap()
+        } else {
+            // 2.0.0 cannot `show` a requirement with no change: the body
+            // cannot be rebuilt around its block, so nothing is sent
+            let err = s.save_draft_routed(e).await.unwrap_err();
+            assert!(
+                matches!(err, CoreError::ContentUnsupported { .. }),
+                "{err:?}"
+            );
+            assert_eq!(m.updates().len(), 1, "only the title edit was sent");
+            t.clone()
+        };
         let (b_read, _) = (s.get_request(&a.id).await.unwrap().request, ());
         if by_id {
             assert_eq!(b, b_read, "body {by_id}");
             assert_eq!(b.body, "new body", "as the peer has it after an update");
             assert!(!b.body_missing);
         } else {
-            // 2.0.0: no change, so the body cannot be read; the answer keeps what was sent
-            assert_eq!(b.body, "new body");
+            // 2.0.0: no change, so the body cannot be read
             assert!(b_read.body_missing);
         }
         // submit one, then a batch
@@ -1490,6 +1736,7 @@ async fn graphql_and_mcp_read_the_body_by_id_and_answer_alike() {
         assert!(g["errors"].is_null(), "{g}");
         let saved = g["data"]["saveDraft"].clone();
         let id = saved["id"].as_str().unwrap();
+        keep_row_of(&s, id).await;
         let g = gql(
             &h,
             &k,
@@ -2085,9 +2332,9 @@ async fn a_lost_sqlite_write_after_a_batch_with_a_clean_put_back_is_not_found() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_omitted_title_and_body_keep_the_stored_ones_in_sqlite_too() {
-    let (_m, s) = with_mock(Form::V2);
-    let r = s.save_draft(draft("T", "alpha")).unwrap();
+async fn an_omitted_title_and_body_keep_the_stored_ones() {
+    let (m, s) = with_mock_21();
+    let r = made(&s, "T", "alpha").await;
     let r2 = s
         .save_draft_routed(SaveDraft {
             id: Some(r.id.clone()),
@@ -2102,26 +2349,19 @@ async fn an_omitted_title_and_body_keep_the_stored_ones_in_sqlite_too() {
         })
         .await
         .unwrap();
-    assert_eq!((r2.title.as_str(), r2.body.as_str()), ("T", "body of T"));
-    let row = s.store().get_request(&r.id).unwrap().unwrap();
-    assert_eq!((row.title.as_str(), row.body.as_str()), ("T", "body of T"));
-    assert_eq!(row.tags, vec!["only-tags".to_string()]);
+    assert_eq!((r2.title.as_str(), r2.body.as_str()), ("T", "body of T\n"));
+    assert_eq!(r2.tags, vec!["only-tags".to_string()]);
+    let q = m.requirement(r.id.as_str());
+    assert_eq!(q.title, "T");
+    assert!(q.body.ends_with("---\nbody of T\n"), "{:?}", q.body);
+    assert!(q.body.contains("tags: [only-tags]"), "{:?}", q.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() {
-    let (_m, s) = with_mock(Form::V2);
-    let r = s
-        .save_draft(SaveDraft {
-            title: "T".into(),
-            body: "BODY".into(),
-            project: "p".into(),
-            kind: "task".into(),
-            ..Default::default()
-        })
-        .unwrap();
+async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp() {
+    let (m, s) = with_mock_21();
+    let r = made(&s, "T", "p").await;
     let (id, v) = (r.id.as_str().to_string(), r.version.0);
-    let kept = s.store().clone();
     let h = serve(s).await;
     let k = key(&h).await;
     let mut mcp = Mcp::open(&h, &k).await;
@@ -2130,31 +2370,30 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp_in_sqlite() 
         &h,
         &k,
         "mutation($i:SaveDraftInput!){ saveDraft(input:$i){ id version title body } }",
-        json!({"i":{"id":id,"version":v,"project":"p","kind":"task","tags":["x"]}}),
+        json!({"i":{"id":id,"version":v,"project":"p","kind":"task","protocol":"spec-driven","tags":["x"]}}),
     )
     .await;
     assert!(g["errors"].is_null(), "{g}");
     assert_eq!(g["data"]["saveDraft"]["title"], "T");
-    assert_eq!(g["data"]["saveDraft"]["body"], "BODY");
+    assert_eq!(g["data"]["saveDraft"]["body"], "body of T\n");
     let v2 = g["data"]["saveDraft"]["version"].as_i64().unwrap();
     // MCP: tags only again
     let (err, r) = mcp
         .call(
             "save_draft",
-            json!({"id":id,"version":v2,"project":"p","kind":"task","tags":["y"]}),
+            json!({"id":id,"version":v2,"project":"p","kind":"task","protocol":"spec-driven","tags":["y"]}),
         )
         .await;
     assert!(!err, "{r}");
     assert_eq!(
         (r["title"].as_str(), r["body"].as_str()),
-        (Some("T"), Some("BODY"))
+        (Some("T"), Some("body of T\n"))
     );
-    // what is stored (GraphQL `request` and MCP `get_request` read
-    // requirements only, D4): the row kept in SQLite
-    let d = kept.get_request(&RequestId::new(&id)).unwrap().unwrap();
-    assert_eq!(d.title, "T");
-    assert_eq!(d.body, "BODY");
-    assert_eq!(d.tags, vec!["y".to_string()]);
+    // what is stored: the requirement
+    let q = m.requirement(&id);
+    assert_eq!(q.title, "T");
+    assert!(q.body.ends_with("---\nbody of T\n"), "{:?}", q.body);
+    assert!(q.body.contains("tags: [y]"), "{:?}", q.body);
 }
 
 // ------------------------------------------------ input items are checked
@@ -2205,7 +2444,10 @@ async fn the_id_is_taken_from_the_json_answer_and_the_next_update_works() {
         .await
         .unwrap();
     assert_eq!(r2.version, Version(m.requirement(r.id.as_str()).updated_at));
-    assert_eq!(m.requirement(r.id.as_str()).body, "next");
+    assert_eq!(
+        m.requirement(r.id.as_str()).body,
+        "---\nproject: alpha\n---\nnext"
+    );
     // one request, not two
     let list = s
         .list_requests_routed(&ListFilter::default())
@@ -2327,7 +2569,7 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
         );
     }
     // a created body comes back with a newline at its end
-    assert_eq!(m.requirement(id).body, "body of t\n");
+    assert_eq!(m.requirement(id).body, format!("{HEAD}body of t\n"));
     // an empty body is allowed
     upd(RequirementUpdate {
         body: Some(String::new()),
@@ -2348,8 +2590,8 @@ async fn the_mock_refuses_what_2_0_0_refuses() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_save_of_managed_fields_only_never_calls_update() {
-    let (m, s) = with_mock(Form::V2);
+async fn a_save_of_managed_fields_only_is_an_update_unless_nothing_changes() {
+    let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
     // nothing to send at all: every item unchanged
     let r2 = s
@@ -2360,6 +2602,7 @@ async fn a_save_of_managed_fields_only_never_calls_update() {
             body_unchanged: true,
             project: "alpha".into(),
             kind: "task".into(),
+            protocol: Some("spec-driven".into()),
             ..Default::default()
         })
         .await
@@ -2381,8 +2624,10 @@ async fn a_save_of_managed_fields_only_never_calls_update() {
         })
         .await
         .unwrap();
-    assert_eq!(r3.version, r.version);
-    assert!(!m.received.any("update"));
+    assert_eq!(m.updates().len(), 1, "the tags changed: an update");
+    assert_eq!(m.updates()[0].params, vec!["body".to_string()]);
+    assert_eq!(r3.version, Version(m.requirement(r.id.as_str()).updated_at));
+    assert_eq!(r3.tags, vec!["a".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2430,7 +2675,7 @@ async fn a_failed_list_call_is_external_unavailable() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
-    let (_m, s) = with_mock(Form::V2);
+    let (_m, s) = with_mock_21();
     let h = serve(s.clone()).await;
     let k = key(&h).await;
     let g = gql(
@@ -2442,6 +2687,7 @@ async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
     .await;
     let a = g["data"]["saveDraft"].clone();
     let (id, v) = (a["id"].as_str().unwrap(), a["version"].as_i64().unwrap());
+    keep_row_of(&s, id).await;
     let fields = "id version title body bodyMissing bodyMissingReason change";
     // managed fields only: openspec-mcp is not called
     let g = gql(
@@ -2463,8 +2709,9 @@ async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
         .clone();
     assert_eq!(saved, read, "save answers what `request` reads");
     assert_eq!(saved["title"], "T1");
-    assert_eq!(saved["bodyMissing"], true);
-    assert_eq!(saved["bodyMissingReason"], "change_not_set");
+    // the save read the requirement by id: its body is known
+    assert_eq!(saved["bodyMissing"], false);
+    assert_eq!(saved["bodyMissingReason"], Value::Null);
     // submit
     let v = saved["version"].as_i64().unwrap();
     let g = gql(
@@ -2486,7 +2733,8 @@ async fn a_save_without_a_call_and_a_submit_answer_what_request_reads() {
         .clone();
     assert_eq!(sub, read, "submit answers what `request` reads");
     assert_eq!(sub["title"], "T1");
-    assert_eq!(sub["bodyMissingReason"], "change_not_set");
+    assert_eq!(sub["bodyMissingReason"], Value::Null);
+    assert_eq!(sub["bodyMissing"], false);
 }
 
 // ---------------------------------------------------- entries: save, submit
@@ -2511,7 +2759,7 @@ async fn mcp_read(mcp: &mut Mcp, id: &str) -> (Value, Value, Value, Value) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_save_and_submit_answer_what_get_request_reads() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s) = with_mock_21();
     let with_change = made_with_change(&m, &s, "has change", "add-auth").await;
     let no_change = made(&s, "no change", "alpha").await.id;
     let h = serve(s.clone()).await;
@@ -2519,7 +2767,7 @@ async fn mcp_save_and_submit_answer_what_get_request_reads() {
     let mut mcp = Mcp::open(&h, &k).await;
     for (id, title, missing, reason) in [
         (&with_change, "has change", false, Value::Null),
-        (&no_change, "no change", true, json!("change_not_set")),
+        (&no_change, "no change", false, Value::Null),
     ] {
         // a save of managed fields only (openspec-mcp is not called)
         let (err, saved) = mcp
@@ -2873,7 +3121,10 @@ async fn a_body_save_that_cannot_list_sends_nothing_and_names_the_unread_store_i
 
     assert!(!m.received.any("update"), "nothing was sent");
     for id in [&a, &b] {
-        assert_eq!(m.requirement(id.as_str()).body.trim_end(), "body of orig");
+        assert_eq!(
+            m.requirement(id.as_str()).body.trim_end(),
+            format!("{HEAD}body of orig")
+        );
     }
 }
 
@@ -3648,7 +3899,7 @@ async fn a_batch_with_only_b_changed_elsewhere_sends_neither_and_names_b() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_requirement_is_sent() {
-    let (m, s) = with_mock(Form::V2);
+    let (m, s) = with_mock_21();
     let r = made(&s, "t", "alpha").await;
     let r2 = s
         .save_draft_routed(SaveDraft {
@@ -3664,7 +3915,10 @@ async fn an_unchanged_requirement_is_sent() {
         .await
         .unwrap();
     assert_eq!(m.updates().len(), 1);
-    assert_eq!(m.requirement(r.id.as_str()).body.trim_end(), "mine");
+    assert_eq!(
+        m.requirement(r.id.as_str()).body.trim_end(),
+        format!("{HEAD}mine")
+    );
     let t = s.submit_request_routed(&r.id, r2.version).await.unwrap();
     assert_eq!(t.lane.as_str(), Lane::TODO);
     assert_eq!(m.requirement(r.id.as_str()).status, "open");

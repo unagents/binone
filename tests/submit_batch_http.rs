@@ -164,6 +164,20 @@ async fn mk(s: &Server, _key: &str, title: &str, protocol: Option<&str>) -> (Str
         })
         .await
         .unwrap();
+    // The todo change (4.2) still reads binone's table of requests, and the
+    // save no longer writes it: write the row as the save did, until 4.2.
+    let row = binone::model::Request {
+        title: String::new(),
+        change_ref: None,
+        body: String::new(),
+        version: binone::model::Version(1),
+        body_missing: true,
+        ..d.clone()
+    };
+    s.svc
+        .store()
+        .insert_request_with_content(&row, &binone::content::store_for("p", "main"))
+        .unwrap();
     (d.id.as_str().to_string(), d.version.0)
 }
 

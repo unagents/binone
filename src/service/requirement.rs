@@ -14,9 +14,9 @@ use crate::content::{
     lane_for_status, status_for_lane, store_for, stores_to_list, BODY_ITEM, LIST_ITEMS,
     STATUS_DRAFT, STATUS_OPEN,
 };
+use crate::frontmatter::{write_managed, ManagedUpdate};
 use crate::openspec::RequirementDoc;
 use futures_util::StreamExt as _;
-use std::collections::HashMap;
 
 /// Where a request's requirement is (design D3).
 #[derive(Debug, Clone)]
@@ -35,9 +35,6 @@ pub enum Located {
         reason: crate::error::UnavailableReason,
     },
 }
-
-/// The requirements of the stores looked at, by id.
-type Index = HashMap<String, RequirementSummary>;
 
 fn content_err(e: OpenspecError, attempted: serde_json::Value) -> CoreError {
     if e.outcome_unknown() {
@@ -146,28 +143,6 @@ impl Service {
         Ok(())
     }
 
-    /// `list` of each store once; the requirements by id.
-    async fn requirement_index(&self, stores: &[String]) -> Result<Index> {
-        let mut seen: Vec<&String> = Vec::new();
-        let mut index = Index::new();
-        for s in stores {
-            if seen.contains(&s) {
-                continue;
-            }
-            seen.push(s);
-            let items = self
-                .boundaries
-                .requirements
-                .list(s)
-                .await
-                .map_err(|e| content_err(e, serde_json::Value::Null))?;
-            for i in items {
-                index.insert(i.id.clone(), i);
-            }
-        }
-        Ok(index)
-    }
-
     /// The stores read for requests: the registered projects' stores by
     /// name, then the default store (design D3).
     pub(crate) fn stores_to_read(&self) -> Result<Vec<String>> {
@@ -251,19 +226,15 @@ impl Service {
 
     // ---- save ------------------------------------------------------------
 
-    /// Save a new or edited draft. New: a requirement is created in
-    /// openspec-mcp (when it is configured) and its id becomes the request's
-    /// id. Edit: routed by where the request's content lives. See
-    /// [`Service::save_draft`] for the SQLite implementation.
+    /// Save a new or edited draft, always as a requirement of openspec-mcp
+    /// (D7): a new one is created with its managed items in the frontmatter
+    /// of its body, an edit is an `update` of the requirement found by its id
+    /// (also one made outside binone). Nothing is kept in binone's database.
     pub async fn save_draft_routed(&self, input: SaveDraft) -> Result<Request> {
-        // Nothing is sent and nothing is kept in binone's database.
         self.ensure_connected()?;
         match input.id.clone() {
             None => self.create_draft_requirement(input).await,
-            Some(id) => match self.store.content_store(&id)? {
-                Some(_) => self.update_draft_requirement(input, &id).await,
-                None => self.save_draft(input),
-            },
+            Some(id) => self.update_draft_requirement(input, &id).await,
         }
     }
 
@@ -294,9 +265,17 @@ impl Service {
         let project = input.project.trim().to_string();
         let store = store_for(&project, &self.config.openspec.store);
         let change = nonempty(input.change_ref.clone());
+        let tags = dedup(input.tags.clone());
+        let protocol = nonempty(input.protocol.clone());
+        let managed = ManagedUpdate {
+            protocol: Some(protocol.clone().unwrap_or_default()),
+            project: Some(project.clone()),
+            kind: Some(input.kind.clone()),
+            tags: Some(tags.clone()),
+        };
         let new = NewRequirement {
             title: input.title.clone(),
-            body: input.body.clone(),
+            body: write_managed(&input.body, &managed),
             status: Some(STATUS_DRAFT.into()),
             change: change.clone(),
         };
@@ -308,50 +287,60 @@ impl Service {
             .await
             .map_err(|e| content_err(e, attempted))?;
         let now = now_ms();
-        // Title, body and change live in openspec-mcp; no copy is kept here.
-        let row = Request {
-            id: RequestId::new(id.clone()),
-            title: String::new(),
-            project: project.clone(),
-            kind: input.kind.clone(),
-            tags: dedup(input.tags.clone()),
-            protocol: nonempty(input.protocol.clone()),
-            change_ref: None,
-            lane: Lane::new(Lane::DRAFT),
-            body: String::new(),
-            version: Version(1),
-            created_ms: now,
-            updated_ms: now,
-            body_missing: true,
-        };
-        if let Err(e) = self.store.insert_request_with_content(&row, &store) {
-            // the requirement exists in openspec-mcp but binone could not record it
-            tracing::error!(requirement = %id, store = %store, error = %e,
-                "created a requirement but could not record it");
-            return Err(e);
-        }
         if !project.is_empty() {
             self.store.add_project(&project, now)?;
         }
+        let id = RequestId::new(id);
         // The answer to this call carries what the caller just sent.
-        let version = self.version_now(&row.id).await;
+        let version = self.version_now(&id).await;
         let sent = Request {
+            id,
             title: input.title,
-            body: input.body,
+            project,
+            kind: input.kind,
+            tags,
+            protocol,
             change_ref: change,
-            body_missing: false,
+            lane: Lane::new(Lane::DRAFT),
+            body: input.body,
             version,
-            ..row
+            created_ms: version.0,
+            updated_ms: version.0,
+            body_missing: false,
         };
         Ok(self.as_requested_or_read(sent).await)
+    }
+
+    /// `show` of the requirement of a listed row: by id when the peer takes
+    /// it, else by its change.
+    async fn show_doc(&self, store: &str, item: &RequirementSummary) -> Result<RequirementDoc> {
+        let by_id = matches!(self.boundaries.requirements.show_takes_id().await, Ok(true));
+        let result = if by_id {
+            self.boundaries
+                .requirements
+                .show_requirement_by_id(store, &item.id)
+                .await
+        } else {
+            let Some(change) = item.change.clone().filter(|c| !c.is_empty()) else {
+                return Err(CoreError::ContentUnsupported {
+                    missing: vec!["show by id".into()],
+                });
+            };
+            self.boundaries
+                .requirements
+                .show_requirements(store, &change)
+                .await
+        };
+        let docs = result.map_err(|e| content_err(e, serde_json::Value::Null))?;
+        docs.into_iter().find(|d| d.id == item.id).ok_or_else(|| {
+            CoreError::NotFound(format!("show did not return requirement {}", item.id))
+        })
     }
 
     async fn update_draft_requirement(&self, input: SaveDraft, id: &RequestId) -> Result<Request> {
         let base = input.base_version.ok_or_else(|| {
             CoreError::InvalidInput("base_version is required to update a draft".into())
         })?;
-        let cur = self.load(id)?;
-        self.ensure_allowed(&cur, Operation::SaveDraft)?;
         if !input.title_unchanged && input.title.trim().is_empty() {
             return Err(CoreError::InvalidInput(
                 "the title of a draft kept in openspec-mcp cannot be made empty".into(),
@@ -360,17 +349,6 @@ impl Service {
         if !input.kind_unchanged {
             self.check_kind(&input.kind)?;
         }
-        let change = if input.change_unchanged {
-            None
-        } else {
-            nonempty(input.change_ref.clone())
-        };
-        let update = RequirementUpdate {
-            status: None,
-            change: change.clone(),
-            title: (!input.title_unchanged).then(|| input.title.clone()),
-            body: (!input.body_unchanged).then(|| input.body.clone()),
-        };
         // Just before sending: the requirement must still have the version
         // the caller read (its update time, D6); else nothing is sent.
         let (store, item) = self.current_requirement(id).await?;
@@ -382,9 +360,64 @@ impl Service {
                 base.0
             )));
         }
-        // Managed fields only: openspec-mcp is not called.
+        let lane = lane_for_status(Some(item.state()));
+        if !lane.is(Lane::DRAFT) {
+            return Err(CoreError::Conflict(format!(
+                "operation SaveDraft is not allowed for request {id} in lane {lane}"
+            )));
+        }
+        self.ensure_requirements_supported().await?;
+        // The requirement as it is now: its managed items and the lines of
+        // its block that are not managed stay as they are.
+        let managed_sent = !(input.protocol_unchanged
+            && input.project_unchanged
+            && input.kind_unchanged
+            && input.tags_unchanged);
+        let body_sent = !input.body_unchanged;
+        // `show` is needed to rebuild a body; a save of title or change only
+        // sends no body.
+        let shown = body_sent || managed_sent;
+        let doc = if shown {
+            self.show_doc(store, &item).await?
+        } else {
+            RequirementDoc {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                status: item.status.clone(),
+                steps: item.steps.clone(),
+                change: item.change.clone(),
+                updated_at: item.updated_at,
+                body: String::new(),
+            }
+        };
+        let text = crate::frontmatter::read_request(&doc.body);
+        let head = &doc.body[..doc.body.len() - text.body.len()];
+        let managed = ManagedUpdate {
+            protocol: (!input.protocol_unchanged)
+                .then(|| nonempty(input.protocol.clone()).unwrap_or_default()),
+            project: (!input.project_unchanged).then(|| input.project.trim().to_string()),
+            kind: (!input.kind_unchanged).then(|| input.kind.clone()),
+            tags: (!input.tags_unchanged).then(|| dedup(input.tags.clone())),
+        };
+        let rest = if body_sent {
+            input.body.clone()
+        } else {
+            text.body.clone()
+        };
+        let change = if input.change_unchanged {
+            None
+        } else {
+            nonempty(input.change_ref.clone())
+        };
+        let new_text = write_managed(&format!("{head}{rest}"), &managed);
+        let update = RequirementUpdate {
+            status: None,
+            change: change.clone(),
+            title: (!input.title_unchanged).then(|| input.title.clone()),
+            body: (shown && new_text != doc.body).then(|| new_text.clone()),
+        };
+        // Nothing to change: openspec-mcp is not called.
         if update != RequirementUpdate::default() {
-            self.ensure_requirements_supported().await?;
             let attempted = Self::attempted_of(&input);
             self.boundaries
                 .requirements
@@ -393,79 +426,38 @@ impl Service {
                 .map_err(|e| content_err(e, attempted))?;
         }
         let now = now_ms();
-        let next = Request {
-            project: if input.project_unchanged {
-                cur.project.clone()
-            } else {
-                input.project.trim().to_string()
-            },
-            kind: if input.kind_unchanged {
-                cur.kind.clone()
-            } else {
-                input.kind.clone()
-            },
-            tags: if input.tags_unchanged {
-                cur.tags.clone()
-            } else {
-                dedup(input.tags.clone())
-            },
-            protocol: if input.protocol_unchanged {
-                cur.protocol.clone()
-            } else {
-                nonempty(input.protocol.clone())
-            },
-            updated_ms: now.max(cur.updated_ms),
-            ..cur
-        };
-        if !self.store.update_request_row(&next, None)? {
-            return Err(CoreError::NotFound(format!(
-                "request {id} is not recorded in binone (openspec-mcp may already hold the new content)"
-            )));
-        }
-        let next = Request {
-            version: if update == RequirementUpdate::default() {
-                version_of(&item)
-            } else {
-                self.version_now(id).await
-            },
-            ..next
-        };
-        if !next.project.is_empty() {
-            self.store.add_project(&next.project, now)?;
-        }
-        let mut title = if update.title.is_some() {
-            input.title.clone()
+        let version = if update == RequirementUpdate::default() {
+            version_of(&item)
         } else {
-            String::new()
+            self.version_now(id).await
         };
-        let mut change_ref = change;
-        // The answer carries what was sent; an item that was not sent is what
-        // is stored. When the body was not sent `as_read` reads it all; when
-        // it was sent the title and change are read here (one `list`). If that
-        // cannot be read the save still succeeded and they stay as `request`
-        // shows an unreadable one: an empty title, no change.
-        if update.body.is_some() && (update.title.is_none() || input.change_unchanged) {
-            if let Ok(index) = self.requirement_index(&[store.to_string()]).await {
-                if let Some(q) = index.get(id.as_str()) {
-                    if update.title.is_none() {
-                        title = q.title.clone().unwrap_or_default();
-                    }
-                    if input.change_unchanged {
-                        change_ref = q.change.clone();
-                    }
-                }
-            }
+        let after = crate::frontmatter::read_request(&new_text);
+        let project = after.managed.project;
+        if !project.is_empty() {
+            self.store.add_project(&project, now)?;
         }
         let sent = Request {
-            title,
-            body: if update.body.is_some() {
-                input.body
+            id: id.clone(),
+            title: if input.title_unchanged {
+                doc.title.clone().unwrap_or_default()
             } else {
-                String::new()
+                input.title.clone()
             },
-            change_ref,
-            body_missing: update.body.is_none(),
-            ..next
+            project,
+            kind: after.managed.kind,
+            tags: after.managed.tags,
+            protocol: nonempty(Some(after.managed.protocol)),
+            change_ref: if input.change_unchanged {
+                nonempty(doc.change.clone())
+            } else {
+                change
+            },
+            lane,
+            body: if shown { after.body } else { String::new() },
+            version,
+            created_ms: version.0,
+            updated_ms: version.0,
+            body_missing: !shown,
         };
         Ok(self.as_requested_or_read(sent).await)
     }
