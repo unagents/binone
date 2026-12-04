@@ -4,13 +4,17 @@
 //!
 //! ```text
 //! cargo run --example mock_openspec            # prints http://127.0.0.1:<port>/mcp
-//! BINONE_LIVE_OPENSPEC_ENDPOINT=<that url> cargo test --test live_openspec -- --ignored --nocapture
+//! BINONE_LIVE_OPENSPEC_ENDPOINT=<that url> BINONE_LIVE_OPENSPEC_ALLOW_NEW=1 cargo test --test live_openspec -- --ignored --nocapture
 //! ```
 //!
 //! Binds 127.0.0.1 only (port from `MOCK_OPENSPEC_PORT`, default: any free one),
-//! keeps its data in memory, and runs until it is killed. It has the 1.0.0
-//! form (`list`/`new`/`status`) by default; `MOCK_OPENSPEC_FORM=v2` gives the
-//! newer form (`list` with `artifact`/`filter`, `create`, `change`, `update`, `show`, `status`;
+//! keeps its data in memory, and runs until it is killed. By default it is
+//! the form binone's requirements live in (`MOCK_OPENSPEC_FORM=v21`, the same as
+//! `v21` below: `steps` as the state, `status` refused in `update`, `list` items
+//! `id`/`title`/`steps`/`change`/`updatedAt`, a `show` by id, a body that
+//! keeps its frontmatter). `MOCK_OPENSPEC_FORM=v1` gives the 1.0.0
+//! form (`list`/`new`/`status`); `MOCK_OPENSPEC_FORM=v2` gives the
+//! 2.0.0 form (`list` with `artifact`/`filter`, `create`, `change`, `update`, `show`, `status`;
 //! 2.0.0, whose `show` reads by change only). `MOCK_OPENSPEC_FORM=v21` is 2.1.0: its `show` also takes `id`.
 
 #[path = "../tests/common/mock_openspec.rs"]
@@ -33,9 +37,9 @@ async fn main() {
         .expect("bind");
     let received = Received::default();
     let form = std::env::var("MOCK_OPENSPEC_FORM").unwrap_or_default();
-    let router = if form == "v2" || form == "v21" {
+    let router = if form != "v1" {
         let state = Arc::new(Mutex::new(StateV2::default()));
-        state.lock().unwrap().show_by_id = form == "v21";
+        state.lock().unwrap().show_by_id = form != "v2";
         let service: StreamableHttpService<MockV2, LocalSessionManager> =
             StreamableHttpService::new(
                 move || Ok(MockV2::with_state(state.clone(), received.clone())),
