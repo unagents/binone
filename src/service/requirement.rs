@@ -205,7 +205,10 @@ impl Service {
     /// something is sent for it. Not listed in any store: not found. Not
     /// told because a store could not be read: openspec-mcp is unavailable,
     /// naming the stores not read.
-    async fn current_requirement(&self, id: &RequestId) -> Result<(String, RequirementSummary)> {
+    pub(super) async fn current_requirement(
+        &self,
+        id: &RequestId,
+    ) -> Result<(String, RequirementSummary)> {
         match self.locate_requirement(id.as_str()).await? {
             Located::Found { store, item } => Ok((store, item)),
             Located::Missing => Err(CoreError::NotFound(format!(
@@ -501,11 +504,14 @@ impl Service {
 
     // ---- todo ------------------------------------------------------------
 
-    /// The judgment for each item, with the store, title, change and version
-    /// (update time, D6) of the requests that are requirements read from the
-    /// `list` of their store (D3) just before anything is sent; the store is
-    /// `None` for a request kept in SQLite or one that is refused as not
-    /// found. A refusal is `Ok(Err(..))`.
+    /// The judgment for each item, with the store of each request that was
+    /// found (`None` for one refused as not found). Every request is a
+    /// requirement (D7): its lane is the state of its `list` row (D3), its
+    /// title, change and version (update time, D6) come from that row, its
+    /// project and protocol from the frontmatter of its `show` (by id) read
+    /// just before anything is sent. Nothing is read from binone's table of
+    /// requests, so a requirement made outside binone is judged the same
+    /// way. A refusal is `Ok(Err(..))`.
     #[allow(clippy::type_complexity)]
     async fn judge_all_routed(
         &self,
@@ -514,21 +520,10 @@ impl Service {
         Vec<std::result::Result<Request, SubmitRefusal>>,
         Vec<Option<String>>,
     )> {
-        let mut backed: Vec<bool> = Vec::new();
-        for (id, _) in items {
-            backed.push(self.store.content_store(id)?.is_some());
-        }
-        if backed.iter().any(|b| *b) {
-            self.ensure_requirements_supported().await?;
-        }
+        self.ensure_requirements_supported().await?;
         let mut out = Vec::new();
         let mut stores = Vec::new();
-        for ((id, v), backed) in items.iter().zip(&backed) {
-            if !backed {
-                out.push(self.judge_submit(id, *v)?);
-                stores.push(None);
-                continue;
-            }
+        for (id, v) in items {
             match self.locate_requirement(id.as_str()).await? {
                 Located::Missing => {
                     out.push(Err(SubmitRefusal {
@@ -542,18 +537,34 @@ impl Service {
                     return Err(undecided_err(id, &unread, reason))
                 }
                 Located::Found { store, item: r } => {
+                    let lane = lane_for_status(Some(r.state()));
                     let title = r.title.clone().unwrap_or_default();
                     let now = version_of(&r);
-                    out.push(
-                        self.judge_submit_with(id, *v, Some(&title), Some(now))?
-                            .map(|mut q| {
-                                q.title = title;
-                                q.change_ref = r.change.clone();
-                                q.body_missing = true;
-                                q.version = now;
-                                q
-                            }),
-                    );
+                    // The frontmatter is read only for a draft: anything else
+                    // is refused by its lane, as the SQLite flow did.
+                    let (project, protocol, kind, tags) = if lane.is(Lane::DRAFT) {
+                        let doc = self.show_doc(&store, &r).await?;
+                        let m = crate::frontmatter::read_request(&doc.body).managed;
+                        (m.project, nonempty(Some(m.protocol)), m.kind, m.tags)
+                    } else {
+                        (String::new(), None, String::new(), vec![])
+                    };
+                    let cur = Request {
+                        id: id.clone(),
+                        title: title.clone(),
+                        project,
+                        kind,
+                        tags,
+                        protocol,
+                        change_ref: r.change.clone(),
+                        lane,
+                        body: String::new(),
+                        version: now,
+                        created_ms: now.0,
+                        updated_ms: now.0,
+                        body_missing: true,
+                    };
+                    out.push(self.judge_submit_of(cur, *v, Some(&title), Some(now))?);
                     stores.push(Some(store));
                 }
             }
@@ -581,9 +592,6 @@ impl Service {
     /// recorded is followed by an attempt to put the status back to `draft`.
     pub async fn submit_request_routed(&self, id: &RequestId, version: Version) -> Result<Request> {
         self.ensure_connected()?;
-        if self.store.content_store(id)?.is_none() {
-            return self.submit_request(id, version);
-        }
         let (mut judged, mut stores) = self.judge_all_routed(&[(id.clone(), version)]).await?;
         let cur = match judged.remove(0) {
             Ok(cur) => cur,
@@ -618,25 +626,6 @@ impl Service {
             return Err(content_err(e, attempted));
         }
         let next = Self::todo_of(&cur, now_ms());
-        let written = self
-            .store
-            .update_request_row(&next, Some((ActionKind::Register, None, None)));
-        if !matches!(written, Ok(true)) {
-            let back = self.put_back_to_draft(&store, id.as_str()).await;
-            if !back {
-                // say so: the requirement is `open` in openspec-mcp, the request a draft here
-                return Err(CoreError::Conflict(format!(
-                    "request {id} could not be recorded as a todo in binone and could not be \
-                     returned to draft: it is still `open` in openspec-mcp"
-                )));
-            }
-            return match written {
-                Ok(_) => Err(CoreError::NotFound(format!(
-                    "request {id} is not recorded in binone"
-                ))),
-                Err(e) => Err(e),
-            };
-        }
         Ok(Request {
             version: self.version_now(id).await,
             ..next
@@ -659,11 +648,10 @@ impl Service {
 
     /// Turn several drafts into todos all together or not at all.
     ///
-    /// SQLite-only items behave as in [`Service::submit_requests`]. When some
-    /// items are requirements: every item is judged first (nothing is sent if
-    /// one is refused); then the `steps: open` updates are sent one by one,
-    /// in input order; only when all succeeded is SQLite written, in one
-    /// transaction. If an update fails (or its answer is lost), the ones done
+    /// Every item is a requirement: each is judged first from its `list`
+    /// row and the frontmatter of its `show` (nothing is sent if one is
+    /// refused); then the `steps: open` updates are sent one by one, in input
+    /// order; nothing is written in binone. If an update fails (or its answer is lost), the ones done
     /// (and the failed one, when its outcome is unknown) are returned to
     /// `draft`; items that could not be returned are in `unreverted`. The
     /// result is `ok: false` with the per-item codes `content_update_failed`,
@@ -675,13 +663,6 @@ impl Service {
         items: &[(RequestId, Version)],
     ) -> Result<SubmitBatch> {
         self.ensure_connected()?;
-        let mut backed = false;
-        for (id, _) in items {
-            backed |= self.store.content_store(id)?.is_some();
-        }
-        if !backed {
-            return self.submit_requests(items);
-        }
         if items.is_empty() {
             return Err(CoreError::InvalidInput("items must not be empty".into()));
         }
@@ -731,91 +712,25 @@ impl Service {
                 .undo_batch(items, &stores, &done, k, e, STATUS_OPEN)
                 .await);
         }
+        // Nothing is recorded in binone; the answer shows what was read.
         let now = now_ms();
-        let writes: Vec<_> = judged
-            .iter()
-            .map(|j| {
-                let cur = j.as_ref().expect("checked above");
-                (Self::todo_of(cur, now), (ActionKind::Register, None, None))
-            })
-            .collect();
-        // Stored rows keep no title/body/change; the answer shows what was read.
-        let written = self.store.update_request_rows(&writes);
-        if matches!(written, Ok(true)) {
-            let mut requests = Vec::new();
-            for (r, _) in writes {
-                requests.push(Request {
-                    version: self.version_now(&r.id).await,
-                    ..r
-                });
-            }
-            return Ok(SubmitBatch {
-                ok: true,
-                results: items
-                    .iter()
-                    .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
-                    .collect(),
-                requests,
-                unreverted: vec![],
+        let mut requests = Vec::new();
+        for j in &judged {
+            let cur = j.as_ref().expect("checked above");
+            requests.push(Request {
+                version: self.version_now(&cur.id).await,
+                ..Self::todo_of(cur, now)
             });
         }
-        // The write did not happen: put the statuses back, then say why.
-        let mut stuck = Vec::new();
-        for &i in &done {
-            if let Some(store) = &stores[i] {
-                if !self.put_back_to_draft(store, items[i].0.as_str()).await {
-                    stuck.push(items[i].0.as_str().to_string());
-                }
-            }
-        }
-        if !stuck.is_empty() {
-            // The ids that stayed `open` must reach the caller, also when the
-            // write failed for a storage reason: say it in the result.
-            let why = match &written {
-                Err(_) => "binone could not record the todos",
-                Ok(_) => "some requests are not recorded in binone",
-            };
-            let results = (0..items.len())
-                .map(|i| {
-                    let id = items[i].0.as_str();
-                    let (code, message) = if stuck.iter().any(|x| x == id) {
-                        (
-                            RefusalCode::RollbackFailed,
-                            format!("{why}; it could not be returned to draft in openspec-mcp"),
-                        )
-                    } else if done.contains(&i) {
-                        (
-                            RefusalCode::RolledBack,
-                            format!("{why}; updated to `open` and returned to draft"),
-                        )
-                    } else {
-                        (
-                            RefusalCode::NotAttempted,
-                            "nothing was sent for this item".to_string(),
-                        )
-                    };
-                    SubmitCheck {
-                        id: id.to_string(),
-                        ok: false,
-                        code: Some(code),
-                        missing: vec![],
-                        message,
-                    }
-                })
-                .collect();
-            return Ok(SubmitBatch {
-                ok: false,
-                results,
-                requests: vec![],
-                unreverted: stuck,
-            });
-        }
-        match written {
-            Err(e) => Err(e),
-            Ok(_) => Err(CoreError::NotFound(
-                "some requests are not recorded in binone; nothing was changed".into(),
-            )),
-        }
+        Ok(SubmitBatch {
+            ok: true,
+            results: items
+                .iter()
+                .map(|(id, _)| SubmitCheck::from_judgment(id, Ok(())))
+                .collect(),
+            requests,
+            unreverted: vec![],
+        })
     }
 
     /// An update failed at item `k`: put the done ones (and `k` when its

@@ -622,34 +622,35 @@ impl Service {
         id: &RequestId,
         version: Version,
     ) -> Result<std::result::Result<Request, SubmitRefusal>> {
-        self.judge_submit_with(id, version, None, None)
+        let Some(cur) = self.store.get_request(id)? else {
+            return Ok(Err(SubmitRefusal {
+                code: RefusalCode::NotFound,
+                missing: vec![],
+                message: format!("not found: request {id}"),
+            }));
+        };
+        self.judge_submit_of(cur, version, None, None)
     }
 
-    /// [`Service::judge_submit`] with the title taken from `title` when given
-    /// (a request kept as a requirement has its title in openspec-mcp), and
-    /// `version` compared with `current` when given (a request kept as a
-    /// requirement has the update time of its requirement as its version,
-    /// D6) instead of the version stored here.
-    fn judge_submit_with(
+    /// [`Service::judge_submit`] for a request already read: `cur` (for a
+    /// request kept as a requirement: built from its `list` row and the
+    /// frontmatter of its body, with the title of the requirement), and
+    /// `version` compared with `current` when given (the update time of its
+    /// requirement, D6) instead of the version of `cur`.
+    pub(crate) fn judge_submit_of(
         &self,
-        id: &RequestId,
+        cur: Request,
         version: Version,
         title: Option<&str>,
         current: Option<Version>,
     ) -> Result<std::result::Result<Request, SubmitRefusal>> {
+        let id = &cur.id;
         let refuse = |code, missing: Vec<String>, message: String| {
             Ok(Err(SubmitRefusal {
                 code,
                 missing,
                 message,
             }))
-        };
-        let Some(cur) = self.store.get_request(id)? else {
-            return refuse(
-                RefusalCode::NotFound,
-                vec![],
-                format!("not found: request {id}"),
-            );
         };
         let waits = self.store.waits(&cur.id)?;
         if !allowed_operations(&cur, &waits).contains(&Operation::SubmitRequest) {

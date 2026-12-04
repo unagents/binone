@@ -321,13 +321,14 @@ async fn mcp_tools_share_the_service_with_graphql() {
 
     // the other tools, on a server connected to the mock openspec-mcp
     let mock = MockServer::start();
+    mock.state.lock().unwrap().show_by_id = true;
     let s = start_against(&mock).await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;
-    // a request kept in SQLite (made directly) for the other tools
+    // a draft kept as a requirement for the other tools
     let d = s
         .svc
-        .save_draft(binone::service::SaveDraft {
+        .save_draft_routed(binone::service::SaveDraft {
             title: "t".into(),
             project: "p".into(),
             kind: "task".into(),
@@ -335,6 +336,7 @@ async fn mcp_tools_share_the_service_with_graphql() {
             body: "# b".into(),
             ..Default::default()
         })
+        .await
         .unwrap();
     let id = d.id.as_str().to_string();
     let ver = d.version.0;
@@ -351,11 +353,16 @@ async fn mcp_tools_share_the_service_with_graphql() {
     assert!(!err, "{r}");
     assert_eq!(r["lane"], "todo");
 
-    // a request only in SQLite is not in the list (it lists requirements)
+    // the list says what the requirement says, and binone keeps no row
     let v = gql(&s, &key, "{ requests { id lane } }", json!({})).await;
-    assert_eq!(v["data"]["requests"], json!([]), "{v}");
-    let row = s.svc.store().get_request(&d.id).unwrap().unwrap();
-    assert_eq!(row.lane.as_str(), "todo");
+    assert_eq!(
+        v["data"]["requests"],
+        json!([{"id": id, "lane": "todo"}]),
+        "{v}"
+    );
+    assert!(s.svc.store().get_request(&d.id).unwrap().is_none());
+    // from here the mock cannot `show` by id (2.0.0)
+    mock.state.lock().unwrap().show_by_id = false;
 
     // failure to read an external source is reported (for the request kept
     // as a requirement, as the detail reads it)
@@ -380,9 +387,11 @@ async fn mcp_tools_share_the_service_with_graphql() {
     assert!(err);
     assert_eq!(e["error"]["code"], "external_unavailable", "{e}");
 
-    let (_, l) = m.call("list_requests", json!({"project":"p"})).await;
-    // the mock cannot `show` by id (2.0.0): the whole list fails (D5)
-    assert_eq!(l["error"]["code"], "external_unavailable", "{l}");
+    // a 2.1 peer lists it
+    mock.state.lock().unwrap().show_by_id = true;
+    let (_, l) = m.call("list_requests", json!({})).await;
+    assert_eq!(l.as_array().map(|a| a.len()), Some(1), "{l}");
+    assert_eq!(l[0]["id"], id, "{l}");
     let (err, _) = m.call("create_project", json!({"name":"proj-a"})).await;
     assert!(!err);
     let (_, p) = m.call("list_projects", json!({})).await;

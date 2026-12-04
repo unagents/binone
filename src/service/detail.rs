@@ -80,7 +80,7 @@ impl Service {
             return Err(CoreError::InvalidInput("artifact_ref is empty".into()));
         }
         if artifact != REPORTED_ARTIFACT {
-            self.load(id)?;
+            self.current_requirement(id).await?;
             return Err(CoreError::InvalidInput(format!(
                 "artifact_ref {artifact:?} is not offered: only {REPORTED_ARTIFACT:?} is"
             )));

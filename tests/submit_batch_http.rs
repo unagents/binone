@@ -164,24 +164,26 @@ async fn mk(s: &Server, _key: &str, title: &str, protocol: Option<&str>) -> (Str
         })
         .await
         .unwrap();
-    // The todo change (4.2) still reads binone's table of requests, and the
-    // save no longer writes it: write the row as the save did, until 4.2.
-    let row = binone::model::Request {
-        title: String::new(),
-        change_ref: None,
-        body: String::new(),
-        version: binone::model::Version(1),
-        body_missing: true,
-        ..d.clone()
-    };
-    s.svc
-        .store()
-        .insert_request_with_content(&row, &binone::content::store_for("p", "main"))
-        .unwrap();
     (d.id.as_str().to_string(), d.version.0)
 }
 
-fn lanes(s: &Server) -> Vec<(String, i64)> {
+/// (steps, update time) of each requirement of the mock: what the lanes
+/// are made of now that binone keeps no row of its own.
+fn lanes(mock: &MockV2Server) -> Vec<(String, i64)> {
+    let mut v: Vec<_> = mock
+        .state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .map(|r| (r.status.clone(), r.updated_at))
+        .collect();
+    v.sort();
+    v
+}
+
+/// (lane, version) of the rows of binone's table of requests.
+fn db_lanes(s: &Server) -> Vec<(String, i64)> {
     let mut v: Vec<_> = s
         .svc
         .list_requests(&ListFilter::default())
@@ -196,12 +198,13 @@ fn lanes(s: &Server) -> Vec<(String, i64)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     let mock = MockV2Server::start();
+    mock.state.lock().unwrap().show_by_id = true;
     let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let mut m = Mcp::open(&s, &key).await;
     let (a, av) = mk(&s, &key, "a", Some("spec-driven")).await;
     let (b, bv) = mk(&s, &key, "b", None).await;
-    let before = lanes(&s);
+    let before = lanes(&mock);
 
     let items = json!([{"id":a,"version":av},{"id":b,"version":bv}]);
     let g = gql(&s, &key, BATCH, json!({"items": items})).await;
@@ -215,7 +218,7 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     assert_eq!(gd["results"][1]["missing"], json!(["protocol"]));
     assert_eq!(gd["requests"], json!([]));
     assert_eq!(mj["requests"], json!([]));
-    assert_eq!(lanes(&s), before);
+    assert_eq!(lanes(&mock), before);
     assert!(mock
         .state
         .lock()
@@ -233,7 +236,7 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     assert_eq!(mc["code"], "incomplete");
     let gc = gql(&s, &key, CHECK, json!({"id": a, "v": av + 1})).await;
     assert_eq!(gc["data"]["checkSubmitRequest"]["code"], "version_conflict");
-    assert_eq!(lanes(&s), before);
+    assert_eq!(lanes(&mock), before);
 
     // the single submit error carries the same code and missing list
     let one = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane } }";
@@ -249,7 +252,7 @@ async fn graphql_and_mcp_give_the_same_refusal_and_change_nothing() {
     assert_eq!(e["error"]["code"], "invalid_input");
     assert_eq!(e["error"]["reason"], "incomplete");
     assert_eq!(e["error"]["missing"], json!(["protocol"]));
-    assert_eq!(lanes(&s), before);
+    assert_eq!(lanes(&mock), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -283,10 +286,7 @@ async fn both_entries_turn_all_drafts_into_todos() {
         .updated_at;
     assert!(b_at > bv, "the update time moved on");
     assert_eq!(gd["requests"][1]["version"], b_at);
-    assert_eq!(
-        lanes(&s),
-        vec![("todo".into(), av + 1), ("todo".into(), bv + 1)]
-    );
+    assert!(lanes(&mock).iter().all(|(st, _)| st == "open"));
     // the requirements in openspec-mcp are open
     let st: Vec<String> = mock
         .state
@@ -327,10 +327,11 @@ async fn both_entries_turn_all_drafts_into_todos() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_valid_key_nothing_changes() {
     let mock = MockV2Server::start();
+    mock.state.lock().unwrap().show_by_id = true;
     let s = start_on(Some(&mock)).await;
     let key = get_key(&s).await;
     let (a, av) = mk(&s, &key, "a", Some("x")).await;
-    let before = lanes(&s);
+    let before = lanes(&mock);
     let c = reqwest::Client::new();
     for k in [None, Some("bk_nope")] {
         let mut r = c
@@ -352,7 +353,7 @@ async fn without_a_valid_key_nothing_changes() {
         }
         assert_eq!(r.send().await.unwrap().status(), 401);
     }
-    assert_eq!(lanes(&s), before);
+    assert_eq!(lanes(&mock), before);
 }
 
 /// Without an openspec-mcp endpoint the list, the todo change (one, many,
@@ -374,7 +375,7 @@ async fn without_an_endpoint_both_entries_fail_with_not_connected() {
         })
         .unwrap();
     let (id, v) = (d.id.as_str().to_string(), d.version.0);
-    let before = lanes(&s);
+    let before = db_lanes(&s);
     let one = "mutation($id:String!,$v:Int!){ submitRequest(id:$id, version:$v){ lane } }";
     let art = r#"query($i:String!){ artifact(requestId:$i, artifactRef:"proposal") }"#;
     for (q, vars) in [
@@ -421,6 +422,6 @@ async fn without_an_endpoint_both_entries_fail_with_not_connected() {
             "{tool}: {e}"
         );
     }
-    assert_eq!(lanes(&s), before);
+    assert_eq!(db_lanes(&s), before);
     assert_eq!(before, vec![("draft".into(), v)]);
 }
