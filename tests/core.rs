@@ -185,28 +185,15 @@ async fn unconnected_boundaries_and_scheduler() {
     assert!(detail.history.iter().all(|h| h.source != "binone"));
     assert!(detail.history.is_empty());
 
-    // scheduler: three cycles leave todo untouched, draft untouched, one record
+    // scheduler: with no endpoint a cycle lists nothing and changes nothing
     let sched = Scheduler::new(s.clone(), Duration::from_secs(60));
     for _ in 0..3 {
         let rep = sched.tick().await.unwrap();
-        assert_eq!(rep.examined, 1);
-        assert_eq!(rep.unavailable, 1);
-        assert_eq!(rep.dispatched, 0);
+        assert_eq!(rep, binone::scheduler::TickReport::default());
     }
     let store = s.store();
-    assert_eq!(
-        store.get_request(&t.id).unwrap().unwrap().lane,
-        Lane::new("todo")
-    );
-    assert_eq!(
-        store.get_request(&d.id).unwrap().unwrap().lane,
-        Lane::new("draft")
-    );
     assert!(store.intakes(&t.id).unwrap().is_empty());
-    let notes = store.external_notes(&t.id).unwrap();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].kind, "not_connected");
-    assert_eq!(notes[0].checks, 3); // same row, no pile-up
+    assert!(store.external_notes(&t.id).unwrap().is_empty());
     assert!(store.external_notes(&d.id).unwrap().is_empty());
     assert_eq!(store.actions(&t.id).unwrap().len(), 1); // only the user's register
 }
@@ -341,24 +328,6 @@ async fn unconnected_server_info_says_requirement_and_not_connected() {
     assert!(c.detail.unwrap().contains("not_connected"));
 }
 
-#[tokio::test]
-async fn scheduler_task_runs_and_stops() {
-    let s = svc();
-    todo(&s, "t");
-    let h = Scheduler::new(s.clone(), Duration::from_millis(20)).spawn();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    h.stop().await;
-    let id = s.list_requests(&ListFilter::default()).unwrap()[0]
-        .id
-        .clone();
-    let n = s.store().external_notes(&id).unwrap();
-    assert_eq!(n.len(), 1);
-    assert!(n[0].checks >= 2);
-    let after = n[0].checks;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(s.store().external_notes(&id).unwrap()[0].checks, after); // stopped
-}
-
 struct FakeBantou {
     sent: AtomicUsize,
     mode: &'static str,
@@ -406,45 +375,6 @@ fn with_bantou(mode: &'static str) -> (Arc<Service>, Arc<FakeBantou>) {
     )
 }
 
-#[tokio::test]
-async fn accepted_dispatch_moves_to_prepare_and_is_not_repeated() {
-    let (s, fake) = with_bantou("ok");
-    let t = todo(&s, "t");
-    let sched = Scheduler::new(s.clone(), Duration::from_secs(60));
-    assert_eq!(sched.tick().await.unwrap().dispatched, 1);
-    sched.tick().await.unwrap();
-    sched.tick().await.unwrap();
-    assert_eq!(fake.sent.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        s.store().get_request(&t.id).unwrap().unwrap().lane,
-        Lane::new("prepare")
-    );
-    assert_eq!(
-        s.store().intakes(&t.id).unwrap()[0].state,
-        IntakeState::Accepted
-    );
-}
-
-#[tokio::test]
-async fn unknown_outcome_is_held_and_never_resent() {
-    let (s, fake) = with_bantou("unknown");
-    let t = todo(&s, "t");
-    let sched = Scheduler::new(s.clone(), Duration::from_secs(60));
-    assert_eq!(sched.tick().await.unwrap().unknown, 1);
-    for _ in 0..3 {
-        assert_eq!(sched.tick().await.unwrap().held, 1);
-    }
-    assert_eq!(fake.sent.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        s.store().get_request(&t.id).unwrap().unwrap().lane,
-        Lane::new("todo")
-    );
-    assert_eq!(
-        s.store().intakes(&t.id).unwrap()[0].state,
-        IntakeState::Unknown
-    );
-}
-
 #[test]
 fn submit_checks_version_and_content() {
     let s = svc();
@@ -475,11 +405,12 @@ fn submit_checks_version_and_content() {
 
 #[test]
 fn approval_is_applied_once_against_the_current_version() {
+    // the request has no row of binone's table: the wait alone decides
     let s = svc();
-    let t = todo(&s, "t");
+    let t = binone::model::RequestId::generate();
     s.store()
         .insert_wait(
-            &t.id,
+            &t,
             "proposal",
             1,
             &WaitKind::Approval {
@@ -490,7 +421,7 @@ fn approval_is_applied_once_against_the_current_version() {
         )
         .unwrap();
     let mk = |v, d| DecideApproval {
-        request_id: t.id.clone(),
+        request_id: t.clone(),
         proposal_ref: "proposal".into(),
         proposal_version: v,
         decision: d,
@@ -522,22 +453,17 @@ fn approval_is_applied_once_against_the_current_version() {
             .kind(),
         ErrorKind::Conflict
     );
-    let acts = s.store().actions(&t.id).unwrap();
-    assert_eq!(
-        acts.iter()
-            .filter(|a| a.kind == ActionKind::Approve)
-            .count(),
-        1
-    );
+    // no record of operations is written
+    assert!(s.store().actions(&t).unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn unconfirmed_answer_is_not_recorded_as_answered() {
     let (s, _fake) = with_bantou("unknown");
-    let t = todo(&s, "t");
+    let t = RequestId::generate();
     let q = Question {
         id: QuestionId::new("q1"),
-        request_id: t.id.clone(),
+        request_id: t.clone(),
         step: "proposal".into(),
         text: "which?".into(),
         choices: vec!["A".into(), "B".into()],
@@ -546,7 +472,7 @@ async fn unconfirmed_answer_is_not_recorded_as_answered() {
     };
     s.store().insert_question(&q).unwrap();
     let mk = |c: &str| AnswerQuestion {
-        request_id: t.id.clone(),
+        request_id: t.clone(),
         question_id: q.id.clone(),
         choice: c.into(),
     };
@@ -567,16 +493,16 @@ async fn unconfirmed_answer_is_not_recorded_as_answered() {
         .is_none());
     // unconnected: same, still unanswered
     let s2 = svc();
-    let t2 = todo(&s2, "t");
+    let t2 = RequestId::generate();
     s2.store()
         .insert_question(&Question {
-            request_id: t2.id.clone(),
+            request_id: t2.clone(),
             ..q.clone()
         })
         .unwrap();
     let e = s2
         .answer_question(AnswerQuestion {
-            request_id: t2.id.clone(),
+            request_id: t2.clone(),
             question_id: q.id.clone(),
             choice: "A".into(),
         })
@@ -678,7 +604,7 @@ fn settings_reject_bad_lanes_and_in_use_lane_removal() {
 }
 
 // A claim left by a process that went down before recording the outcome is
-// recovered as "outcome unknown": held, visible, and never resent.
+// recovered as "outcome unknown" and never resent.
 #[tokio::test]
 async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
     let dir = tempfile::tempdir().unwrap();
@@ -687,7 +613,8 @@ async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
     {
         let store = Arc::new(Store::open(&path).unwrap());
         let s = svc_with(store.clone(), Config::default(), Boundaries::unconnected());
-        rid = todo(&s, "crash").id;
+        let _ = &s;
+        rid = RequestId::generate();
         // The scheduler claimed the run, then the process went down.
         assert!(store.claim_intake(&rid, FIRST_STEP, 1, 1).unwrap());
         assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Claimed);
@@ -701,25 +628,8 @@ async fn claimed_intake_is_recovered_as_unknown_and_not_resent() {
     let store = Arc::new(Store::open(&path).unwrap());
     let s = svc_with(store.clone(), Config::default(), b);
     assert_eq!(store.intakes(&rid).unwrap()[0].state, IntakeState::Unknown);
-    let sched = Scheduler::new(s.clone(), Duration::from_secs(60));
-    for _ in 0..3 {
-        let r = sched.tick().await.unwrap();
-        assert_eq!((r.held, r.dispatched), (1, 0));
-    }
+    // Nothing is ever resent: bantou is not handed anything.
     assert_eq!(fake.sent.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        store.get_request(&rid).unwrap().unwrap().lane,
-        Lane::new("todo")
-    );
-    // Visible to the user as an external note, recorded once.
-    let d = s.get_request(&rid).await.unwrap();
-    assert_eq!(
-        d.external_notes
-            .iter()
-            .filter(|n| n.kind == "outcome_unknown")
-            .count(),
-        1
-    );
     // A further restart does not touch it again.
     drop(s);
     let s2 = svc_with(store.clone(), Config::default(), Boundaries::unconnected());

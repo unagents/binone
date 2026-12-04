@@ -453,15 +453,6 @@ impl Service {
 
     pub fn update_settings(&self, new: Settings) -> Result<SettingsView> {
         new.validate()?;
-        // A lane that still has requests cannot be removed.
-        for r in self.store.all_requests()? {
-            if !new.lanes.iter().any(|l| l.name == r.lane.0) {
-                return Err(CoreError::Conflict(format!(
-                    "lane {} is in use by request {}",
-                    r.lane, r.id
-                )));
-            }
-        }
         self.save_settings(&new)?;
         self.get_settings()
     }
@@ -918,7 +909,6 @@ impl Service {
     // ---- conversation id (kept by openspec-mcp, so external) -------------
 
     pub async fn register_conversation(&self, id: &RequestId, conversation_id: &str) -> Result<()> {
-        self.load(id)?;
         if conversation_id.trim().is_empty() {
             return Err(CoreError::InvalidInput("conversation id is empty".into()));
         }
@@ -929,7 +919,6 @@ impl Service {
     }
 
     pub async fn get_conversation(&self, id: &RequestId) -> Result<Option<String>> {
-        self.load(id)?;
         self.boundaries.openspec.get_conversation(id).await
     }
 
@@ -939,9 +928,8 @@ impl Service {
     /// current wait target and version. A stale or already decided target is a
     /// conflict.
     pub fn decide_approval(&self, input: DecideApproval) -> Result<Vec<Wait>> {
-        let req = self.load(&input.request_id)?;
-        self.ensure_allowed(&req, Operation::DecideApproval)?;
-        let waits = self.store.waits(&req.id)?;
+        let rid = input.request_id.clone();
+        let waits = self.store.waits(&rid)?;
         let wait = waits
             .iter()
             .find(|w| {
@@ -951,7 +939,7 @@ impl Service {
             .ok_or_else(|| {
                 CoreError::Conflict(format!(
                     "no pending approval for {} on request {}",
-                    input.proposal_ref, req.id
+                    input.proposal_ref, rid
                 ))
             })?;
         if let WaitKind::Approval {
@@ -965,49 +953,36 @@ impl Service {
                 )));
             }
         }
-        let (to, kind, note) = match &input.decision {
-            Decision::Approve => (WaitState::Approved, ActionKind::Approve, None),
+        let (to, note) = match &input.decision {
+            Decision::Approve => (WaitState::Approved, None),
             Decision::Revise { instruction } => {
                 if instruction.trim().is_empty() {
                     return Err(CoreError::InvalidInput(
                         "a revision needs an instruction".into(),
                     ));
                 }
-                (
-                    WaitState::RevisionRequested,
-                    ActionKind::Revise,
-                    Some(instruction.clone()),
-                )
+                (WaitState::RevisionRequested, Some(instruction.clone()))
             }
         };
-        let applied = self.store.resolve_wait(
-            wait.id,
-            to,
-            note.as_deref(),
-            Some((
-                &req.id,
-                kind,
-                Some(wait.step.clone()),
-                note.clone().or_else(|| Some(input.proposal_ref.clone())),
-            )),
-            now_ms(),
-        )?;
+        let applied = self
+            .store
+            .resolve_wait(wait.id, to, note.as_deref(), None, now_ms())?;
         if !applied {
             return Err(CoreError::Conflict(
                 "the approval was already decided".into(),
             ));
         }
-        self.store.waits(&req.id)
+        self.store.waits(&rid)
     }
 
     /// Return the answer to the asking session. When the receipt is unknown or
     /// the service is unavailable the question stays unanswered.
     pub async fn answer_question(&self, input: AnswerQuestion) -> Result<()> {
-        let req = self.load(&input.request_id)?;
+        let rid = input.request_id.clone();
         let q = self
             .store
             .get_question(&input.question_id)?
-            .filter(|q| q.request_id == req.id)
+            .filter(|q| q.request_id == rid)
             .ok_or_else(|| CoreError::NotFound(format!("question {}", input.question_id)))?;
         if q.answer.is_some() {
             return Err(CoreError::Conflict("question already answered".into()));
@@ -1023,26 +998,16 @@ impl Service {
         }
         self.boundaries
             .bantou
-            .reply(&req.id, &q.id, &input.choice)
+            .reply(&rid, &q.id, &input.choice)
             .await?;
         if !self.store.mark_answered(&q.id, &input.choice)? {
             return Err(CoreError::Conflict("question already answered".into()));
         }
         let now = now_ms();
-        for w in self.store.waits(&req.id)? {
+        for w in self.store.waits(&rid)? {
             if matches!(&w.kind, WaitKind::Answer { question_id } if *question_id == q.id) {
-                self.store.resolve_wait(
-                    w.id,
-                    WaitState::Satisfied,
-                    None,
-                    Some((
-                        &req.id,
-                        ActionKind::Answer,
-                        Some(q.step.clone()),
-                        Some(input.choice.clone()),
-                    )),
-                    now,
-                )?;
+                self.store
+                    .resolve_wait(w.id, WaitState::Satisfied, None, None, now)?;
             }
         }
         Ok(())

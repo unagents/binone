@@ -4256,3 +4256,98 @@ fn steps_and_status_that_differ_give_the_lane_of_steps() {
     assert_eq!(lane(&parse("", "open")), Lane::TODO);
     assert_eq!(requirement_state(None, None), "draft");
 }
+
+// ---------------------------------------------------------------- scheduler
+
+/// Counts what is handed to bantou (nothing must be).
+struct CountingBantou(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl binone::boundary::BantouClient for CountingBantou {
+    async fn dispatch(
+        &self,
+        _: &binone::boundary::DispatchRequest,
+    ) -> binone::Result<binone::boundary::DispatchReceipt> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(binone::boundary::DispatchReceipt { remote_ref: None })
+    }
+    async fn reply(
+        &self,
+        _: &RequestId,
+        _: &binone::model::QuestionId,
+        _: &str,
+    ) -> binone::Result<()> {
+        Ok(())
+    }
+    async fn history(
+        &self,
+        _: &RequestId,
+    ) -> binone::Result<Vec<binone::boundary::ExternalHistoryEntry>> {
+        Ok(vec![])
+    }
+}
+
+fn scheduler_setup() -> (Mockd, Arc<Service>, Arc<CountingBantou>) {
+    let m = Mockd::start(Form::V2);
+    let mut cfg = config_for(Some(&m.url));
+    cfg.openspec.store = "main".into();
+    let mut b = Boundaries::unconnected();
+    let remote = binone::openspec::from_config(&cfg).unwrap();
+    b.openspec = remote.clone();
+    b.requirements = remote;
+    let fake = Arc::new(CountingBantou(Default::default()));
+    b.bantou = fake.clone();
+    let s = Arc::new(
+        Service::new(Arc::new(Store::open_in_memory().unwrap()), Arc::new(cfg), b).unwrap(),
+    );
+    (m, s, fake)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_requirement_made_outside_gets_a_note_and_nothing_goes_to_bantou() {
+    let (m, s, fake) = scheduler_setup();
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("main", "REQ-S1", "open one", "open", None, "b");
+        st.put_requirement("main", "REQ-S2", "a draft", "draft", None, "b");
+    }
+    let sched = binone::scheduler::Scheduler::new(s.clone(), std::time::Duration::from_secs(60));
+    for _ in 0..3 {
+        let r = sched.tick().await.unwrap();
+        // only the todo requirement is a candidate; its body cannot be read
+        assert_eq!((r.examined, r.unavailable, r.dispatched), (1, 1, 0));
+    }
+    assert_eq!(fake.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let id = RequestId::new("REQ-S1");
+    let notes = s.store().external_notes(&id).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].kind, "body_unreadable");
+    assert_eq!(notes[0].checks, 3);
+    assert!(s
+        .store()
+        .external_notes(&RequestId::new("REQ-S2"))
+        .unwrap()
+        .is_empty());
+    // no intake, no record, no show
+    assert!(s.store().intakes(&id).unwrap().is_empty());
+    assert!(show_calls(&m).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_that_cannot_list_a_store_changes_nothing() {
+    let (m, s, fake) = scheduler_setup();
+    {
+        let mut st = m.state.lock().unwrap();
+        st.put_requirement("main", "REQ-S3", "open one", "open", None, "b");
+        st.list_refused_stores.push("main".into());
+    }
+    let sched = binone::scheduler::Scheduler::new(s.clone(), std::time::Duration::from_secs(60));
+    let r = sched.tick().await.unwrap();
+    assert_eq!(r, binone::scheduler::TickReport::default());
+    assert_eq!(fake.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(s
+        .store()
+        .external_notes(&RequestId::new("REQ-S3"))
+        .unwrap()
+        .is_empty());
+}
