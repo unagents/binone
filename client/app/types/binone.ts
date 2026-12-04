@@ -82,7 +82,7 @@ export interface RequestSummary {
 export interface RequestLaneRow {
   id: string;
   version: number;
-  title: string;
+  title: string | null;
   lane: LaneName;
   updatedMs: number;
   change: string | null;

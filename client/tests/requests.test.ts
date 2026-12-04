@@ -12,6 +12,7 @@ import {
   canStartEditing,
   laneShown,
   managedView,
+  titleState,
   visibleHistory,
   describeMissingSource,
   missingReasonText,
@@ -366,5 +367,13 @@ describe("the edit screen", () => {
     expect(describeOpenFailure({ kind: "unreachable", detail: "" }).reason).toBe("届きません");
     expect(canStartEditing({ kind: "not_found", detail: "x" })).toBe(false);
     expect(canStartEditing(null)).toBe(true);
+  });
+});
+
+describe("the title of the status screen", () => {
+  it("is unreadable only when it is null, and 無題 when it is empty", () => {
+    expect(titleState(null)).toBe("unreadable");
+    expect(titleState("")).toBe("untitled");
+    expect(titleState("t")).toBe("titled");
   });
 });

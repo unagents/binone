@@ -135,6 +135,12 @@ export function managedView(detail: Pick<RequestDetail, "request" | "missing_sou
   };
 }
 
+/** `null` is a title that could not be read; an empty one is a requirement without a title (`（無題）`). */
+export function titleState(title: string | null | undefined): "unreadable" | "untitled" | "titled" {
+  if (title === null || title === undefined) return "unreadable";
+  return title === "" ? "untitled" : "titled";
+}
+
 /** The lane to show on the status screen: none when the server gave none (`null`). */
 export function laneShown(detail: Pick<RequestDetail, "lane">): string | null {
   return detail.lane ?? null;

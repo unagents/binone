@@ -7,13 +7,14 @@ import {
   describeBodyUnreadable,
   describeMissingSource,
   formatDateTime,
-  laneShown,
-  managedView,
-  visibleHistory,
   historySourceName,
   isDetailBodyUnreadable,
+  laneShown,
+  managedView,
   newestFirst,
   stepStatusText,
+  titleState,
+  visibleHistory,
 } from "~/utils/requests";
 import { requestRoute } from "~/utils/routes";
 import { SCREEN_UNSUPPORTED } from "~/utils/unsupported";
@@ -78,7 +79,8 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
               <RequestsLaneBadge :lane="laneName" :lanes="data?.lanes" />
             </div>
             <p v-else class="mb-3 text-sm text-warning" data-testid="lane-unreadable">この依頼の状態（レーン）を読めませんでした。</p>
-            <p v-if="!detail.request.title" class="mb-3 text-sm text-warning" data-testid="title-unreadable">タイトルを読めませんでした。</p>
+            <p v-if="titleState(detail.request.title) === 'unreadable'" class="mb-3 text-sm text-warning" data-testid="title-unreadable">タイトルを読めませんでした。</p>
+            <p v-else-if="titleState(detail.request.title) === 'untitled'" class="mb-3 text-sm text-muted" data-testid="title-untitled">（無題）</p>
             <dl v-if="managed" class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-x-4 gap-y-3 text-sm">
               <div><dt class="text-xs text-muted">プロジェクト</dt><dd :class="managed.project.kind === 'unreadable' ? 'text-warning' : 'text-default'" data-testid="managed-project">{{ managed.project.text }}</dd></div>
               <div><dt class="text-xs text-muted">種別</dt><dd :class="managed.kindItem.kind === 'unreadable' ? 'text-warning' : 'text-default'" data-testid="managed-kind">{{ managed.kindItem.text }}</dd></div>
