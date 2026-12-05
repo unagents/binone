@@ -239,7 +239,7 @@ async fn server_info_returns_version() {
     .await;
     assert_eq!(s, StatusCode::OK);
     let i = &v["data"]["serverInfo"];
-    assert_eq!(i["version"], "0.1.0");
+    assert_eq!(i["version"], env!("CARGO_PKG_VERSION"));
     // no openspec-mcp endpoint: requirement, cannot save, says why
     assert_eq!(i["contentBackend"], "requirement", "{v}");
     assert_eq!(i["contentSupported"], false, "{v}");

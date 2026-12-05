@@ -462,6 +462,9 @@ pub fn parse_change_status(text: &str) -> std::result::Result<ChangeStatus, Stri
 #[serde(rename_all = "camelCase")]
 pub struct RequirementSummary {
     pub id: String,
+    /// All store memberships returned by list (9.0.0+).
+    #[serde(default)]
+    pub store: Vec<String>,
     #[serde(default)]
     pub title: Option<String>,
     /// The state before openspec-mcp 5.0.0 (`status`); only a requirement

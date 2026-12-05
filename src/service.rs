@@ -129,10 +129,12 @@ pub struct RequestSummary {
 }
 
 /// A request of the list view that carries no managed field: the lane, the
-/// change and the version only.
+/// project names from list.store, change and the version only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestLane {
     pub id: RequestId,
+    /// Store names returned by list, displayed as project names.
+    pub project: String,
     /// The update time of the requirement.
     pub version: Version,
     pub title: String,

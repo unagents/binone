@@ -925,7 +925,7 @@ impl Service {
 
     /// Requests for the list view that needs no managed field: one `list` per
     /// store and no `show` (design D5). Id, title, lane (from the state),
-    /// change and version (the update time) only.
+    /// project names (from list.store), change and version (the update time) only.
     pub async fn list_request_lanes(&self) -> Result<Vec<RequestLane>> {
         self.ensure_connected()?;
         let found = self.list_stores_once().await?;
@@ -934,6 +934,7 @@ impl Service {
             .map(|(_, i)| {
                 let at = i.updated_at.unwrap_or(0);
                 RequestLane {
+                    project: i.store.join("、"),
                     lane: lane_for_status(Some(i.state())),
                     id: RequestId::new(i.id),
                     version: Version(at),

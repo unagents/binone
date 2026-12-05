@@ -1760,6 +1760,7 @@ async fn the_lanes_list_is_lists_only_and_carries_no_managed_field() {
     assert!(rows.iter().any(|r| r.id == hidden.id));
     let theirs = rows.iter().find(|r| r.title == "theirs").unwrap();
     assert_eq!(theirs.lane.as_str(), Lane::TODO);
+    assert_eq!(theirs.project, "default", "project comes from list.store, with no frontmatter");
     assert_eq!(theirs.change.as_deref(), Some("some-change"));
     assert_eq!(theirs.version, Version(1_796_238_803_662));
     let own = rows.iter().find(|r| r.id == mine.id).unwrap();
@@ -1768,9 +1769,10 @@ async fn the_lanes_list_is_lists_only_and_carries_no_managed_field() {
         own.version,
         Version(m.requirement(mine.id.as_str()).updated_at)
     );
-    // the row has no protocol, project, kind or tags
+    assert_eq!(own.project, "alpha");
+    // the row has no protocol, kind or tags
     let v = serde_json::to_value(own).unwrap();
-    for k in ["protocol", "project", "kind", "tags"] {
+    for k in ["protocol", "kind", "tags"] {
         assert!(v.get(k).is_none(), "{k} in {v}");
     }
 }

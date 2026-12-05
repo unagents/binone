@@ -809,7 +809,7 @@ impl MockV2 {
             .filter(|r| r.store == store)
             .map(|r| {
                 let mut o = serde_json::json!({
-                    "id": r.id, "title": r.title, r.state_key(): r.status, "updatedAt": r.updated_at
+                    "id": r.id, "store": [r.store], "title": r.title, r.state_key(): r.status, "updatedAt": r.updated_at
                 });
                 if let Some(c) = &r.change {
                     o["change"] = c.clone().into();

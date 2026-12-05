@@ -170,6 +170,7 @@ impl From<RequestSummary> for GqlSummary {
 #[derive(SimpleObject)]
 pub struct GqlLane {
     pub id: String,
+    pub project: String,
     /// The update time of the requirement.
     pub version: i64,
     pub title: String,
@@ -184,6 +185,7 @@ impl From<RequestLane> for GqlLane {
     fn from(r: RequestLane) -> Self {
         Self {
             id: r.id.as_str().to_string(),
+            project: r.project,
             version: r.version.0,
             title: r.title,
             lane: r.lane.0,
