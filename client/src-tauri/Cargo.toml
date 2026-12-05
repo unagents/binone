@@ -1,6 +1,6 @@
 [package]
 name = "binone"
-version = "0.4.0"
+version = "0.5.0"
 description = "binone client"
 authors = ["grrow"]
 edition = "2021"

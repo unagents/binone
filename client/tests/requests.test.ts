@@ -60,10 +60,11 @@ describe("toDraftInput", () => {
     expect(input.version).toBeUndefined();
     expect(input.protocol).toBeNull();
   });
-  it("updates with the version read and keeps the change", () => {
+  it("updates with the version read without writing the read-only change", () => {
     const base = { id: request.id, version: request.version, change: request.change };
     const input = toDraftInput(formFromRequest(request), base);
-    expect(input).toMatchObject({ id: "req_1", version: 3, change: "chg", tags: ["x"] });
+    expect(input).toMatchObject({ id: "req_1", version: 3, tags: ["x"] });
+    expect(input).not.toHaveProperty("change");
   });
   it("overwrites with the version the user chose to take over", () => {
     const base = { id: "req_1", version: 3, change: null };

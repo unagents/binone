@@ -75,11 +75,11 @@ export interface OperationTable {
   agentMcpConfig: { args: undefined; result: AgentMcpConfig };
   saveDraft: { args: DraftInput; result: Request };
   /** draft -> todo. `version` is the one read last. */
-  submitRequest: { args: { id: string; version: number }; result: Request };
+  submitRequest: { args: { id: string; version: number; change?: string }; result: Request };
   /** Dry run of draft -> todo: changes nothing. A refusal comes back as data. */
   checkSubmitRequest: { args: { id: string; version: number }; result: SubmitCheck };
   /** All of the drafts become todos in one step, or none does. A refusal comes back as data. */
-  submitRequests: { args: { items: { id: string; version: number }[] }; result: SubmitBatch };
+  submitRequests: { args: { items: { id: string; version: number; change?: string }[] }; result: SubmitBatch };
   decideApproval: {
     args: { requestId: string; proposalRef: string; proposalVersion: number; decision: Decision };
     result: Wait[];

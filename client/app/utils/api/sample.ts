@@ -212,19 +212,19 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
       const current = find(String(a.id));
       if (current.version !== a.version) fail("conflict", "version moved on");
       if (current.lane !== "draft") fail("conflict", "not a draft");
-      Object.assign(current, { lane: "todo" });
+      Object.assign(current, { lane: "todo", ...(typeof a.change === "string" ? { change: a.change.trim() } : {}) });
       touch(current);
       return current;
     },
     checkSubmitRequest: (a) => judge(String(a.id), a.version),
     submitRequests: (a) => {
-      const items = (a.items as { id: string; version: number }[] | undefined) ?? [];
+      const items = (a.items as { id: string; version: number; change?: string }[] | undefined) ?? [];
       if (items.length === 0) fail("invalid_input", "no items");
       const results = items.map((item) => judge(item.id, item.version));
       if (!results.every((r) => r.ok)) return { ok: false, results, requests: [] };
       const done = items.map((item) => {
         const current = find(item.id);
-        Object.assign(current, { lane: "todo" });
+        Object.assign(current, { lane: "todo", ...(item.change ? { change: item.change.trim() } : {}) });
         touch(current);
         return current;
       });

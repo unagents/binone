@@ -189,7 +189,7 @@ impl Operation {
             Operation::Settings => "query { settings }".to_owned(),
             Operation::AgentMcpConfig => "query { agentMcpConfig }".to_owned(),
             Operation::SaveDraft => format!("mutation($input: SaveDraftInput!) {{ saveDraft(input: $input) {{ {f} }} }}"),
-            Operation::SubmitRequest => format!("mutation($id: String!, $version: Int!) {{ submitRequest(id: $id, version: $version) {{ {f} }} }}"),
+            Operation::SubmitRequest => format!("mutation($id: String!, $version: Int!, $change: String) {{ submitRequest(id: $id, version: $version, change: $change) {{ {f} }} }}"),
             Operation::CheckSubmitRequest => "query($id: String!, $version: Int!) { checkSubmitRequest(id: $id, version: $version) { id ok code missing message } }".to_owned(),
             Operation::SubmitRequests => format!("mutation($items: [SubmitItemInput!]!) {{ submitRequests(items: $items) {{ ok results {{ id ok code missing message }} unreverted requests {{ {f} }} }} }}"),
             Operation::DecideApproval => "mutation($requestId: String!, $proposalRef: String!, $proposalVersion: Int!, $decision: JSON!) { decideApproval(requestId: $requestId, proposalRef: $proposalRef, proposalVersion: $proposalVersion, decision: $decision) }".to_owned(),
@@ -242,8 +242,10 @@ impl Operation {
                 Ok(json!({ "input": draft }))
             }
             Operation::SubmitRequest => {
-                let SubmitArgs { id, version } = parse(self, args)?;
-                Ok(json!({ "id": id, "version": version }))
+                let NamedSubmitArgs { id, version, change } = parse(self, args)?;
+                let mut vars = json!({ "id": id, "version": version });
+                if let Some(change) = change { vars["change"] = change.into(); }
+                Ok(vars)
             }
             Operation::CheckSubmitRequest => {
                 let SubmitArgs { id, version } = parse(self, args)?;
@@ -372,12 +374,23 @@ struct SubmitArgs {
     version: i64,
 }
 
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedSubmitArgs {
+    id: String,
+    version: i64,
+    change: Option<String>,
+}
+
 /// One draft of a batch: the id and the version read last (the list carries it).
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitItemArg {
     id: String,
     version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -450,6 +463,16 @@ struct RegisterConversationArgs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn todo_names_pass_through_single_and_batch_variables() {
+        let one = Operation::prepare("submitRequest", Some(json!({"id":"a", "version":1, "change":"add-a"}))).unwrap();
+        assert_eq!(one.variables["change"], "add-a");
+        assert!(one.document.contains("change: $change"));
+        let batch = Operation::prepare("submitRequests", Some(json!({"items":[{"id":"a", "version":1, "change":"add-a"}]}))).unwrap();
+        assert_eq!(batch.variables["items"][0]["change"], "add-a");
+    }
+
+
     use super::*;
 
     fn prepare(name: &str, args: Value) -> Result<Prepared, ApiError> {

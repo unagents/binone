@@ -29,7 +29,27 @@ const emit = defineEmits<{
 
 const api = useApi();
 const open = ref(true);
-const phase = ref<"checking" | "stopped" | "submitting" | "done">("checking");
+const phase = ref<"naming" | "checking" | "stopped" | "submitting" | "done">("naming");
+const changeNames = reactive<Record<string, string>>(Object.fromEntries(props.items.map((item) => [item.id, ""])));
+const nameError = ref("");
+const loadingNames = ref(true);
+const namesLoaded = ref(false);
+const existingNames = reactive<Record<string, string>>({});
+async function loadChangeNames() {
+  loadingNames.value = true;
+  nameError.value = "";
+  try {
+    const requests = await Promise.all(props.items.map((item) => api.request(item.id)));
+    for (const request of requests) {
+      existingNames[request.id] = request.change ?? "";
+      if (request.change) changeNames[request.id] = request.change;
+    }
+    namesLoaded.value = true;
+  } catch (error) {
+    nameError.value = "change を確認できませんでした。" + (error instanceof Error ? error.message : String(error));
+  } finally { loadingNames.value = false; }
+}
+onMounted(loadChangeNames);
 const current = ref<BatchItem | null>(null);
 const position = ref(0);
 const stopped = ref<StopProblem | null>(null);
@@ -70,10 +90,14 @@ async function reread(items: readonly BatchItem[]): Promise<BatchItem[]> {
   });
 }
 
-onMounted(async () => {
+async function confirmNames() {
+  if (phase.value !== "naming" || !namesLoaded.value || loadingNames.value) return;
+  if (props.items.some((item) => !changeNames[item.id]?.trim())) { nameError.value = "各依頼の change 名を入力してください"; return; }
+  nameError.value = "";
+  phase.value = "checking";
   outcome.value = await runSubmitFlow(props.items, {
     check: (item) => api.checkSubmitRequest(item.id, item.version),
-    submit: (items): Promise<SubmitBatch> => api.submitRequests(items.map(({ id, version }) => ({ id, version }))),
+    submit: (items): Promise<SubmitBatch> => api.submitRequests(items.map(({ id, version }) => ({ id, version, change: changeNames[id]!.trim() }))),
     reread,
     onChecking: (item, index) => {
       current.value = item;
@@ -101,7 +125,7 @@ onMounted(async () => {
   // The answer is on screen first; then the board is read again.
   await nextTick();
   emit("settled");
-});
+}
 
 const refusal = computed(() => (stopped.value?.kind === "refused" ? stopped.value.check : null));
 const failure = computed(() => (stopped.value?.kind === "batch" ? stopped.value.failure : null));
@@ -125,6 +149,15 @@ function openEditor(item: BatchItem) {
     <template #body>
       <div class="flex flex-col gap-4" data-testid="submit-modal">
         <p class="text-xs text-muted">エージェントの点検は未接続のため、サーバーの検証だけ行います。</p>
+
+        <div v-if="phase === 'naming'" class="flex flex-col gap-3">
+          <UFormField v-for="item in items" :key="item.id" :label="titleOf(item) + ' の change 名'">
+            <UInput v-model="changeNames[item.id]" :disabled="loadingNames || !!existingNames[item.id]" placeholder="例: add-request-search" class="w-full" autocomplete="off" :data-testid="'todo-change-' + item.id" />
+          </UFormField>
+          <p v-if="nameError" class="text-sm text-error">{{ nameError }}</p>
+          <UButton v-if="!namesLoaded && !loadingNames" color="neutral" @click="loadChangeNames">読み直す</UButton>
+          <UButton :loading="loadingNames" :disabled="!namesLoaded" data-testid="todo-confirm" @click="confirmNames">todo にする</UButton>
+        </div>
 
         <div v-if="phase === 'checking'" class="flex items-center gap-3" data-testid="submit-running">
           <UIcon name="i-lucide-loader-circle" class="size-5 animate-spin text-primary" />
@@ -166,7 +199,7 @@ function openEditor(item: BatchItem) {
               <li v-for="effect in failure.effects" :key="effect.item.id" :data-testid="`submit-effect-${effect.effect}`">「{{ titleOf(effect.item) }}」: {{ describeEffect(effect.effect) }}</li>
             </ul>
           </template>
-          <p v-if="!failure || failure.nothingChanged" class="text-xs text-muted">この間も、何も変わっていません（全て draft のままです）。直してから「もう一度確かめる」を押すと、最新の内容で最初から確かめます。</p>
+          <p v-if="!failure || failure.nothingChanged" class="text-xs text-muted">全て draft のままです。作成済みの change は残ります。直してから「もう一度確かめる」を押すと、最新の内容で最初から確かめます。</p>
           <p v-else class="text-sm font-medium text-error" data-testid="submit-stuck">次の件は openspec-mcp 側で open のまま戻せませんでした: {{ failure.stuck.map((i) => `「${titleOf(i)}」`).join("") }}。binone の側は全て draft のままです。openspec-mcp の側を確かめてください。</p>
           <div class="flex flex-wrap gap-2">
             <UButton size="sm" data-testid="submit-retry" @click="choose('retry')">もう一度確かめる</UButton>
@@ -185,6 +218,7 @@ function openEditor(item: BatchItem) {
             <p class="text-xs break-words text-muted" data-testid="submit-reason">{{ errorText.detail }}</p>
             <p v-if="outcome.status === 'unknown'" class="text-xs text-muted">自動では送り直しません。盤面を読み直しているので、draft か todo かを見て確かめてください。</p>
             <p v-else class="text-xs text-muted">盤面を読み直しています。変わっていない物は draft のままです。</p>
+            <p class="text-xs text-muted">作成済みの change は残ります。</p>
           </template>
         </div>
       </div>

@@ -30,7 +30,7 @@ export function useApi() {
     settings: () => callApi("settings"),
     agentMcpConfig: () => callApi("agentMcpConfig"),
     saveDraft: (draft: ArgsOf<"saveDraft">) => callApi("saveDraft", draft),
-    submitRequest: (id: string, version: number) => callApi("submitRequest", { id, version }),
+    submitRequest: (id: string, version: number, change?: string) => callApi("submitRequest", { id, version, ...(change === undefined ? {} : { change }) }),
     checkSubmitRequest: (id: string, version: number) => callApi("checkSubmitRequest", { id, version }),
     submitRequests: (items: ArgsOf<"submitRequests">["items"]) => callApi("submitRequests", { items }),
     decideApproval: (args: ArgsOf<"decideApproval">) => callApi("decideApproval", args),

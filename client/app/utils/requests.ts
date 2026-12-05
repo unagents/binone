@@ -206,7 +206,6 @@ export function toDraftInput(form: DraftForm, base: DraftBase | null, versionOve
     };
   }
   const input: DraftInput = { id: base.id, version: versionOverride ?? base.version };
-  if (!saved) input.change = base.change;
   if (form.title.trim() !== "" && (!saved || form.title !== saved.title)) input.title = form.title;
   if (!base.bodyUnreadable && (!saved || form.body !== saved.body)) input.body = form.body;
   if (!saved || form.project !== saved.project) input.project = form.project;

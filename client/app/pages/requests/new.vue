@@ -184,15 +184,29 @@ async function onSave() {
   busy.value = null;
 }
 
-async function onSubmit() {
+const submitOpen = ref(false);
+const submitChange = ref("");
+const submitChangeError = ref<string>();
+function onSubmit() {
   if (busy.value) return;
+  problems.value = submitProblems(form, base.value);
+  if (problems.value.length) return;
+  submitChange.value = base.value?.change ?? "";
+  submitChangeError.value = undefined;
+  submitOpen.value = true;
+}
+
+async function confirmSubmit() {
+  if (busy.value) return;
+  if (!submitChange.value.trim()) { submitChangeError.value = "change 名を入力してください"; return; }
+  submitChangeError.value = undefined;
   problems.value = submitProblems(form, base.value);
   if (problems.value.length) return;
   busy.value = "submit";
   const saved = !base.value || dirty.value ? await save() : { id: base.value.id, version: base.value.version };
   if (saved) {
     try {
-      await navigateTo(requestRoute(await api.submitRequest(saved.id, saved.version)));
+      await navigateTo(requestRoute(await api.submitRequest(saved.id, saved.version, submitChange.value.trim())));
     } catch (e) {
       fail(e);
     }
@@ -357,6 +371,19 @@ async function createProject() {
         </template>
       </ScreenFrame>
     </div>
+    <UModal v-model:open="submitOpen" title="todo にする" :dismissible="!busy" :close="!busy">
+      <template #body>
+        <UFormField label="change 名" :error="submitChangeError" help="例: add-request-search">
+          <UInput v-model="submitChange" :disabled="!!busy || !!base?.change" class="w-full" autocomplete="off" data-testid="todo-change" />
+        </UFormField>
+        <ApiErrorAlert v-if="actionError" :error="actionError" keeps-input />
+        <UAlert v-if="conflict" color="warning" title="依頼が更新されています。キャンセルして読み直してください" />
+      </template>
+      <template #footer>
+        <UButton color="neutral" variant="outline" :disabled="!!busy" @click="submitOpen = false">キャンセル</UButton>
+        <UButton :loading="busy === 'submit'" data-testid="todo-confirm" @click="confirmSubmit">todo にする</UButton>
+      </template>
+    </UModal>
     <RequestsAgentPane title="依頼作成支援エージェント" :chat="chat" :enabled="chatEnabled" @send="onChatSend" @apply-held="onChatApplyHeld" />
   </div>
 </template>
