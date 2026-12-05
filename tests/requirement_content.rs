@@ -2408,6 +2408,7 @@ async fn an_omitted_title_and_body_are_kept_through_graphql_and_mcp() {
 fn an_item_the_tool_does_not_name_is_reported_and_an_unknown_schema_is_not_judged() {
     use binone::openspec::{ToolInfo, ToolSet};
     let tool = |name: &str, inputs: &[&str]| ToolInfo {
+        artifacts: None,
         name: name.into(),
         inputs: inputs.iter().map(|s| s.to_string()).collect(),
     };
@@ -4459,4 +4460,109 @@ INSERT INTO actions(request_id, kind, at_ms) VALUES('old-1','register',5);
     assert_eq!(count("requests"), 2);
     assert_eq!(count("request_content"), 1);
     assert_eq!(count("actions"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn todo_name_links_existing_requirement_in_its_own_store() {
+    let (m, s) = with_mock_21();
+    let r = made(&s, "named", "alpha").await;
+    let todo = s
+        .submit_request_named(&r.id, r.version, Some("add-named"))
+        .await
+        .unwrap();
+    assert_eq!(todo.lane.as_str(), "todo");
+    assert_eq!(todo.change_ref.as_deref(), Some("add-named"));
+    let q = m.requirement(r.id.as_str());
+    assert_eq!(q.store, "alpha");
+    assert_eq!(q.change.as_deref(), Some("add-named"));
+    assert_eq!(q.status, "open");
+    assert_eq!(
+        m.state.lock().unwrap().requirements.len(),
+        1,
+        "new change must attach the original requirement"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_todo_names_attach_each_requirement_before_lane_updates() {
+    let (m, s) = with_mock_21();
+    let a = made(&s, "a", "alpha").await;
+    let b = made(&s, "b", "beta").await;
+    let items = vec![(a.id.clone(), a.version), (b.id.clone(), b.version)];
+    let changes = std::collections::HashMap::from([
+        (a.id.as_str().to_owned(), "add-a".into()),
+        (b.id.as_str().to_owned(), "add-b".into()),
+    ]);
+    let result = s.submit_requests_named(&items, &changes).await.unwrap();
+    assert!(result.ok);
+    assert_eq!(
+        m.requirement(a.id.as_str()).change.as_deref(),
+        Some("add-a")
+    );
+    assert_eq!(
+        m.requirement(b.id.as_str()).change.as_deref(),
+        Some("add-b")
+    );
+    assert_eq!(result.requests[0].change_ref.as_deref(), Some("add-a"));
+    assert!(result.requests.iter().all(|r| r.lane.is(Lane::TODO)));
+    assert_eq!(m.state.lock().unwrap().requirements.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blank_batch_name_changes_nothing() {
+    let (m, s) = with_mock_21();
+    let a = made(&s, "a", "alpha").await;
+    let b = made(&s, "b", "alpha").await;
+    let items = vec![(a.id.clone(), a.version), (b.id.clone(), b.version)];
+    let changes = std::collections::HashMap::from([
+        (a.id.as_str().to_owned(), "add-a".into()),
+        (b.id.as_str().to_owned(), " ".into()),
+    ]);
+    assert!(s.submit_requests_named(&items, &changes).await.is_err());
+    assert!(!m.received.any("change"));
+    assert!(!m.received.any("update"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_second_change_keeps_drafts_and_existing_link_can_be_reused() {
+    let (m, s) = with_mock_21();
+    let a = made(&s, "a", "alpha").await;
+    let b = made(&s, "b", "alpha").await;
+    m.state
+        .lock()
+        .unwrap()
+        .changes
+        .push(("duplicate".into(), "spec-driven".into()));
+    let items = vec![(a.id.clone(), a.version), (b.id.clone(), b.version)];
+    let changes = std::collections::HashMap::from([
+        (a.id.as_str().to_owned(), "add-a".into()),
+        (b.id.as_str().to_owned(), "duplicate".into()),
+    ]);
+    assert!(s.submit_requests_named(&items, &changes).await.is_err());
+    assert_eq!(m.requirement(a.id.as_str()).status, "draft");
+    assert_eq!(m.requirement(b.id.as_str()).status, "draft");
+    assert_eq!(
+        m.requirement(a.id.as_str()).change.as_deref(),
+        Some("add-a")
+    );
+    let items = vec![
+        (
+            a.id.clone(),
+            Version(m.requirement(a.id.as_str()).updated_at),
+        ),
+        (b.id.clone(), b.version),
+    ];
+    let changes = std::collections::HashMap::from([
+        (a.id.as_str().to_owned(), "add-a".into()),
+        (b.id.as_str().to_owned(), "add-b".into()),
+    ]);
+    assert!(s.submit_requests_named(&items, &changes).await.unwrap().ok);
+    assert_eq!(
+        m.received
+            .tags("change")
+            .iter()
+            .filter(|c| c.as_str() == "change:add-a")
+            .count(),
+        1
+    );
 }

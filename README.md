@@ -154,7 +154,7 @@ HTTP interface (no TLS in this build):
 | server version, where content is kept | `serverInfo { version contentBackend contentSupported contentMissingTools contentDetail }` | `server_info` |
 | save a new / edited draft | `saveDraft(input)` | `save_draft` |
 | dry run: may this draft become a todo? | `checkSubmitRequest(id, version)` | `check_submit_request` |
-| draft -> todo | `submitRequest(id, version)` | `submit_request` |
+| draft -> todo | `submitRequest(id, version, change)` | `submit_request` |
 | several drafts -> todos, all or none | `submitRequests(items)` | `submit_requests` |
 | list for the board | `requests(filter)` | `list_requests` |
 | one request | `request(id)`, `requestDetail(id)` | `get_request` |
@@ -248,8 +248,12 @@ D-13 and D-14 are made):
   Changes made to a requirement by other tools are not detected.
 - A lost answer of `create` / `update` is `EXTERNAL_OUTCOME_UNKNOWN` (no request is made, nothing is resent); the
   error carries `attempted`, the content that was to be sent.
-- Making a todo sets `steps: open` and the lane `todo`; it creates no change and writes no change name.
-  A requirement without a change shows `change: null`. `submitRequests` first sends every `update`, and
+- Making a todo sets `steps: open` and the lane `todo`. The optional `change` name (per item in
+  `submitRequests`) creates and links the change to the existing requirement first, using its protocol
+  as the schema. An existing link with that name is reused; a different name is refused. All drafts
+  and names are checked before the first change is created. If a later step fails, created links
+  remain in openspec-mcp; they are not deleted with their requirements. Without a name, an existing
+  link is left unchanged. `submitRequests` then sends every `update`, and
   nothing else is written; if one fails, the ones done (and the failed one if its outcome is unknown)
   are updated back to `draft`, the answer is `ok: false` with per item codes `rolled_back`, `content_update_failed`,
   `rollback_failed`, `not_attempted`, and `unreverted` lists the ids that stayed `open` in openspec-mcp.

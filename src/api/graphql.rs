@@ -270,6 +270,7 @@ pub struct SubmitItemInput {
     pub id: String,
     /// The version read with the request.
     pub version: i64,
+    pub change: Option<String>,
 }
 
 #[derive(InputObject, Default)]
@@ -484,10 +485,11 @@ impl Mutation {
         ctx: &Context<'_>,
         id: String,
         version: i64,
+        change: Option<String>,
     ) -> Result<GqlRequest> {
         let s = svc(ctx)?;
         let r = s
-            .submit_request_routed(&RequestId::new(id), Version(version))
+            .submit_request_named(&RequestId::new(id), Version(version), change.as_deref())
             .await
             .map_err(gql_err)?;
         let (r, reason) = s.as_read(r).await;
@@ -502,12 +504,19 @@ impl Mutation {
         ctx: &Context<'_>,
         items: Vec<SubmitItemInput>,
     ) -> Result<GqlSubmitBatch> {
+        let changes = items
+            .iter()
+            .filter_map(|i| i.change.as_ref().map(|c| (i.id.clone(), c.clone())))
+            .collect();
         let items: Vec<_> = items
             .into_iter()
             .map(|i| (RequestId::new(i.id), Version(i.version)))
             .collect();
         let s = svc(ctx)?;
-        let b = s.submit_requests_routed(&items).await.map_err(gql_err)?;
+        let b = s
+            .submit_requests_named(&items, &changes)
+            .await
+            .map_err(gql_err)?;
         let (b, reasons) = s.as_read_batch(b).await;
         let mut g: GqlSubmitBatch = b.into();
         for (r, reason) in g.requests.iter_mut().zip(reasons) {

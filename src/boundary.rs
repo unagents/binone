@@ -133,6 +133,19 @@ pub trait RequirementClient: Send + Sync {
         id: &str,
         u: &RequirementUpdate,
     ) -> std::result::Result<String, OpenspecError>;
+    /// Attach an existing requirement by creating its change.
+    async fn create_change_for_requirement(
+        &self,
+        _store: &str,
+        _id: &str,
+        _name: &str,
+        _schema: Option<&str>,
+    ) -> std::result::Result<String, OpenspecError> {
+        Err(OpenspecError::NotSupported {
+            missing: "change new with requirement".into(),
+            detail: String::new(),
+        })
+    }
     /// The requirements of `change` in `store`, with their bodies (`show`).
     /// [`OpenspecError::NotSupported`] when openspec-mcp does not offer `show`.
     async fn show_requirements(

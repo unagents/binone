@@ -593,13 +593,23 @@ impl Service {
     /// first, then binone records the lane; a lane change that cannot be
     /// recorded is followed by an attempt to put the status back to `draft`.
     pub async fn submit_request_routed(&self, id: &RequestId, version: Version) -> Result<Request> {
+        self.submit_request_named(id, version, None).await
+    }
+
+    pub async fn submit_request_named(
+        &self,
+        id: &RequestId,
+        version: Version,
+        change: Option<&str>,
+    ) -> Result<Request> {
         self.ensure_connected()?;
         let (mut judged, mut stores) = self.judge_all_routed(&[(id.clone(), version)]).await?;
-        let cur = match judged.remove(0) {
+        let mut cur = match judged.remove(0) {
             Ok(cur) => cur,
             Err(refusal) => return Err(CoreError::SubmitRefused(refusal)),
         };
         let store = stores.remove(0).expect("a requirement that was judged");
+        self.bind_todo_change(&store, &mut cur, change).await?;
         let open = RequirementUpdate {
             status: Some(status_for_lane(Lane::TODO).into()),
             ..Default::default()
@@ -634,6 +644,52 @@ impl Service {
         })
     }
 
+    fn check_todo_change(cur: &Request, change: Option<&str>) -> Result<()> {
+        if let Some(name) = change {
+            if name.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "change 名を入力してください".into(),
+                ));
+            }
+            if let Some(existing) = cur.change_ref.as_deref().filter(|c| !c.is_empty()) {
+                if existing != name.trim() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "既に change {existing} が紐づいています。変更できません"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The association lives only in openspec-mcp; no local state is written.
+    async fn bind_todo_change(
+        &self,
+        store: &str,
+        cur: &mut Request,
+        change: Option<&str>,
+    ) -> Result<()> {
+        Self::check_todo_change(cur, change)?;
+        let Some(name) = change.map(str::trim) else {
+            return Ok(());
+        };
+        if cur.change_ref.as_deref().is_some_and(|c| !c.is_empty()) {
+            return Ok(());
+        }
+        self.boundaries
+            .requirements
+            .create_change_for_requirement(store, cur.id.as_str(), name, cur.protocol.as_deref())
+            .await
+            .map_err(|e| {
+                content_err(
+                    e,
+                    serde_json::json!({"requirement": cur.id.as_str(), "change": name}),
+                )
+            })?;
+        cur.change_ref = Some(name.into());
+        Ok(())
+    }
+
     /// Best effort: `status` of the requirement back to `draft`. `false` = it
     /// could not be done.
     async fn put_back_to_draft(&self, store: &str, id: &str) -> bool {
@@ -664,6 +720,15 @@ impl Service {
         &self,
         items: &[(RequestId, Version)],
     ) -> Result<SubmitBatch> {
+        self.submit_requests_named(items, &std::collections::HashMap::new())
+            .await
+    }
+
+    pub async fn submit_requests_named(
+        &self,
+        items: &[(RequestId, Version)],
+        changes: &std::collections::HashMap<String, String>,
+    ) -> Result<SubmitBatch> {
         self.ensure_connected()?;
         if items.is_empty() {
             return Err(CoreError::InvalidInput("items must not be empty".into()));
@@ -678,9 +743,19 @@ impl Service {
         }
         // Every item is checked against its store's `list` before the first
         // one is sent.
-        let (judged, stores) = self.judge_all_routed(items).await?;
+        let (mut judged, stores) = self.judge_all_routed(items).await?;
         if judged.iter().any(|j| j.is_err()) {
             return Ok(SubmitBatch::refused(items, judged));
+        }
+        for cur in &judged {
+            let cur = cur.as_ref().expect("checked above");
+            Self::check_todo_change(cur, changes.get(cur.id.as_str()).map(String::as_str))?;
+        }
+        for (cur, store) in judged.iter_mut().zip(&stores) {
+            let cur = cur.as_mut().expect("checked above");
+            let name = changes.get(cur.id.as_str()).map(String::as_str);
+            self.bind_todo_change(store.as_deref().expect("checked above"), cur, name)
+                .await?;
         }
         let open = RequirementUpdate {
             status: Some(STATUS_OPEN.into()),

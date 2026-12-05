@@ -212,6 +212,8 @@ pub const NEW_FORM_TOOLS: [&str; 3] = ["create", "change", "update"];
 pub struct ToolInfo {
     pub name: String,
     pub inputs: Vec<String>,
+    /// Allowed artifact selectors, when the endpoint declares an enum.
+    pub artifacts: Option<Vec<String>>,
 }
 
 /// How the offered `list` takes its input.
@@ -281,6 +283,19 @@ impl ToolSet {
                 .into_iter()
                 .map(|t| ToolInfo {
                     name: t.name.to_string(),
+                    artifacts: t
+                        .input_schema
+                        .get("properties")
+                        .and_then(|p| p.get("artifact"))
+                        .and_then(|a| a.get("enum"))
+                        .and_then(Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        }),
                     inputs: t
                         .input_schema
                         .get("properties")
@@ -875,6 +890,29 @@ impl OpenSpecRemote {
     ) -> std::result::Result<Vec<ChangeSummary>, OpenspecError> {
         let (peer, id, set) = self.session().await?;
         let form = require_list(&set)?;
+        if set
+            .get("list")
+            .and_then(|t| t.artifacts.as_ref())
+            .is_some_and(|a| !a.iter().any(|v| v == "changes"))
+        {
+            if filter.is_some() {
+                return Err(not_supported(
+                    "change-list filter (list only accepts requirements)",
+                    &set,
+                ));
+            }
+            let names: std::collections::BTreeSet<_> = self
+                .list_requirements(None)
+                .await?
+                .into_iter()
+                .filter_map(|r| r.change)
+                .filter(|c| !c.is_empty())
+                .collect();
+            return Ok(names
+                .into_iter()
+                .map(|name| ChangeSummary { name })
+                .collect());
+        }
         let out = if form == ListForm::Legacy {
             if filter.is_some() {
                 return Err(not_supported(
@@ -947,6 +985,14 @@ impl OpenSpecRemote {
     /// `change` with `operation: "new"`: create a change. Returns the change
     /// name.
     pub async fn create_change(&self, c: &NewChange) -> std::result::Result<String, OpenspecError> {
+        self.create_change_in(&self.cfg.store, c).await
+    }
+
+    pub async fn create_change_in(
+        &self,
+        store: &str,
+        c: &NewChange,
+    ) -> std::result::Result<String, OpenspecError> {
         if c.goal.is_some() == c.requirement.is_some() {
             // Nothing is sent.
             return Err(OpenspecError::ToolFailed(
@@ -960,7 +1006,7 @@ impl OpenSpecRemote {
         put(&mut a, "goal", &c.goal);
         put(&mut a, "requirement", &c.requirement);
         put(&mut a, "schema", &c.schema);
-        self.state_call_in(&self.cfg.store, "change", a).await
+        self.state_call_in(store, "change", a).await
     }
 
     /// `update` of a requirement: only the items that are `Some` are sent.
@@ -1466,6 +1512,24 @@ impl crate::boundary::RequirementClient for OpenSpecRemote {
         r: &NewRequirement,
     ) -> std::result::Result<String, OpenspecError> {
         self.create_requirement_in(store, r).await
+    }
+    async fn create_change_for_requirement(
+        &self,
+        store: &str,
+        id: &str,
+        name: &str,
+        schema: Option<&str>,
+    ) -> std::result::Result<String, OpenspecError> {
+        self.create_change_in(
+            store,
+            &NewChange {
+                name: name.into(),
+                requirement: Some(id.into()),
+                schema: schema.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
     }
     async fn update(
         &self,

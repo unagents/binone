@@ -104,10 +104,18 @@ pub struct IdVersionArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitNamedArgs {
+    pub id: String,
+    pub version: i64,
+    pub change: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SubmitItemArgs {
     pub id: String,
     /// The version read with the request.
     pub version: i64,
+    pub change: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -239,11 +247,15 @@ impl BinoneMcp {
     )]
     async fn submit_request(
         &self,
-        Parameters(a): Parameters<IdVersionArgs>,
+        Parameters(a): Parameters<SubmitNamedArgs>,
     ) -> Result<String, String> {
         let r = self
             .svc
-            .submit_request_routed(&RequestId::new(a.id), Version(a.version))
+            .submit_request_named(
+                &RequestId::new(a.id),
+                Version(a.version),
+                a.change.as_deref(),
+            )
             .await
             .map_err(fail)?;
         ok(&self.svc.as_read(r).await.0)
@@ -270,6 +282,11 @@ impl BinoneMcp {
         &self,
         Parameters(a): Parameters<SubmitManyArgs>,
     ) -> Result<String, String> {
+        let changes = a
+            .items
+            .iter()
+            .filter_map(|i| i.change.as_ref().map(|c| (i.id.clone(), c.clone())))
+            .collect();
         let items: Vec<_> = a
             .items
             .into_iter()
@@ -277,7 +294,7 @@ impl BinoneMcp {
             .collect();
         let b = self
             .svc
-            .submit_requests_routed(&items)
+            .submit_requests_named(&items, &changes)
             .await
             .map_err(fail)?;
         ok(&self.svc.as_read_batch(b).await.0)
