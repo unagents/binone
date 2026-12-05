@@ -95,6 +95,7 @@ Environment variables of the live test:
 | `BINONE_LIVE_OPENSPEC_ENDPOINT` | Streamable HTTP endpoint (required) |
 | `BINONE_LIVE_OPENSPEC_STORE` | store id passed to every call (default: `default`) |
 | `BINONE_LIVE_OPENSPEC_ALLOW_NEW` | `1` runs the create / update check (`new` on a 1.0.0 endpoint) and, on the newer form, the `status` and frontmatter checks of a change it creates |
+| `BINONE_LIVE_OPENSPEC_STATUS_REQUIREMENT` | the id of the requirement of that change; `status` (openspec-mcp 8.0.0) is asked with it. Both must be set for the check (else `NOT RUN`) |
 | `BINONE_LIVE_OPENSPEC_STATUS_CHANGE` | a change with a proposal.md; the read-only check asks its `status` and expects `done` for `proposal` (unset: `NOT RUN`) |
 
 Arguments binone sends to the 1.0.0 form (every tool takes `{store, args}`; `args` is what follows the CLI command):

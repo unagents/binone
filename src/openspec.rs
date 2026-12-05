@@ -700,6 +700,10 @@ pub fn status_args(change: &str) -> [&str; 3] {
     ["--change", change, "--json"]
 }
 
+/// Arguments of `status` as sent (openspec-mcp 8.0.0): the change comes from
+/// the `requirement` item, so only `--json` is given.
+pub const STATUS_ARGS: [&str; 1] = ["--json"];
+
 fn head(text: &str) -> String {
     let t: String = text.chars().take(120).collect();
     if t.len() < text.len() {
@@ -809,18 +813,20 @@ impl OpenSpecRemote {
         self.call("status", args).await
     }
 
-    /// `status` of one change of the store `store`, read into binone's type:
-    /// `{store, args: ["--change", <name>, "--json"]}`. Like `show`, it is not
+    /// `status` of the change of the requirement `requirement` in the store
+    /// `store`, read into binone's type (openspec-mcp 8.0.0):
+    /// `{store, requirement, args: ["--json"]}`. Like `show`, it is not
     /// sent when the endpoint offers no `status` (or one whose input lacks an
     /// item this sends): [`OpenspecError::NotSupported`]. An answer that does
     /// not fit [`ChangeStatus`] is [`OpenspecError::BadAnswer`].
     pub async fn status_of_change(
         &self,
         store: &str,
-        change: &str,
+        requirement: &str,
     ) -> std::result::Result<ChangeStatus, OpenspecError> {
         let mut a = Args::new();
-        a.insert("args".into(), json!(status_args(change)));
+        a.insert("requirement".into(), requirement.into());
+        a.insert("args".into(), json!(STATUS_ARGS));
         let text = self.read_call_in(store, "status", a).await?;
         parse_change_status(&text).map_err(|detail| OpenspecError::BadAnswer {
             tool: "status",
@@ -1404,9 +1410,9 @@ impl OpenSpecClient for OpenSpecRemote {
     async fn change_status(
         &self,
         store: &str,
-        change: &str,
+        requirement: &str,
     ) -> std::result::Result<ChangeStatus, OpenspecError> {
-        self.status_of_change(store, change).await
+        self.status_of_change(store, requirement).await
     }
     async fn document_text(
         &self,

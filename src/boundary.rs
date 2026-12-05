@@ -85,7 +85,7 @@ pub trait OpenSpecClient: Send + Sync {
     async fn change_status(
         &self,
         store: &str,
-        change: &str,
+        requirement: &str,
     ) -> std::result::Result<ChangeStatus, OpenspecError>;
 
     /// The text of the one document the change `change` has of the artifact

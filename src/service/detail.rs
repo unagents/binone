@@ -55,7 +55,8 @@ impl Service {
                 MissingReason::Unavailable,
                 UNLISTABLE_DETAIL.into(),
             )),
-            ChangeOf::Known { store, change } => match self.artifacts_of(&store, &change).await {
+            ChangeOf::Known { store, change } => match self.artifacts_of(&store, &change, id).await
+            {
                 Ok(v) => detail.artifacts = v,
                 Err(row) => detail.missing_sources.push(row),
             },
@@ -130,11 +131,12 @@ impl Service {
         &self,
         store: &str,
         change: &str,
+        id: &RequestId,
     ) -> std::result::Result<Vec<ArtifactState>, MissingSource> {
         let status = self
             .boundaries
             .openspec
-            .change_status(store, change)
+            .change_status(store, id.as_str())
             .await
             .map_err(status_row)?;
         let Some(found) = status

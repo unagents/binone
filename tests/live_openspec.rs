@@ -11,6 +11,8 @@
 //!   `status は未確認`. When the endpoint offers the newer form of `list`
 //!   (input `artifact`), the requirement list (read only, no body) is read
 //!   too; when it does not, one line says that check was NOT RUN. With
+//!   `BINONE_LIVE_OPENSPEC_STATUS_REQUIREMENT=<requirement id>` (with it, `status`
+//!   is asked for that requirement; 8.0.0 takes the requirement, not the change) and
 //!   `BINONE_LIVE_OPENSPEC_STATUS_CHANGE=<change>` (a change that has a
 //!   proposal.md) it also checks that `status` of that change says `done` for
 //!   `proposal`; without it, one line says that check was NOT RUN.
@@ -51,6 +53,7 @@ const ENDPOINT_VAR: &str = "BINONE_LIVE_OPENSPEC_ENDPOINT";
 const ALLOW_NEW_VAR: &str = "BINONE_LIVE_OPENSPEC_ALLOW_NEW";
 /// A change whose `status` must say `done` for the artifact [`CHECKED_ARTIFACT`].
 const STATUS_CHANGE_VAR: &str = "BINONE_LIVE_OPENSPEC_STATUS_CHANGE";
+const STATUS_REQUIREMENT_VAR: &str = "BINONE_LIVE_OPENSPEC_STATUS_REQUIREMENT";
 /// The artifact the `status` and frontmatter checks look at.
 const CHECKED_ARTIFACT: &str = "proposal";
 
@@ -143,16 +146,26 @@ async fn live_openspec_read_only() {
 
     // requirement list: only when the endpoint offers the newer form of `list`
     let tools = r.tool_set().await.expect("tool list");
+    // (change, requirement id) of a requirement that has a change: `status` (8.0.0) takes the requirement
+    let mut with_change: Option<(String, String)> = None;
     if tools.list_form() == Some(ListForm::Artifact) {
         match r.list_requirements(None).await {
-            Ok(reqs) => println!(
-                "requirement list: {} requirement(s) read: [{}]",
-                reqs.len(),
-                reqs.iter()
-                    .map(|q| format!("{}:{}", q.id, q.state()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Ok(reqs) => {
+                with_change = reqs.iter().find_map(|q| {
+                    q.change
+                        .clone()
+                        .filter(|c| !c.is_empty())
+                        .map(|c| (c, q.id.clone()))
+                });
+                println!(
+                    "requirement list: {} requirement(s) read: [{}]",
+                    reqs.len(),
+                    reqs.iter()
+                        .map(|q| format!("{}:{}", q.id, q.state()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
             Err(OpenspecError::BadAnswer { tool, detail }) => {
                 problems.push(format!("tool `{tool}` (requirement): {detail}"))
             }
@@ -165,11 +178,13 @@ async fn live_openspec_read_only() {
     }
 
     let mut status_checked = false;
-    match names.first() {
-        None => println!("status: skipped (list returned 0 changes, nothing to ask about)"),
-        Some(first) => {
-            let args = ["--change", *first, "--json"];
-            match r.status_of_change(&store_name(), first).await {
+    match &with_change {
+        None => println!(
+            "status: skipped (no requirement of the store has a change, nothing to ask about)"
+        ),
+        Some((first, requirement)) => {
+            let args = ["--json"];
+            match r.status_of_change(&store_name(), requirement).await {
                 Ok(s) => {
                     status_checked = true;
                     println!(
@@ -194,10 +209,13 @@ async fn live_openspec_read_only() {
     }
 
     // `status` of a change known to have a proposal.md: the file is there, so `done`
-    match std::env::var(STATUS_CHANGE_VAR) {
-        Ok(change) if !change.is_empty() => {
+    match (
+        std::env::var(STATUS_CHANGE_VAR),
+        std::env::var(STATUS_REQUIREMENT_VAR),
+    ) {
+        (Ok(change), Ok(requirement)) if !change.is_empty() && !requirement.is_empty() => {
             let s = r
-                .status_of_change(&store_name(), &change)
+                .status_of_change(&store_name(), &requirement)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("tool `status` of `{change}` ({STATUS_CHANGE_VAR}): the call failed: {e}")
@@ -496,7 +514,7 @@ async fn written_document(r: &OpenSpecRemote, name: &str) {
     );
 
     let s = r
-        .status_of_change(&store, name)
+        .status_of_change(&store, &requirement)
         .await
         .unwrap_or_else(|e| panic!("tool `status` of `{name}`: {e}"));
     let state = state_of(&s, CHECKED_ARTIFACT);
@@ -548,6 +566,7 @@ async fn legacy_new(r: &OpenSpecRemote, name: &str) {
     );
 
     // status on the change just made, read into binone's type
+    // (the 1.0.0 form takes the change's name; it has no requirements)
     let args = ["--change", name, "--json"];
     let s = r
         .status_of_change(&store_name(), name)

@@ -37,6 +37,21 @@ pub struct CallArgs {
     pub store: String,
     /// CLI arguments after the command, one item per argument.
     pub args: Option<Vec<String>>,
+    /// Only `status` of 8.0.0 takes it; the older forms ignore it. The legacy
+    /// mocks (no requirements) read it as the change's name.
+    pub requirement: Option<String>,
+}
+
+/// Input of `status` (openspec-mcp 8.0.0): `store` and `requirement` are
+/// required (a missing one is refused as an argument error, -32602, before
+/// the tool runs); `args` is optional.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct StatusArgs {
+    #[schemars(length(min = 1))]
+    pub store: String,
+    /// The requirement (UUID) whose change is read.
+    pub requirement: String,
+    pub args: Option<Vec<String>>,
 }
 
 /// The CLI's failure text for a positional argument `status` does not take.
@@ -186,15 +201,12 @@ impl Mock {
     #[tool(description = "status")]
     async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
         let names = self.changes.lock().unwrap().clone();
-        status_result(
-            &names,
-            &[],
-            &[],
-            &[],
-            &self.received,
-            a.args.unwrap_or_default(),
-        )
-        .await
+        let mut args = a.args.unwrap_or_default();
+        if let Some(r) = a.requirement {
+            args.insert(0, r);
+            args.insert(0, "--change".into());
+        }
+        status_result(&names, &[], &[], &[], &self.received, args).await
     }
 }
 
@@ -510,6 +522,8 @@ pub struct StateV2 {
     pub status_words: Vec<(String, String)>,
     /// The `store` of every `status` received, in order.
     pub status_stores: Vec<String>,
+    /// The `requirement` of every `status` received, in order.
+    pub status_requirements: Vec<String>,
     /// `(store, artifact)` of every `show` by change received, in order.
     pub shows: Vec<(String, String)>,
     /// `show` is received and never answered.
@@ -1241,10 +1255,16 @@ impl MockV2 {
     /// As the real one: an artifact whose document the called store has is
     /// `done` (the file is there), else `ready`.
     #[tool(description = "status")]
-    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
-        let (names, written, omit, words, refused, unreadable) = {
+    async fn status(&self, Parameters(a): Parameters<StatusArgs>) -> CallToolResult {
+        let (names, written, omit, words, refused, unreadable, change) = {
             let mut st = self.state.lock().unwrap();
             st.status_stores.push(a.store.clone());
+            st.status_requirements.push(a.requirement.clone());
+            let change = st
+                .requirements
+                .iter()
+                .find(|r| r.id == a.requirement)
+                .and_then(|r| r.change.clone());
             let names: Vec<String> = st.changes.iter().map(|(n, _)| n.clone()).collect();
             let written: Vec<(String, String)> = st
                 .docs
@@ -1259,17 +1279,18 @@ impl MockV2 {
                 st.status_words.clone(),
                 st.status_refused,
                 st.status_unreadable,
+                change,
             )
         };
-        let answer = status_result(
-            &names,
-            &written,
-            &omit,
-            &words,
-            &self.received,
-            a.args.unwrap_or_default(),
-        )
-        .await;
+        let Some(change) = change else {
+            return failed(format!(
+                "requirement {:?} not found or has no change",
+                a.requirement
+            ));
+        };
+        let mut args = vec!["--change".to_string(), change];
+        args.extend(a.args.unwrap_or_else(|| vec!["--json".into()]));
+        let answer = status_result(&names, &written, &omit, &words, &self.received, args).await;
         if refused {
             failed(STATUS_REFUSED.to_string())
         } else if unreadable {
@@ -1483,7 +1504,7 @@ impl MockFlat {
     }
 
     #[tool(description = "status")]
-    async fn status(&self, Parameters(a): Parameters<CallArgs>) -> CallToolResult {
+    async fn status(&self, Parameters(a): Parameters<StatusArgs>) -> CallToolResult {
         status_result(
             &[],
             &[],

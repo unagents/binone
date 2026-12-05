@@ -222,6 +222,19 @@ fn text(r: Result<ToolOutput, OpenspecError>) -> String {
     r.unwrap_or_else(|e| panic!("{e}")).text
 }
 
+/// The id of the requirement the mock keeps for the change `change`.
+fn requirement_of(srv: &Server, change: &str) -> String {
+    srv.state
+        .lock()
+        .unwrap()
+        .requirements
+        .iter()
+        .find(|r| r.change.as_deref() == Some(change))
+        .unwrap_or_else(|| panic!("no requirement has the change {change:?}"))
+        .id
+        .clone()
+}
+
 fn assert_unavailable(e: CoreError) {
     match e {
         CoreError::ExternalUnavailable {
@@ -1874,9 +1887,10 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
     })
     .await
     .unwrap();
+    let rid = requirement_of(&srv, "c1");
     // no document yet: ready
     assert_eq!(
-        status_word(&here.status_of_change("here", "c1").await.unwrap(), KIND).as_deref(),
+        status_word(&here.status_of_change("here", &rid).await.unwrap(), KIND).as_deref(),
         Some("ready")
     );
     let requirement = srv
@@ -1900,12 +1914,12 @@ async fn r_v2_status_says_done_only_when_the_called_store_has_the_document() {
     .unwrap();
     // the document is there: done
     assert_eq!(
-        status_word(&here.status_of_change("here", "c1").await.unwrap(), KIND).as_deref(),
+        status_word(&here.status_of_change("here", &rid).await.unwrap(), KIND).as_deref(),
         Some("done")
     );
     // the same change asked in a store that has no such document: not done
     assert_eq!(
-        status_word(&other.status_of_change("other", "c1").await.unwrap(), KIND).as_deref(),
+        status_word(&other.status_of_change("other", &rid).await.unwrap(), KIND).as_deref(),
         Some("ready")
     );
 }
@@ -1971,7 +1985,6 @@ impl RawClient {
 async fn s_v2_status_failures_can_be_switched_on() {
     use serde_json::json;
     const KIND: &str = "proposal";
-    let ask = json!({"store":"s","args":["--change","c1","--json"]});
     let srv = Server::start_form(0, Form::V2);
     let raw = RawClient::connect(&srv.url()).await;
     let (e, _) = raw
@@ -1981,6 +1994,7 @@ async fn s_v2_status_failures_can_be_switched_on() {
         )
         .await;
     assert!(!e);
+    let ask = json!({"store":"s","requirement":requirement_of(&srv,"c1"),"args":["--json"]});
     // nothing switched: the usual answer, with the artifact in it
     let (e, usual) = raw.call("status", ask.clone()).await;
     assert!(!e, "{usual}");
@@ -2027,6 +2041,21 @@ async fn s_v2_status_failures_can_be_switched_on() {
     );
 }
 
+/// 8.0.0: `status` without `requirement` is refused (the
+/// tool does not run), so a caller that does not send it never gets an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn u_status_without_requirement_is_an_argument_error() {
+    let srv = Server::start_form(0, Form::V2);
+    let raw = RawClient::connect(&srv.url()).await;
+    // (the real one answers a protocol error -32602; the mock's input check
+    // answers the same refusal as an error result)
+    let (is_error, t) = raw
+        .call("status", serde_json::json!({"store":"s","args":["--json"]}))
+        .await;
+    assert!(is_error && t.contains("requirement"), "{t}");
+    assert!(!srv.received.any("status"));
+}
+
 /// The `status` of one change is read in the store it is given, and is
 /// checked before it is sent, like `show`.
 #[tokio::test(flavor = "multi_thread")]
@@ -2040,10 +2069,11 @@ async fn t_status_is_read_in_the_given_store_and_its_failures_are_told_apart() {
     })
     .await
     .unwrap();
+    let rid = requirement_of(&srv, "c1");
     // the store given is the store sent (not the one of the configuration)
-    let st = r.status_of_change("elsewhere", "c1").await.unwrap();
+    let st = r.status_of_change("elsewhere", &rid).await.unwrap();
     assert_eq!(st.change_name, "c1");
-    r.status_of_change(STORE, "c1").await.unwrap();
+    r.status_of_change(STORE, &rid).await.unwrap();
     assert_eq!(
         srv.state.lock().unwrap().status_stores,
         ["elsewhere", STORE]
@@ -2052,14 +2082,14 @@ async fn t_status_is_read_in_the_given_store_and_its_failures_are_told_apart() {
     // refused: the other side's failure, with its text
     srv.state.lock().unwrap().status_refused = true;
     assert_eq!(
-        tool_failed(r.status_of_change(STORE, "c1").await.unwrap_err()),
+        tool_failed(r.status_of_change(STORE, &rid).await.unwrap_err()),
         mock_openspec::STATUS_REFUSED
     );
     srv.state.lock().unwrap().status_refused = false;
 
     // an answer that cannot be read: not "unknown", not "unavailable"
     srv.state.lock().unwrap().status_unreadable = true;
-    match r.status_of_change(STORE, "c1").await.unwrap_err() {
+    match r.status_of_change(STORE, &rid).await.unwrap_err() {
         e @ OpenspecError::BadAnswer { tool: "status", .. } => {
             assert_eq!(e.kind(), "external_bad_answer")
         }
@@ -2073,7 +2103,7 @@ async fn t_status_is_read_in_the_given_store_and_its_failures_are_told_apart() {
     initial.hide_status = true;
     let hidden = Server::start_with(0, Form::V2, initial);
     let r = OpenSpecRemote::new(cfg(&hidden.url()));
-    let m = not_supported_text(r.status_of_change(STORE, "c1").await.unwrap_err());
+    let m = not_supported_text(r.status_of_change(STORE, &rid).await.unwrap_err());
     assert!(m.contains("tool `status`"), "{m}");
     assert!(hidden.calls().is_empty(), "{:?}", hidden.calls());
     assert!(!hidden.received.any("status"));

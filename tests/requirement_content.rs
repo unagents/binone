@@ -3212,6 +3212,11 @@ async fn the_detail_says_the_document_is_there_only_when_status_says_done() {
     );
     // only the reported artifact is listed (status also has `design`)
     assert_eq!(d.artifacts.len(), 1);
+    // 8.0.0: `status` is sent the request's requirement (its id) each time
+    assert_eq!(
+        m.state.lock().unwrap().status_requirements,
+        vec![id.to_string(), id.to_string()]
+    );
     // a document in another store does not count
     let other = made_in_change(&m, &s, "other", "add-other").await;
     put_document(&m, "default", "add-other", "## Why\n");
@@ -3361,7 +3366,7 @@ async fn a_change_openspec_mcp_does_not_have_gives_its_refusal_as_it_is() {
     let (reason, detail) = the_one_row(&d);
     assert_eq!(reason, "unreadable");
     let remote = binone::openspec::from_config(&config_for(Some(&m.url))).unwrap();
-    let refusal = match remote.status_of_change("alpha", "no-such-change").await {
+    let refusal = match remote.status_of_change("alpha", id.as_str()).await {
         Err(binone::openspec::OpenspecError::ToolFailed(t)) => t,
         other => panic!("{other:?}"),
     };
