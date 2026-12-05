@@ -125,7 +125,7 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
   ];
 
   function laneRow(r: Request): RequestLaneRow {
-    return { id: r.id, version: r.version, title: r.title, lane: r.lane, updatedMs: r.updatedMs, change: r.change };
+    return { id: r.id, version: r.version, title: r.title, project: r.project, lane: r.lane, updatedMs: r.updatedMs, change: r.change };
   }
 
   function summary(r: Request): RequestSummary {

@@ -11,7 +11,7 @@ export interface LaneSources {
 
 /** A row of `requests` as a row of the list of lanes (that list has no change for it: `null`). */
 export function laneRowOfSummary(row: RequestSummary): RequestLaneRow {
-  return { id: row.id, version: row.version, title: row.title, lane: row.lane, updatedMs: row.updatedMs, change: null };
+  return { id: row.id, version: row.version, title: row.title, project: row.project, lane: row.lane, updatedMs: row.updatedMs, change: null };
 }
 
 export async function readLaneRows(api: LaneSources): Promise<RequestLaneRow[]> {

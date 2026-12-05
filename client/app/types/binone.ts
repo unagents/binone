@@ -78,9 +78,11 @@ export interface RequestSummary {
   updatedMs: number;
 }
 
-/** A row of the list of lanes (`requestLanes`): no managed item (project, kind, tags, protocol), no body. */
+/** A row of requestLanes: project names come from list.store; no kind, tags, protocol or body. */
 export interface RequestLaneRow {
   id: string;
+  /** Store names from openspec-mcp list, displayed as project names. */
+  project: string;
   version: number;
   title: string | null;
   lane: LaneName;

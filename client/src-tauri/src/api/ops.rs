@@ -179,7 +179,7 @@ impl Operation {
         match self {
             Operation::ServerInfo => "query { serverInfo { version contentBackend contentSupported contentMissingTools contentDetail } }".to_owned(),
             Operation::Requests => "query($filter: RequestFilter) { requests(filter: $filter) { id version title project kind tags lane currentStep updatedMs } }".to_owned(),
-            Operation::RequestLanes => "query { requestLanes { id version title lane updatedMs change } }".to_owned(),
+            Operation::RequestLanes => "query { requestLanes { id version title project lane updatedMs change } }".to_owned(),
             Operation::Request => format!("query($id: String!) {{ request(id: $id) {{ {f} }} }}"),
             Operation::RequestDetail => "query($id: String!) { requestDetail(id: $id) }".to_owned(),
             Operation::Artifact => "query($requestId: String!, $artifactRef: String!) { artifact(requestId: $requestId, artifactRef: $artifactRef) }".to_owned(),

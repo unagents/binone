@@ -186,7 +186,7 @@ describe("the sample server", () => {
 });
 
 describe("the rows of the request list", () => {
-  const row = { id: "a", version: 1, title: "t", lane: "todo", updatedMs: 5, change: "c" };
+  const row = { id: "a", version: 1, title: "t", project: "p", lane: "todo", updatedMs: 5, change: "c" };
   const summary = { id: "b", version: 2, title: "u", project: "p", kind: "k", tags: ["x"], lane: "draft", currentStep: null, updatedMs: 6 };
   it("come from requestLanes when the server knows it", async () => {
     let asked = 0;
@@ -199,7 +199,7 @@ describe("the rows of the request list", () => {
       requestLanes: async () => { throw { kind: "unsupported", detail: 'Unknown field "requestLanes"' }; },
       requests: async () => [summary],
     });
-    expect(rows).toEqual([{ id: "b", version: 2, title: "u", lane: "draft", updatedMs: 6, change: null }]);
+    expect(rows).toEqual([{ id: "b", version: 2, title: "u", project: "p", lane: "draft", updatedMs: 6, change: null }]);
   });
   it("fail as they are for any other failure, without asking requests", async () => {
     let asked = 0;
@@ -212,7 +212,7 @@ describe("the rows of the request list", () => {
     const lanes = (await server("api_call", { op: "requestLanes", args: null })) as Record<string, unknown>[];
     const listed = (await server("api_call", { op: "requests", args: {} })) as { id: string; lane: string }[];
     expect(lanes.length).toBe(listed.length);
-    for (const r of lanes) expect(Object.keys(r).sort()).toEqual(["change", "id", "lane", "title", "updatedMs", "version"]);
+    for (const r of lanes) expect(Object.keys(r).sort()).toEqual(["change", "id", "lane", "project", "title", "updatedMs", "version"]);
     expect(Object.fromEntries(lanes.map((r) => [r.id, r.lane]))).toEqual(Object.fromEntries(listed.map((r) => [r.id, r.lane])));
   });
 });

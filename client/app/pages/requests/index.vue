@@ -6,7 +6,7 @@ import type { RequestLaneRow } from "~/types/binone";
 
 const api = useApi();
 
-// The rows come from `requestLanes` (no managed item: no project, kind or tags here); from an older server by
+// The rows come from `requestLanes` (no managed item: no kind or tags here; project comes from list.store); from an older server by
 // `requests`. The lanes' labels come from the settings; when they cannot be read the lane names are shown.
 const { data, error, loading, reload } = useScreenData(async () => {
   const [rows, lanes] = await Promise.all([
@@ -39,6 +39,7 @@ function open(row: RequestLaneRow) {
             <thead class="border-b border-default text-xs text-muted">
               <tr>
                 <th class="px-4 py-2 font-medium">依頼</th>
+                <th class="px-3 py-2 font-medium">プロジェクト</th>
                 <th class="px-3 py-2 font-medium">状態</th>
                 <th class="px-3 py-2 font-medium">change</th>
                 <th class="px-3 py-2 font-medium">更新</th>
@@ -57,12 +58,13 @@ function open(row: RequestLaneRow) {
                 <td class="max-w-xs px-4 py-2.5">
                   <span class="block truncate text-highlighted">{{ row.title || "（無題）" }}</span>
                 </td>
+                <td class="px-3 py-2.5 text-default" data-testid="request-project">{{ row.project || "—" }}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap"><RequestsLaneBadge :lane="row.lane" :lanes="data.lanes" /></td>
                 <td class="px-3 py-2.5 whitespace-nowrap text-default">{{ row.change || "—" }}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap text-xs text-muted" :title="formatDateTime(row.updatedMs)">{{ relativeTime(row.updatedMs, now) }}</td>
               </tr>
               <tr v-if="data.rows.length === 0">
-                <td colspan="4" class="px-4 py-6 text-center text-muted" data-testid="requests-empty">依頼はまだありません。</td>
+                <td colspan="5" class="px-4 py-6 text-center text-muted" data-testid="requests-empty">依頼はまだありません。</td>
               </tr>
             </tbody>
           </table>
