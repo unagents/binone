@@ -6,11 +6,12 @@ import type { RequestLaneRow } from "~/types/binone";
 
 const api = useApi();
 
-// The rows come from `requestLanes` (no managed item: no kind or tags here; project comes from list.store); from an older server by
-// `requests`. The lanes' labels come from the settings; when they cannot be read the lane names are shown.
+// requestLanes uses list.status and list.store without fetching bodies.
+// Unsupported servers surface an error instead of falling back to body reads.
+// When settings cannot be read, the lane names are shown.
 const { data, error, loading, reload } = useScreenData(async () => {
   const [rows, lanes] = await Promise.all([
-    readLaneRows({ requestLanes: () => api.requestLanes(), requests: () => api.requests({}) }),
+    readLaneRows({ requestLanes: () => api.requestLanes() }),
     api.settings().then((v) => v.settings.lanes).catch(() => null),
   ]);
   return { rows, lanes };

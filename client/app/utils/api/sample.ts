@@ -129,7 +129,7 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
   }
 
   function summary(r: Request): RequestSummary {
-    return { id: r.id, version: r.version, title: r.title, project: r.project, kind: r.kind, tags: r.tags, lane: r.lane, currentStep: r.lane === "doing" ? "実装" : null, updatedMs: r.updatedMs };
+    return { id: r.id, version: r.version, title: r.title, project: r.project, kind: r.kind, tags: r.tags, lane: r.lane, currentStep: r.lane === "doing" ? "実装" : null, updatedMs: r.updatedMs, change: r.change };
   }
 
   function find(id: string): Request {

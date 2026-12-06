@@ -24,7 +24,7 @@ import {
 const lanes: LaneDef[] = ["draft", "todo", "prepare", "doing", "done", "archive"].map((name) => ({ name, label: null }));
 
 function card(id: string, over: Partial<RequestSummary> = {}): RequestSummary {
-  return { id, version: 1, title: id, project: "binone", kind: "task", tags: [], lane: "draft", currentStep: null, updatedMs: 1000, ...over };
+  return { id, version: 1, title: id, project: "binone", kind: "task", tags: [], lane: "draft", currentStep: null, updatedMs: 1000, change: null, ...over };
 }
 
 const items = [

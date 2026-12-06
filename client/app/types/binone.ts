@@ -76,6 +76,7 @@ export interface RequestSummary {
   lane: LaneName;
   currentStep: string | null;
   updatedMs: number;
+  change: string | null;
 }
 
 /** A row of requestLanes: project names come from list.store; no kind, tags, protocol or body. */

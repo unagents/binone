@@ -187,19 +187,21 @@ describe("the sample server", () => {
 
 describe("the rows of the request list", () => {
   const row = { id: "a", version: 1, title: "t", project: "p", lane: "todo", updatedMs: 5, change: "c" };
-  const summary = { id: "b", version: 2, title: "u", project: "p", kind: "k", tags: ["x"], lane: "draft", currentStep: null, updatedMs: 6 };
+  const summary = { id: "b", version: 2, title: "u", project: "p", kind: "k", tags: ["x"], lane: "draft", currentStep: null, updatedMs: 6, change: null };
   it("come from requestLanes when the server knows it", async () => {
     let asked = 0;
     const rows = await readLaneRows({ requestLanes: async () => [row], requests: async () => { asked++; return []; } });
     expect(rows).toEqual([row]);
     expect(asked).toBe(0);
   });
-  it("come from requests, as the same rows, when the server does not know requestLanes (unsupported)", async () => {
-    const rows = await readLaneRows({
-      requestLanes: async () => { throw { kind: "unsupported", detail: 'Unknown field "requestLanes"' }; },
-      requests: async () => [summary],
-    });
-    expect(rows).toEqual([{ id: "b", version: 2, title: "u", project: "p", lane: "draft", updatedMs: 6, change: null }]);
+  it("surface unsupported without falling back to body-fetching requests", async () => {
+    let asked = 0;
+    const failure = { kind: "unsupported", detail: 'Unknown field "requestLanes"' };
+    await expect(readLaneRows({
+      requestLanes: async () => { throw failure; },
+      requests: async () => { asked++; return [summary]; },
+    })).rejects.toBe(failure);
+    expect(asked).toBe(0);
   });
   it("fail as they are for any other failure, without asking requests", async () => {
     let asked = 0;
