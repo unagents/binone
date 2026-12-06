@@ -78,8 +78,36 @@ describe("sameForm / submitProblems", () => {
     expect(sameForm({ ...emptyForm(), title: "a" }, emptyForm())).toBe(false);
   });
   it("lists what is missing before todo", () => {
-    expect(submitProblems(emptyForm())).toHaveLength(4);
+    expect(submitProblems(emptyForm())).toEqual(["タイトルを入れてください", "プロジェクトを選んでください", "本文を入れてください"]);
     expect(submitProblems({ title: "t", body: "b", project: "p", kind: "k", tags: [], protocol: "" })).toEqual([]);
+  });
+});
+
+describe("optional request kind", () => {
+  it("allows todo submission without a kind", () => {
+    expect(submitProblems({ ...emptyForm("p"), title: "t", body: "b" })).toEqual([]);
+  });
+  it("includes an unselected kind when creating a draft", () => {
+    expect(toDraftInput({ ...emptyForm("p"), title: "t", body: "b" }, null).kind).toBe("");
+  });
+  it("sends the selected kind when creating a draft", () => {
+    expect(toDraftInput({ ...emptyForm("p"), title: "t", body: "b", kind: "task" }, null).kind).toBe("task");
+  });
+  it("preserves an existing request's kind when restoring its form", () => {
+    expect(formFromRequest(request).kind).toBe("task");
+    expect(formFromRequest({ ...request, kind: "" }).kind).toBe("");
+  });
+  it("still requires each other mandatory field without a kind", () => {
+    const form = { ...emptyForm("p"), title: "t", body: "b" };
+    expect(submitProblems({ ...form, title: "  " })).toEqual(["タイトルを入れてください"]);
+    expect(submitProblems({ ...form, project: "  " })).toEqual(["プロジェクトを選んでください"]);
+    expect(submitProblems({ ...form, body: "  " })).toEqual(["本文を入れてください"]);
+  });
+  it("leaves unreadable body validation to the server without skipping other fields", () => {
+    const form = { ...emptyForm("p"), title: "t" };
+    expect(submitProblems(form, { bodyUnreadable: true })).toEqual([]);
+    expect(submitProblems(form, { bodyUnreadable: false })).toEqual(["本文を入れてください"]);
+    expect(submitProblems({ ...form, title: "", project: "" }, { bodyUnreadable: true })).toEqual(["タイトルを入れてください", "プロジェクトを選んでください"]);
   });
 });
 

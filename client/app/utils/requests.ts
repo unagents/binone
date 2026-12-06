@@ -285,7 +285,6 @@ export function submitProblems(form: DraftForm, base: Pick<DraftBase, "bodyUnrea
   const problems: string[] = [];
   if (form.title.trim() === "") problems.push("タイトルを入れてください");
   if (form.project.trim() === "") problems.push("プロジェクトを選んでください");
-  if (form.kind.trim() === "") problems.push("種別を選んでください");
   // A body that cannot be read is not known to be empty; the server judges it.
   if (!base?.bodyUnreadable && form.body.trim() === "") problems.push("本文を入れてください");
   return problems;
