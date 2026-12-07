@@ -190,23 +190,26 @@ describe("the rows of the request list", () => {
   const summary = { id: "b", version: 2, title: "u", project: "p", kind: "k", tags: ["x"], lane: "draft", currentStep: null, updatedMs: 6, change: null };
   it("come from requestLanes when the server knows it", async () => {
     let asked = 0;
-    const rows = await readLaneRows({ requestLanes: async () => [row], requests: async () => { asked++; return []; } });
+    const api = { requestLanes: async () => [row], requests: async () => { asked++; return []; } };
+    const rows = await readLaneRows(api);
     expect(rows).toEqual([row]);
     expect(asked).toBe(0);
   });
   it("surface unsupported without falling back to body-fetching requests", async () => {
     let asked = 0;
     const failure = { kind: "unsupported", detail: 'Unknown field "requestLanes"' };
-    await expect(readLaneRows({
+    const api = {
       requestLanes: async () => { throw failure; },
       requests: async () => { asked++; return [summary]; },
-    })).rejects.toBe(failure);
+    };
+    await expect(readLaneRows(api)).rejects.toBe(failure);
     expect(asked).toBe(0);
   });
   it("fail as they are for any other failure, without asking requests", async () => {
     let asked = 0;
     const failure = { kind: "external_unavailable", detail: "store a" };
-    await expect(readLaneRows({ requestLanes: async () => { throw failure; }, requests: async () => { asked++; return []; } })).rejects.toBe(failure);
+    const api = { requestLanes: async () => { throw failure; }, requests: async () => { asked++; return []; } };
+    await expect(readLaneRows(api)).rejects.toBe(failure);
     expect(asked).toBe(0);
   });
   it("are answered by the sample server without a managed item, and are the lanes of requests", async () => {
