@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canMoveLane, laneLabel, moveItem, validateKind, validateLaneName, validateProjectName } from "../app/utils/settings";
+import { canMoveLane, isStandardLane, laneLabel, moveItem, validateKind, validateLaneName, validateProjectName } from "../app/utils/settings";
 
 const lanes = [
   { name: "draft", label: null },
@@ -43,5 +43,18 @@ describe("the name checks", () => {
   it("show a label when there is one", () => {
     expect(laneLabel(lanes[2]!)).toBe("作業中");
     expect(laneLabel(lanes[0]!)).toBe("draft");
+  });
+});
+
+describe("plan lane in settings", () => {
+  const relabelled = [
+    { name: "draft", label: null },
+    { name: "plan", label: "準備" },
+  ];
+  it("accepts a plan lane with a changed label and treats plan as standard", () => {
+    expect(validateLaneName("plan", relabelled.filter((l) => l.name !== "plan"))).toBeNull();
+    expect(laneLabel(relabelled[1]!)).toBe("準備");
+    expect(isStandardLane("plan")).toBe(true);
+    expect(isStandardLane("prepare")).toBe(false);
   });
 });

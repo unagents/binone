@@ -8,7 +8,7 @@ import { EMPTY_FILTER, applyFilter, buildBoard, groupItems } from "../app/utils/
 
 // There is no tool here that mounts a page, so the pages are checked through the functions they
 // call (readLaneRows, buildBoard, requestRoute), the sample server's operations, and their source.
-const LANES = ["draft", "todo", "prepare", "doing", "done"];
+const LANES = ["draft", "todo", "plan", "doing", "done"];
 const defs: LaneDef[] = LANES.map((name) => ({ name, label: null }));
 const pageSource = (path: string) => readFileSync(new URL(`../app/pages/${path}`, import.meta.url), "utf8");
 
@@ -80,7 +80,7 @@ describe("opening a request", () => {
   });
   it("the status screen asks requestDetail with the id in that route", () => {
     expect(pageSource("requests/[id].vue")).toContain("api.requestDetail(id.value)");
-    for (const lane of ["todo", "prepare", "doing", "done"]) {
+    for (const lane of ["todo", "plan", "doing", "done"]) {
       const route = requestRoute({ id: "req 1", lane });
       expect(decodeURIComponent(route.replace("/requests/", ""))).toBe("req 1");
     }

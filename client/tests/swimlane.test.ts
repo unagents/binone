@@ -21,7 +21,7 @@ import {
   visibleLanes,
 } from "../app/utils/swimlane";
 
-const lanes: LaneDef[] = ["draft", "todo", "prepare", "doing", "done", "archive"].map((name) => ({ name, label: null }));
+const lanes: LaneDef[] = ["draft", "todo", "plan", "doing", "done", "archive"].map((name) => ({ name, label: null }));
 
 function card(id: string, over: Partial<RequestSummary> = {}): RequestSummary {
   return { id, version: 1, title: id, project: "binone", kind: "task", tags: [], lane: "draft", currentStep: null, updatedMs: 1000, change: null, ...over };
@@ -30,7 +30,7 @@ function card(id: string, over: Partial<RequestSummary> = {}): RequestSummary {
 const items = [
   card("a", { project: "binone", kind: "feature", tags: ["ui"], lane: "doing", updatedMs: 5 }),
   card("b", { project: "bantou", kind: "task", tags: ["ui", "perf"], lane: "todo", updatedMs: 9 }),
-  card("c", { project: "memory", kind: "bug", tags: [], lane: "prepare", updatedMs: 7 }),
+  card("c", { project: "memory", kind: "bug", tags: [], lane: "plan", updatedMs: 7 }),
   card("d", { project: "binone", kind: "task", tags: ["perf"], lane: "draft", updatedMs: 1 }),
 ];
 
@@ -74,20 +74,20 @@ describe("sortItems", () => {
 
 describe("hidden lanes", () => {
   it("never hides the first lane", () => {
-    expect(visibleLanes(lanes, ["draft", "doing"]).map((l) => l.name)).toEqual(["draft", "todo", "prepare", "done", "archive"]);
+    expect(visibleLanes(lanes, ["draft", "doing"]).map((l) => l.name)).toEqual(["draft", "todo", "plan", "done", "archive"]);
     expect(normalizeHidden(lanes, ["draft", "doing", "ghost"])).toEqual(["doing"]);
   });
   it("folds a hidden lane into the visible lane before it", () => {
-    expect(foldedLane(lanes, ["prepare", "doing"], "doing")).toBe("todo");
-    expect(foldedLane(lanes, ["prepare", "doing"], "prepare")).toBe("todo");
-    expect(foldedLane(lanes, ["prepare", "doing"], "done")).toBe("done");
+    expect(foldedLane(lanes, ["plan", "doing"], "doing")).toBe("todo");
+    expect(foldedLane(lanes, ["plan", "doing"], "plan")).toBe("todo");
+    expect(foldedLane(lanes, ["plan", "doing"], "done")).toBe("done");
     expect(foldedLane(lanes, ["todo"], "todo")).toBe("draft");
   });
   it("gives null for a lane that is not configured", () => {
     expect(foldedLane(lanes, [], "ghost")).toBeNull();
   });
-  it("shows prepare and doing cards in todo when both are hidden", () => {
-    const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, hidden: ["prepare", "doing"], order: "UPDATED_DESC", groupBy: "none" });
+  it("shows plan and doing cards in todo when both are hidden", () => {
+    const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, hidden: ["plan", "doing"], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.columns.map((c) => c.lane)).toEqual(["draft", "todo", "done", "archive"]);
     expect(board.columns[1]!.groups[0]!.items.map((i) => i.id)).toEqual(["b", "c", "a"]);
     expect(board.columns[1]!.count).toBe(3);
@@ -240,5 +240,14 @@ describe("laneLabelOf", () => {
     const folded = column?.groups[0]?.items[0];
     expect(folded?.lane).toBe("done");
     expect(laneLabelOf(labelled, folded?.lane ?? "")).toBe("完了");
+  });
+});
+
+describe("plan lane label", () => {
+  it("shows the configured label for key plan", () => {
+    expect(laneLabelOf([{ name: "plan", label: "準備" }], "plan")).toBe("準備");
+  });
+  it("shows plan when the lane has no label", () => {
+    expect(laneLabelOf([{ name: "plan", label: null }], "plan")).toBe("plan");
   });
 });

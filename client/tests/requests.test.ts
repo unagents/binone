@@ -406,3 +406,12 @@ describe("the title of the status screen", () => {
     expect(titleState("t")).toBe("titled");
   });
 });
+
+describe("laneText for the plan lane", () => {
+  it("shows the configured label for key plan", () => {
+    expect(laneText("plan", [{ name: "plan", label: "準備" }])).toBe("準備");
+  });
+  it("shows plan when the lane has no label", () => {
+    expect(laneText("plan", [{ name: "plan", label: null }])).toBe("plan");
+  });
+});

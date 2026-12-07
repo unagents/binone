@@ -31,7 +31,7 @@ function lanes(): LaneDef[] {
   return [
     { name: "draft", label: "下書き" },
     { name: "todo", label: "todo" },
-    { name: "prepare", label: "準備" },
+    { name: "plan", label: "準備" },
     { name: "doing", label: "作業中" },
     { name: "done", label: "完了" },
     { name: "archive", label: "保管" },
@@ -69,15 +69,15 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
   const requests: Request[] = [
     sample("req_1", "依頼の一覧の見た目を整える", "binone", "feature", ["ui"], "doing", now - 5 * MINUTE),
     sample("req_2", "通知の帯の表示時間を決める", "binone", "task", [], "todo", now - 60 * MINUTE),
-    sample("req_3", "memory の検索を速くする", "memory", "feature", ["perf", "search"], "prepare", now - 3 * 60 * MINUTE),
+    sample("req_3", "memory の検索を速くする", "memory", "feature", ["perf", "search"], "plan", now - 3 * 60 * MINUTE),
     sample("req_4", "設定の画面の文言", "binone", "task", ["ui"], "draft", now - 26 * 60 * MINUTE),
     // The body is kept in openspec-mcp, which cannot show it: the screens say so, with the reason.
     { ...sample("req_5", "bantou の接続を見直す", "bantou", "feature", [], "done", now - 3 * 24 * 60 * MINUTE), body: null, bodyMissing: true },
     // Requests with a change, for the artifact area (each set below by id).
     { ...sample("req_6", "通知の既読を同期する", "binone", "feature", [], "doing", now - 10 * MINUTE), change: "sync-read-marks" },
     { ...sample("req_7", "依頼の検索に絞り込みを足す", "binone", "feature", [], "doing", now - 20 * MINUTE), change: "add-request-filter" },
-    { ...sample("req_8", "設定の保存先を選べるようにする", "binone", "feature", [], "prepare", now - 30 * MINUTE), change: "choose-save-target" },
-    { ...sample("req_9", "memory の索引を作り直す", "memory", "feature", [], "prepare", now - 40 * MINUTE), change: "rebuild-memory-index" },
+    { ...sample("req_8", "設定の保存先を選べるようにする", "binone", "feature", [], "plan", now - 30 * MINUTE), change: "choose-save-target" },
+    { ...sample("req_9", "memory の索引を作り直す", "memory", "feature", [], "plan", now - 40 * MINUTE), change: "rebuild-memory-index" },
     { ...sample("req_10", "bantou の報告の形を揃える", "bantou", "feature", [], "doing", now - 50 * MINUTE), change: "align-report-shape" },
     // Made outside binone, with no frontmatter: its managed items are empty (not "unreadable").
     { ...sample("req_11", "外で作った依頼（frontmatter なし）", "", "", [], "todo", now - 70 * MINUTE), body: "frontmatter の無い本文です。" },

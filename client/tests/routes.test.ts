@@ -7,7 +7,7 @@ describe("requestRoute", () => {
     expect(requestRoute({ id: "a b/c", lane: "draft" })).toBe("/requests/new?id=a%20b%2Fc");
   });
   it("sends every other lane to the request status", () => {
-    for (const lane of ["todo", "prepare", "doing", "done", "archive", "Draft", "drafts", ""]) {
+    for (const lane of ["todo", "plan", "doing", "done", "archive", "Draft", "drafts", ""]) {
       expect(requestRoute({ id: "req_2", lane })).toBe("/requests/req_2");
     }
     expect(requestRoute({ id: "a b/c", lane: "doing" })).toBe("/requests/a%20b%2Fc");

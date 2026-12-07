@@ -299,7 +299,7 @@ export function laneText(lane: string, lanes: readonly LaneDef[] | null | undefi
 const LANE_COLORS: Record<string, "neutral" | "info" | "warning" | "primary" | "success"> = {
   draft: "neutral",
   todo: "info",
-  prepare: "warning",
+  plan: "warning",
   doing: "primary",
   done: "success",
   archive: "neutral",

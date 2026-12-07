@@ -9,7 +9,7 @@
 /** A lane is named by a string. The server's standard lanes are in `STANDARD_LANES`. */
 export type LaneName = string;
 
-export const STANDARD_LANES = ["draft", "todo", "prepare", "doing", "done", "archive"] as const;
+export const STANDARD_LANES = ["draft", "todo", "plan", "doing", "done", "archive"] as const;
 
 export interface LaneDef {
   name: LaneName;
