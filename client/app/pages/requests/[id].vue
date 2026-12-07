@@ -18,6 +18,7 @@ import {
 } from "~/utils/requests";
 import { requestRoute } from "~/utils/routes";
 import { SCREEN_UNSUPPORTED } from "~/utils/unsupported";
+import type { DeleteTarget } from "~/utils/requestDelete";
 
 const route = useRoute();
 const api = useApi();
@@ -27,6 +28,23 @@ const { data, error, loading, reload } = useScreenData(async () => {
   const [detail, lanes] = await Promise.all([api.requestDetail(id.value), api.settings().then((v) => v.settings.lanes).catch(() => null)]);
   return { detail, lanes };
 });
+
+// Whether the delete button shows is the server's answer (`requestOperations`), read apart from the detail.
+const { load: loadDeletable, canDelete, unsupported: deleteUnsupported } = useDeletable();
+watch(id, (value) => void loadDeletable([value]), { immediate: true });
+const deleting = ref<DeleteTarget | null>(null);
+function refresh() {
+  void reload();
+  void loadDeletable([id.value]);
+}
+function askDelete() {
+  const d = detail.value;
+  if (d) deleting.value = { id: id.value, title: d.request.title, change: d.request.change_ref ?? null, lane: d.lane ?? "" };
+}
+function deleted() {
+  deleting.value = null;
+  void navigateTo("/requests");
+}
 
 const detail = computed(() => data.value?.detail ?? null);
 const history = computed(() => newestFirst(visibleHistory(detail.value?.history ?? [])));
@@ -67,7 +85,8 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
         <template #actions>
           <UButton color="neutral" variant="outline" size="sm" to="/requests">一覧へ</UButton>
           <UButton v-if="editable" size="sm" :to="requestRoute({ id, lane: detail?.lane ?? '' })" data-testid="edit-draft">登録の画面で編集</UButton>
-          <UButton color="neutral" variant="outline" size="sm" :loading="loading" data-testid="reload" @click="reload">読み込み直す</UButton>
+          <UButton v-if="detail && canDelete(id)" color="error" variant="outline" size="sm" icon="i-lucide-trash-2" data-testid="delete-request" @click="askDelete">削除</UButton>
+          <UButton color="neutral" variant="outline" size="sm" :loading="loading" data-testid="reload" @click="refresh">読み込み直す</UButton>
         </template>
 
         <p v-if="loading && !detail" class="text-sm text-muted" data-testid="loading">読み込んでいます…</p>
@@ -148,6 +167,9 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
               {{ missing.length ? "履歴を取り出せていません（上の読み出せていない情報を見てください）。" : "履歴はまだありません。" }}
             </p>
           </section>
+
+          <UnsupportedNotice v-if="deleteUnsupported" what="依頼の削除" />
+          <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @deleted="deleted" @settled="refresh" />
 
           <UnsupportedNotice
             what="承認・修正の指示・質問への回答"

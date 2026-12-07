@@ -23,8 +23,8 @@ import { MANUAL_COMMAND, type UpdateCheck, type UpdateOutcome } from "~/utils/up
 
 const MINUTE = 60_000;
 
-function fail(kind: ApiErrorKind, detail: string): never {
-  throw { kind, detail } satisfies ApiError;
+function fail(kind: ApiErrorKind, detail: string, reason?: string): never {
+  throw { kind, detail, ...(reason ? { reason } : {}) } satisfies ApiError;
 }
 
 function lanes(): LaneDef[] {
@@ -132,6 +132,8 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     return { id: r.id, version: r.version, title: r.title, project: r.project, kind: r.kind, tags: r.tags, lane: r.lane, currentStep: r.lane === "doing" ? "実装" : null, updatedMs: r.updatedMs, change: r.change };
   }
 
+  const deletableLane = (lane: string) => lane === "draft" || lane === "todo";
+
   function find(id: string): Request {
     return requests.find((r) => r.id === id) ?? fail("not_found", `request ${id}`);
   }
@@ -158,7 +160,7 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
       steps: [],
       waits: [],
       intakes: [],
-      allowed_operations: r.lane === "draft" ? ["save_draft", "submit_request"] : [],
+      allowed_operations: r.lane === "draft" ? ["save_draft", "submit_request", "delete_request"] : r.lane === "todo" ? ["delete_request"] : [],
       history: [],
       missing_sources: r.bodyMissing
         ? [{ item: "body", service: "open_spec", kind: "external_unavailable", detail: "openspec-mcp has no tool that reads the body of a requirement", reason: "show_unsupported" }]
@@ -245,6 +247,17 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
       return structuredClone(settings);
     },
     registerConversation: () => true,
+    // Like the server: only a draft or a todo may be deleted; a deleted request is gone from every list.
+    requestOperations: (a) => {
+      const ids = Array.isArray(a.ids) ? (a.ids as string[]) : null;
+      return requests.filter((r) => !ids || ids.includes(r.id)).map((r) => ({ id: r.id, allowedOperations: deletableLane(r.lane) ? ["delete_request"] : [] }));
+    },
+    deleteRequest: (a) => {
+      const r = find(String(a.id));
+      if (!deletableLane(r.lane)) fail("conflict", `request ${r.id} is ${r.lane}`, "not_deletable");
+      requests.splice(requests.indexOf(r), 1);
+      return { id: r.id, title: r.title, change: r.change, localRowsCleared: true };
+    },
   };
 
   // What the native side saves: the address, and whether a key is held with it.

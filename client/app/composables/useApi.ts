@@ -39,5 +39,7 @@ export function useApi() {
     updateSettings: (settings: ArgsOf<"updateSettings">["settings"]) => callApi("updateSettings", { settings }),
     registerConversation: (requestId: string, conversationId: string) =>
       callApi("registerConversation", { requestId, conversationId }),
+    deleteRequest: (id: string) => callApi("deleteRequest", { id }),
+    requestOperations: (ids?: string[]) => callApi("requestOperations", { ids: ids ?? null }),
   };
 }

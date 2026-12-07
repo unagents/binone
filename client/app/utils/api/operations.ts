@@ -9,10 +9,12 @@ import type {
   Decision,
   DraftInput,
   Notification,
+  DeleteRequestResult,
   Request,
   RequestDetail,
   RequestFilter,
   RequestLaneRow,
+  RequestOperations,
   RequestSummary,
   ServerInfo,
   Settings,
@@ -43,6 +45,8 @@ export const OPERATION_NAMES = [
   "createProject",
   "updateSettings",
   "registerConversation",
+  "deleteRequest",
+  "requestOperations",
 ] as const;
 
 export type OperationName = (typeof OPERATION_NAMES)[number];
@@ -57,6 +61,7 @@ export const MUTATIONS: readonly OperationName[] = [
   "createProject",
   "updateSettings",
   "registerConversation",
+  "deleteRequest",
 ];
 
 export interface OperationTable {
@@ -89,6 +94,10 @@ export interface OperationTable {
   createProject: { args: { name: string }; result: string };
   updateSettings: { args: { settings: Settings }; result: SettingsView };
   registerConversation: { args: { requestId: string; conversationId: string }; result: true };
+  /** Deletes a saved draft or todo request. It cannot be undone, and it is sent one at a time. */
+  deleteRequest: { args: { id: string }; result: DeleteRequestResult };
+  /** The operations the server allows, per request. Without `ids`: every request. A server older than this change does not know it (`unsupported`). */
+  requestOperations: { args: { ids?: string[] | null } | undefined; result: RequestOperations[] };
 }
 
 export type ArgsOf<K extends OperationName> = OperationTable[K]["args"];

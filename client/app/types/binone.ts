@@ -219,7 +219,21 @@ export interface Intake {
 }
 
 /** What the request allows right now. */
-export type AllowedOperation = "save_draft" | "submit_request" | "decide_approval" | "answer_question";
+export type AllowedOperation = "save_draft" | "submit_request" | "decide_approval" | "answer_question" | "delete_request";
+
+/** What `deleteRequest` answers with. `localRowsCleared: false` still means the request is gone. */
+export interface DeleteRequestResult {
+  id: string;
+  title: string;
+  change: string | null;
+  localRowsCleared: boolean;
+}
+
+/** One row of `requestOperations`: the operations the server allows on a request. */
+export interface RequestOperations {
+  id: string;
+  allowedOperations: string[];
+}
 
 export interface HistoryEntry {
   /** `bantou` or `openspec`. An older server may also send `binone`; it is not shown. */

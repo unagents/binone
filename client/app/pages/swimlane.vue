@@ -20,12 +20,22 @@ import {
 } from "~/utils/swimlane";
 import { requestRoute } from "~/utils/routes";
 import { canDrop, grabbedIds, toggleSelected } from "~/utils/swimlaneSubmit";
+import type { DeleteTarget } from "~/utils/requestDelete";
 
 const api = useApi();
 const router = useRouter();
 // The lanes come from the settings; the cards are read whole and filtered here (the rules live
 // in utils/swimlane.ts), so hiding a lane or changing a filter never asks the server again.
 const { data, error, loading, reload } = useScreenData(async () => ({ lanes: (await api.settings()).settings.lanes, items: await api.requests({}) }));
+
+// Which cards get a delete button is the server's answer (`requestOperations`), read apart from the board.
+const { load: loadDeletable, canDelete, unsupported: deleteUnsupported } = useDeletable();
+const deleting = ref<DeleteTarget | null>(null);
+onMounted(() => void loadDeletable());
+function refresh() {
+  void reload();
+  void loadDeletable();
+}
 
 const VIEW_KEY = "binone.swimlane.view";
 const view = reactive({ ...DEFAULT_VIEW, hidden: [] as string[] });
@@ -139,7 +149,15 @@ function batchClosed() {
 }
 // A call that may have changed something was answered and its result is on screen: read again.
 function batchSettled() {
-  void reload();
+  refresh();
+}
+function askDelete(item: RequestSummary) {
+  deleting.value = { id: item.id, title: item.title, change: item.change ?? null, lane: item.lane };
+}
+// The board is read again; the card stays until that read succeeds.
+function deleted() {
+  deleting.value = null;
+  refresh();
 }
 </script>
 
@@ -159,7 +177,7 @@ function batchSettled() {
           </div>
         </template>
       </UPopover>
-      <UButton color="neutral" variant="outline" size="sm" :loading="loading" @click="reload">読み込み直す</UButton>
+      <UButton color="neutral" variant="outline" size="sm" :loading="loading" @click="refresh">読み込み直す</UButton>
     </template>
 
     <div class="flex flex-wrap items-center gap-x-4 gap-y-3" data-testid="swimlane-toolbar">
@@ -246,6 +264,9 @@ function batchSettled() {
               <p v-if="item.currentStep" class="mt-1 flex items-center gap-1 truncate text-xs text-muted"><UIcon name="i-lucide-footprints" class="size-3" />{{ item.currentStep }}</p>
               <div v-if="item.tags.length" class="mt-2 flex flex-wrap gap-1"><span v-for="tag in item.tags" :key="tag" class="max-w-36 truncate rounded-full border border-primary/25 bg-primary/10 px-2 text-xs text-primary">{{ tag }}</span></div>
               <p class="mt-2 flex items-center gap-1 text-xs text-muted"><UIcon name="i-lucide-clock" class="size-3" />{{ formatTime(item.updatedMs) }}<span v-if="item.lane !== column.lane" class="ml-auto truncate">（{{ laneLabelOf(lanes, item.lane) }}）</span></p>
+              <div v-if="canDelete(item.id)" class="mt-2 flex justify-end">
+                <UButton color="error" variant="ghost" size="xs" icon="i-lucide-trash-2" :data-testid="`delete-${item.id}`" @click.stop="askDelete(item)" @keydown.enter.stop>削除</UButton>
+              </div>
             </article>
           </div>
           <p v-if="column.count === 0" class="py-4 text-center text-xs text-muted">依頼はありません</p>
@@ -256,6 +277,8 @@ function batchSettled() {
     <UnsupportedNotice what="draft 以外の移動、レーンの追加" missing="レーンを動かすサーバーの操作（draft→todo の submitRequests だけある）。レーンの追加は設定の画面" />
     <UnsupportedNotice what="エージェントによる点検と質疑" missing="draft の問題をエージェントが調べ、モーダルで質疑する仕組み（サーバー・エージェントの接続）。今はサーバーの検証だけ行います" />
 
+    <UnsupportedNotice v-if="deleteUnsupported" what="依頼の削除" />
+    <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @deleted="deleted" @settled="refresh" />
     <SwimlaneSubmitModal v-if="batch" :items="batch" @close="batchClosed" @settled="batchSettled" />
   </ScreenFrame>
 </template>

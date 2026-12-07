@@ -40,6 +40,9 @@ export interface ApiError {
   missing?: string[];
 }
 
+/** The reasons a refused deletion carries (design: `deleteRequest`). */
+export const DELETE_REASONS = ["not_deletable", "multiple_stores", "change_shared", "delete_failed", "outcome_unknown"] as const;
+
 /** `reason` of an `external_unavailable` that says openspec-mcp lacks what keeping requests needs. */
 export const UNSUPPORTED_BY_OPENSPEC_MCP = "unsupported_by_openspec_mcp";
 

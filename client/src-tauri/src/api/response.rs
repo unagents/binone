@@ -64,8 +64,9 @@ fn graphql_error(error: &Value) -> ApiError {
     };
     let error = ApiError::new(kind, detail);
     match kind {
+        ApiErrorKind::Conflict => error.with_extras(error_extra_reason(kind, extensions), Vec::new()),
         ApiErrorKind::ExternalUnavailable | ApiErrorKind::OutcomeUnknown => {
-            let reason = error_extra_reason(extensions);
+            let reason = error_extra_reason(kind, extensions);
             let missing = extensions
                 .and_then(|e| e.get("missing"))
                 .and_then(Value::as_array)
@@ -78,9 +79,16 @@ fn graphql_error(error: &Value) -> ApiError {
 }
 
 /// Only the reasons this client knows are passed on, so that the server's text is not echoed as is.
-fn error_extra_reason(extensions: Option<&Value>) -> Option<String> {
+/// A refusal to delete (`CONFLICT`) carries its own reasons; the others keep theirs.
+fn error_extra_reason(kind: ApiErrorKind, extensions: Option<&Value>) -> Option<String> {
     let reason = extensions?.get("reason")?.as_str()?;
-    matches!(reason, "unsupported_by_openspec_mcp" | "outcome_unknown").then(|| reason.to_owned())
+    let known = match kind {
+        ApiErrorKind::Conflict => matches!(reason, "not_deletable" | "multiple_stores" | "change_shared"),
+        ApiErrorKind::ExternalUnavailable => matches!(reason, "unsupported_by_openspec_mcp" | "delete_failed"),
+        ApiErrorKind::OutcomeUnknown => reason == "outcome_unknown",
+        _ => false,
+    };
+    known.then(|| reason.to_owned())
 }
 
 fn truncate_item(item: &str) -> String {
@@ -221,6 +229,38 @@ mod tests {
         );
         assert_eq!((error.reason, error.missing.len()), (None, 0));
         assert_eq!(serde_json::to_value(ApiError::new(ApiErrorKind::Conflict, "d")).unwrap(), json!({"kind": "conflict", "detail": "d"}));
+    }
+
+    #[test]
+    fn the_reasons_of_a_refused_deletion_are_passed_on_and_others_are_not() {
+        for (code, reason) in [
+            ("CONFLICT", "not_deletable"),
+            ("CONFLICT", "multiple_stores"),
+            ("CONFLICT", "change_shared"),
+            ("EXTERNAL_UNAVAILABLE", "delete_failed"),
+        ] {
+            let error = failed(
+                Operation::DeleteRequest,
+                json!({"errors": [{"message": "m", "extensions": {"code": code, "reason": reason}}]}),
+            );
+            assert_eq!(error.reason.as_deref(), Some(reason), "{code} {reason}");
+        }
+        // A reason that belongs to another code is not passed on.
+        for (code, reason) in [("CONFLICT", "delete_failed"), ("CONFLICT", "outcome_unknown"), ("EXTERNAL_UNAVAILABLE", "not_deletable")] {
+            let error = failed(
+                Operation::DeleteRequest,
+                json!({"errors": [{"message": "m", "extensions": {"code": code, "reason": reason}}]}),
+            );
+            assert_eq!(error.reason, None, "{code} {reason}");
+        }
+    }
+
+    #[test]
+    fn a_server_without_deletion_or_the_operations_query_is_unsupported() {
+        let error = failed(Operation::DeleteRequest, json!({"errors": [{"message": r#"Unknown field "deleteRequest" on type "Mutation""#}]}));
+        assert_eq!(error.kind, ApiErrorKind::Unsupported);
+        let error = failed(Operation::RequestOperations, json!({"errors": [{"message": r#"Unknown field "requestOperations" on type "Query""#}]}));
+        assert_eq!(error.kind, ApiErrorKind::Unsupported);
     }
 
     #[test]

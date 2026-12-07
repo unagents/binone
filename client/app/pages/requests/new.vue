@@ -35,6 +35,16 @@ const savedForm = ref<DraftForm>(emptyForm());
 const savedAt = ref<number | null>(null);
 const loadedId = computed(() => (typeof route.query.id === "string" && route.query.id !== "" ? route.query.id : null));
 
+// Whether the delete button shows is the server's answer (`requestOperations`); a request that is not saved yet has none.
+const { load: loadDeletable, canDelete, unsupported: deleteUnsupported } = useDeletable();
+const deleting = ref(false);
+watch(() => base.value?.id, (id) => { if (id) void loadDeletable([id]); }, { immediate: true });
+const deleteTarget = computed(() => (base.value ? { id: base.value.id, title: savedForm.value.title, change: base.value.change ?? null, lane: lane.value } : null));
+function deleted() {
+  deleting.value = false;
+  void navigateTo("/requests");
+}
+
 const projects = ref<string[]>([]);
 const kinds = ref<string[]>([]);
 const loading = ref(true);
@@ -287,11 +297,14 @@ async function createProject() {
     <div class="min-w-0 flex-1 overflow-y-auto">
       <ScreenFrame :title="base ? '依頼の編集' : '依頼の登録'" description="作業指示を Markdown で書きます。「途中保存」と「todo 化」は別の操作です。" wide>
         <template #actions>
+          <UButton v-if="base && canDelete(base.id)" color="error" variant="outline" size="sm" icon="i-lucide-trash-2" data-testid="delete-request" @click="deleting = true">削除</UButton>
           <span class="text-xs text-muted" data-testid="save-state">{{ stateText }}</span>
           <UButton color="neutral" variant="outline" size="sm" :disabled="!editable || !!loadError" :loading="busy === 'save'" data-testid="save" @click="onSave">途中保存</UButton>
           <UButton size="sm" :disabled="!editable || !!loadError" :loading="busy === 'submit'" data-testid="submit" @click="onSubmit">todo 化</UButton>
         </template>
 
+        <UnsupportedNotice v-if="deleteUnsupported && base" what="依頼の削除" />
+        <RequestDeleteModal v-if="deleting && deleteTarget" :key="deleteTarget.id" :target="deleteTarget" @close="deleting = false" @deleted="deleted" @settled="base && loadDeletable([base.id])" />
         <p v-if="storeText" class="text-xs text-muted" data-testid="save-target">{{ storeText }}</p>
         <p v-if="loading" class="text-sm text-muted" data-testid="loading">読み込んでいます…</p>
         <UAlert v-if="loadError && !canStartEditing(loadError)" color="warning" variant="subtle" :title="describeOpenFailure(loadError).title" :description="describeOpenFailure(loadError).reason" data-testid="open-failed" />

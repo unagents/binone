@@ -40,6 +40,8 @@ pub enum Operation {
     CreateProject,
     UpdateSettings,
     RegisterConversation,
+    DeleteRequest,
+    RequestOperations,
 }
 
 /// What a successful answer looks like, checked before it goes to the screen.
@@ -81,7 +83,7 @@ impl Prepared {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 20] = [
+    pub const ALL: [Operation; 22] = [
         Operation::ServerInfo,
         Operation::Requests,
         Operation::RequestLanes,
@@ -102,6 +104,8 @@ impl Operation {
         Operation::CreateProject,
         Operation::UpdateSettings,
         Operation::RegisterConversation,
+        Operation::DeleteRequest,
+        Operation::RequestOperations,
     ];
 
     /// The name the webview uses, which is also the GraphQL field.
@@ -127,6 +131,8 @@ impl Operation {
             Operation::CreateProject => "createProject",
             Operation::UpdateSettings => "updateSettings",
             Operation::RegisterConversation => "registerConversation",
+            Operation::DeleteRequest => "deleteRequest",
+            Operation::RequestOperations => "requestOperations",
         }
     }
 
@@ -149,6 +155,7 @@ impl Operation {
                 | Operation::CreateProject
                 | Operation::UpdateSettings
                 | Operation::RegisterConversation
+                | Operation::DeleteRequest
         )
     }
 
@@ -164,8 +171,14 @@ impl Operation {
             | Operation::SubmitRequest
             | Operation::CheckSubmitRequest
             | Operation::SubmitRequests
-            | Operation::UpdateSettings => Shape::Object,
-            Operation::Requests | Operation::RequestLanes | Operation::Notifications | Operation::Projects | Operation::DecideApproval => {
+            | Operation::UpdateSettings
+            | Operation::DeleteRequest => Shape::Object,
+            Operation::Requests
+            | Operation::RequestLanes
+            | Operation::Notifications
+            | Operation::Projects
+            | Operation::DecideApproval
+            | Operation::RequestOperations => {
                 Shape::Array
             }
             Operation::CreateProject => Shape::String,
@@ -197,6 +210,8 @@ impl Operation {
             Operation::CreateProject => "mutation($name: String!) { createProject(name: $name) }".to_owned(),
             Operation::UpdateSettings => "mutation($settings: JSON!) { updateSettings(settings: $settings) }".to_owned(),
             Operation::RegisterConversation => "mutation($requestId: String!, $conversationId: String!) { registerConversation(requestId: $requestId, conversationId: $conversationId) }".to_owned(),
+            Operation::DeleteRequest => "mutation($id: String!) { deleteRequest(id: $id) { id title change localRowsCleared } }".to_owned(),
+            Operation::RequestOperations => "query($ids: [String!]) { requestOperations(ids: $ids) { id allowedOperations } }".to_owned(),
         }
     }
 
@@ -221,7 +236,7 @@ impl Operation {
                 let RequestsArgs { filter } = parse(self, args)?;
                 Ok(json!({ "filter": filter }))
             }
-            Operation::Request | Operation::RequestDetail => {
+            Operation::Request | Operation::RequestDetail | Operation::DeleteRequest => {
                 let IdArgs { id } = parse(self, args)?;
                 Ok(json!({ "id": id }))
             }
@@ -232,6 +247,10 @@ impl Operation {
             Operation::Conversation => {
                 let RequestIdArgs { request_id } = parse(self, args)?;
                 Ok(json!({ "requestId": request_id }))
+            }
+            Operation::RequestOperations => {
+                let RequestOperationsArgs { ids } = parse(self, args)?;
+                Ok(json!({ "ids": ids }))
             }
             Operation::Notifications => {
                 let NotificationsArgs { limit } = parse(self, args)?;
@@ -317,6 +336,12 @@ struct RequestIdArgs {
 struct ArtifactArgs {
     request_id: String,
     artifact_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestOperationsArgs {
+    ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -625,11 +650,31 @@ mod tests {
         let mutations: Vec<_> = Operation::ALL.into_iter().filter(|op| op.is_mutation()).map(|op| op.name()).collect();
         assert_eq!(
             mutations,
-            ["saveDraft", "submitRequest", "submitRequests", "decideApproval", "answerQuestion", "createProject", "updateSettings", "registerConversation"]
+            ["saveDraft", "submitRequest", "submitRequests", "decideApproval", "answerQuestion", "createProject", "updateSettings", "registerConversation", "deleteRequest"]
         );
         for op in Operation::ALL {
             assert_eq!(op.document().starts_with("mutation"), op.is_mutation(), "{}", op.name());
         }
+    }
+
+    #[test]
+    fn deletion_takes_one_id_and_the_operations_query_takes_an_optional_list_of_ids() {
+        let delete = prepare("deleteRequest", json!({ "id": "r1" })).unwrap();
+        assert!(delete.document.starts_with("mutation("));
+        assert_eq!(delete.variables, json!({ "id": "r1" }));
+        assert!(Operation::DeleteRequest.is_mutation());
+        assert_eq!(Operation::DeleteRequest.shape(), Shape::Object);
+        for bad in [json!({}), json!({ "id": "r1", "force": true }), json!({ "ids": ["r1"] }), json!({ "id": 1 })] {
+            assert!(prepare("deleteRequest", bad.clone()).is_err(), "{bad}");
+        }
+        let all = prepare("requestOperations", Value::Null).unwrap();
+        assert_eq!(all.variables, json!({ "ids": null }));
+        let some = prepare("requestOperations", json!({ "ids": ["a", "b"] })).unwrap();
+        assert_eq!(some.variables, json!({ "ids": ["a", "b"] }));
+        assert!(!Operation::RequestOperations.is_mutation());
+        assert_eq!(Operation::RequestOperations.shape(), Shape::Array);
+        assert!(prepare("requestOperations", json!({ "ids": "a" })).is_err());
+        assert!(prepare("requestOperations", json!({ "id": "a" })).is_err());
     }
 
     #[test]
