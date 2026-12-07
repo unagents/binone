@@ -66,6 +66,36 @@ export function isUpdateOutcome(value: unknown): value is UpdateOutcome {
   }
 }
 
+/** What the check answers when an update or another check is running (nothing was checked). */
+export type BusyCheck = { state: "busy" };
+
+export function isBusyCheck(value: unknown): value is BusyCheck {
+  return isRecord(value) && value.state === "busy";
+}
+
+/** The line shown when the check was refused because something else is running. */
+export const BUSY_CHECK_TEXT = "更新か確認が動いているので、確認は後にしました。";
+
+/**
+ * What the screen keeps after a check answered: a "busy" answer leaves what is shown as it is
+ * (the newer version stays on the screen while an update runs) and only says so.
+ */
+export function afterCheck(previous: UpdateCheck | null, answer: unknown): { check: UpdateCheck | null; notice: string | null } {
+  if (isBusyCheck(answer)) return { check: previous, notice: BUSY_CHECK_TEXT };
+  if (isUpdateCheck(answer)) return { check: answer, notice: null };
+  return { check: unknownCheck(previous?.current ?? "", "応答の形が想定と違います"), notice: null };
+}
+
+/** Whether "更新を確認" can be pressed: not while a check or an update runs. */
+export function canPressCheck(checking: boolean, updating: boolean): boolean {
+  return !checking && !updating;
+}
+
+/** Whether "更新" can be pressed: not while an update or a check runs. */
+export function canPressUpdate(checking: boolean, updating: boolean): boolean {
+  return !checking && !updating;
+}
+
 /** The status line of the settings screen. */
 export function statusText(check: UpdateCheck | null, checking: boolean): string {
   if (checking && !check) return "確認しています…";

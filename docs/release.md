@@ -29,17 +29,36 @@ hosted elsewhere, pass its git URL as a second argument: `brew tap <user>/<name>
 
 ## Checking and updating from the app
 
-The native side asks GitHub's public API (no credentials) for the latest release of the
-client's repository, once after startup and when "更新を確認" on the settings screen is pressed; there
-is no periodic check. The tag, without its leading `v`, is compared with the running version as
-three numbers (`0.10.0` is newer than `0.9.0`). Drafts, prereleases and tags that are not a plain
-`X.Y.Z` are not candidates. A failure (no network, rate limit, an answer of another shape)
-shows as "確認できません" with the reason on the settings screen, in Japanese and by kind (not
-reachable, refused with the HTTP status, no release, an answer of another shape, other), and does
-not affect the connection or the other screens. When a newer version exists, every screen's header
-shows "新しい版 X.Y.Z", which opens the version card of the settings screen.
+The native side checks once after startup (without holding up the screen or the connection) and
+when "更新を確認" on the settings screen is pressed; there is no periodic check. Each time it first
+judges whether the app was installed by the cask (see below).
 
-How to update is found out with the check, only when a newer version exists. It looks for
+For an app installed by the cask, GitHub's API is not used. Only the tap `unagents/tap` is taken in,
+the same way the update does it (`brew --repo unagents/tap`; `/usr/bin/xcode-select -p`, so that
+`git` is not called without the Command Line Tools; `git pull --ff-only`, 60 seconds at most; never
+`brew update`), and the version of the cask is read from `HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask
+--json=v2 unagents/tap/binone` (brew reads the Ruby file; it is not parsed here). It is compared with
+the running version as three numbers (`0.10.0` is newer than `0.9.0`); a version that is not a plain
+`X.Y.Z` is not a candidate. When the tap cannot be taken in (no Command Line Tools, the pull runs out
+of time or fails) or `brew info` cannot be read (no such cask, another shape, a version that is not
+`X.Y.Z`), the screen says "確認できません" with the reason in Japanese; the old version in the tap is
+never called the latest, and GitHub is not asked instead. The check has 90 seconds in all (the
+judgment included); when it runs out, what it started is stopped with it, child processes too.
+
+For an app that the cask did not install (a development build, no Homebrew, or the cask in neither
+Homebrew), the check asks GitHub's public API (no credentials) for the latest release as before: the
+tag, without its leading `v`, is compared as three numbers; drafts, prereleases and tags that are
+not a plain `X.Y.Z` are not candidates. A failure shows as "確認できません" with the reason, by kind
+(not reachable, refused with the HTTP status, no release, an answer of another shape, other). The
+way by hand is offered when a newer version exists. A failure does not affect the connection or the
+other screens. When a newer version exists, every screen's header shows "新しい版 X.Y.Z", which
+opens the version card of the settings screen.
+
+The check and the update share one gate: while either runs, the other is answered "busy" at once and
+touches nothing (no tap, no command). The screen disables "更新を確認" and "更新" while either runs, and
+a check refused during an update leaves the newer version on the screen.
+
+How to update is found out at the entrance of the check. It looks for
 Homebrew at `/opt/homebrew/bin/brew` and `/usr/local/bin/brew` (not through `PATH`), and asks each
 one that exists whether it has the cask (`brew list --cask binone` succeeds, with a 10 second
 limit for each call), for an app that is an app bundle. When both have it, the one whose list names

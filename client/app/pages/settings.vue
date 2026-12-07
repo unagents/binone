@@ -3,10 +3,10 @@ import type { ApiError } from "~/utils/api/errors";
 import type { Failure } from "~/composables/useConnection";
 import { toApiError } from "~/utils/api/errors";
 import type { LaneDef, SettingsView } from "~/types/binone";
-import { MANUAL_COMMAND, canRunUpdate, finishedText, manualReason, manualReasonText, statusText } from "~/utils/update";
+import { MANUAL_COMMAND, canRunUpdate, finishedText, manualReason, manualReasonText, statusText, canPressCheck, canPressUpdate } from "~/utils/update";
 import { canMoveLane, isStandardLane, laneLabel, moveItem, validateKind, validateLaneName } from "~/utils/settings";
 
-const { check, checking, outcome, updating, actionError, runCheck, update, restart, openReleasePage } = useUpdate();
+const { check, checking, checkNotice, outcome, updating, actionError, runCheck, update, restart, openReleasePage } = useUpdate();
 const finished = computed(() => (outcome.value?.state === "finished" ? outcome.value : null));
 const canUpdate = computed(() => canRunUpdate(check.value, outcome.value));
 // Known from the check, so the way by hand is shown before "更新" is pressed (and in its place).
@@ -157,7 +157,7 @@ async function save() {
       <template #header>
         <div class="flex items-center justify-between gap-3">
           <h2 class="text-sm font-medium text-highlighted">アプリの版</h2>
-          <UButton size="xs" color="neutral" variant="outline" :loading="checking" data-testid="check-update" @click="runCheck">更新を確認</UButton>
+          <UButton size="xs" color="neutral" variant="outline" :loading="checking" :disabled="!canPressCheck(checking, updating)" data-testid="check-update" @click="runCheck">更新を確認</UButton>
         </div>
       </template>
       <dl class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm" data-testid="version-info">
@@ -167,8 +167,10 @@ async function save() {
         <dd data-testid="version-status" :data-state="check?.state ?? 'none'" :class="check?.state === 'available' ? 'text-primary' : check?.state === 'unknown' ? 'text-warning' : ''">{{ statusText(check, checking) }}</dd>
       </dl>
 
+      <p v-if="checkNotice" class="mt-3 text-xs text-muted" data-testid="check-notice">{{ checkNotice }}</p>
+
       <div v-if="canUpdate" class="mt-3 flex items-center gap-3">
-        <UButton size="sm" :loading="updating" :disabled="updating" data-testid="run-update" @click="update">更新</UButton>
+        <UButton size="sm" :loading="updating" :disabled="!canPressUpdate(checking, updating)" data-testid="run-update" @click="update">更新</UButton>
         <span v-if="updating" class="text-xs text-muted" data-testid="update-progress">更新しています（tap の更新、brew upgrade、版の確認）。そのままお待ちください（最長 10 分）。</span>
       </div>
 

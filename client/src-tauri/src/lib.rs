@@ -146,22 +146,36 @@ fn app_bundle() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok().and_then(|exe| update::app_bundle(&exe))
 }
 
-/// How an update would be done from here: Homebrew, or by hand. Runs `brew list` once per brew found.
-fn detect_plan() -> update::Plan {
-    update::plan(app_bundle().as_deref(), &|path| path.is_file(), &update::SystemRunner, update::LIST_TIME_LIMIT)
-}
-
-/// The version check: the running version against the latest published release, and (only when
-/// there is a newer one) how it could be installed. It never fails as a command; a failure is an
-/// `unknown` answer with its reason.
+/// The version check. For an app the cask installed (judged every time) it refreshes the tap
+/// and reads the version there, without GitHub; otherwise the running version is compared with
+/// the latest published release, and (only when there is a newer one) how it could be installed.
+/// It never fails as a command; a failure is an `unknown` answer with its reason. It shares the
+/// gate with the update: while either runs, the other is answered `busy` and nothing is touched.
 #[tauri::command]
-async fn check_update(app: AppHandle) -> update::UpdateCheck {
-    let method = || async {
-        // Runs a program and waits for it: off the async threads.
-        let found = tauri::async_runtime::spawn_blocking(|| detect_plan().method()).await;
-        found.unwrap_or(update::UpdateMethod::Manual { reason: update::ManualReason::NotInstalledByCask })
+async fn check_update(app: AppHandle, gate: State<'_, update::UpdateGate>) -> Result<update::UpdateCheck, String> {
+    let Some(_running) = gate.enter() else {
+        return Ok(update::UpdateCheck::Busy);
     };
-    update::check(&app.package_info().version.to_string(), update::fetch_latest, method).await
+    let current = app.package_info().version.to_string();
+    let judged = {
+        let current = current.clone();
+        // Runs programs and waits for them: off the async threads.
+        tauri::async_runtime::spawn_blocking(move || {
+            update::check_installed(
+                &current,
+                app_bundle().as_deref(),
+                &|path| path.is_file(),
+                &update::SystemRunner,
+                update::CHECK_TIME_LIMIT,
+            )
+        })
+        .await
+    };
+    Ok(match judged {
+        Ok(Ok(check)) => check,
+        Ok(Err(method)) => update::check(&current, update::fetch_latest, || async move { method }).await,
+        Err(e) => update::UpdateCheck::Unknown { current, reason: format!("確認を実行できませんでした（{e}）") },
+    })
 }
 
 /// The update through Homebrew, or `manual` when it cannot be run from here (no Homebrew, or

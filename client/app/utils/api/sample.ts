@@ -53,7 +53,7 @@ function sampleCheck(kind: SampleUpdate): UpdateCheck {
   const current = "0.2.0";
   if (kind === "available") return { state: "available", current, latest: "0.3.0", method: { kind: "brew" } };
   if (kind === "manual") return { state: "available", current, latest: "0.3.0", method: { kind: "manual", reason: "no_brew" } };
-  if (kind === "unknown") return { state: "unknown", current, reason: "GitHub に断られました（回数の上限の可能性があります。HTTP 403）" };
+  if (kind === "unknown") return { state: "unknown", current, reason: "tap unagents/tap は更新できませんでした（git pull が終了 code 1 で失敗しました）" };
   return { state: "up_to_date", current, latest: current };
 }
 

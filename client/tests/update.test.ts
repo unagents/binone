@@ -10,6 +10,10 @@ import {
   manualReasonText,
   statusText,
   unknownCheck,
+  afterCheck,
+  canPressCheck,
+  canPressUpdate,
+  BUSY_CHECK_TEXT,
   type UpdateCheck,
   type UpdateOutcome,
 } from "../app/utils/update";
@@ -147,7 +151,7 @@ describe("the sample data", () => {
   });
   it("words the unknown check in Japanese", async () => {
     const answer = (await createSampleServer({ update: "unknown" })("check_update")) as UpdateCheck;
-    expect(statusText(answer, false)).toBe("確認できません。GitHub に断られました（回数の上限の可能性があります。HTTP 403）");
+    expect(statusText(answer, false)).toBe("確認できません。tap unagents/tap は更新できませんでした（git pull が終了 code 1 で失敗しました）");
     expect(statusText(answer, false)).not.toMatch(/refused|rate limit/);
   });
   it("answers an update by Homebrew with a finished update that kept a note on the tap", async () => {
@@ -160,5 +164,31 @@ describe("the sample data", () => {
     const answer = await createSampleServer()("run_update");
     expect(isUpdateOutcome(answer)).toBe(true);
     expect(answer).toMatchObject({ state: "manual", command: MANUAL_COMMAND });
+  });
+});
+
+describe("the check and the update exclude each other on the screen", () => {
+  it("disables both buttons while a check or an update runs", () => {
+    expect(canPressCheck(false, false)).toBe(true);
+    expect(canPressUpdate(false, false)).toBe(true);
+    for (const [checking, updating] of [[true, false], [false, true], [true, true]] as const) {
+      expect(canPressCheck(checking, updating)).toBe(false);
+      expect(canPressUpdate(checking, updating)).toBe(false);
+    }
+  });
+  it("keeps the newer version shown when a check is answered busy during an update", () => {
+    const next = afterCheck(available, { state: "busy" });
+    expect(next.check).toBe(available);
+    expect(next.notice).toBe(BUSY_CHECK_TEXT);
+    expect(statusText(next.check, false)).toBe("新しい版があります");
+    expect(badgeText(next.check)).toBe("新しい版 0.3.0");
+  });
+  it("takes a real answer, and turns one of another shape into an unknown check", () => {
+    expect(afterCheck(available, latest)).toEqual({ check: latest, notice: null });
+    expect(afterCheck(available, { nope: 1 }).check).toMatchObject({ state: "unknown", current: "0.2.0" });
+  });
+  it("shows the reasons of a tap that cannot be read", () => {
+    const reason = "Command Line Tools が無いので tap を更新できません（git は呼んでいません）";
+    expect(statusText({ state: "unknown", current: "0.2.0", reason }, false)).toBe(`確認できません。${reason}`);
   });
 });

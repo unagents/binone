@@ -1,5 +1,5 @@
 import { callNative } from "~/utils/api/transport";
-import { isUpdateCheck, isUpdateOutcome, unknownCheck, type UpdateCheck, type UpdateOutcome } from "~/utils/update";
+import { afterCheck, isUpdateOutcome, unknownCheck, type UpdateCheck, type UpdateOutcome } from "~/utils/update";
 
 // Whether the check after startup was made. It is made once; after that, only the button asks.
 let checkedAtStartup = false;
@@ -14,6 +14,7 @@ export function useUpdate() {
   const checking = useState<boolean>("binone-update-checking", () => false);
   const outcome = useState<UpdateOutcome | null>("binone-update-outcome", () => null);
   const updating = useState<boolean>("binone-updating", () => false);
+  const checkNotice = useState<string | null>("binone-update-check-notice", () => null);
   const actionError = useState<string | null>("binone-update-action-error", () => null);
 
   async function runCheck(): Promise<void> {
@@ -21,8 +22,11 @@ export function useUpdate() {
     checking.value = true;
     try {
       const answer = await callNative<unknown>("check_update");
-      check.value = isUpdateCheck(answer) ? answer : unknownCheck(check.value?.current ?? "", "応答の形が想定と違います");
+      const next = afterCheck(check.value, answer);
+      check.value = next.check;
+      checkNotice.value = next.notice;
     } catch (error) {
+      checkNotice.value = null;
       check.value = unknownCheck(check.value?.current ?? "", error);
     } finally {
       checking.value = false;
@@ -37,7 +41,7 @@ export function useUpdate() {
   }
 
   async function update(): Promise<void> {
-    if (updating.value) return;
+    if (updating.value || checking.value) return;
     updating.value = true;
     outcome.value = null;
     actionError.value = null;
@@ -73,5 +77,5 @@ export function useUpdate() {
     }
   }
 
-  return { check, checking, outcome, updating, actionError, runCheck, checkAtStartup, update, restart, openReleasePage };
+  return { check, checking, checkNotice, outcome, updating, actionError, runCheck, checkAtStartup, update, restart, openReleasePage };
 }

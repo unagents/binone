@@ -47,6 +47,8 @@ pub const UPDATE_TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 pub const TAP_PULL_TIME_LIMIT: Duration = Duration::from_secs(60);
 /// Each brew call made to find out how to update (`brew list --cask binone`, once per brew).
 pub const LIST_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// The whole check of a cask install (the judgment, the tap and `brew info`) may take this long.
+pub const CHECK_TIME_LIMIT: Duration = Duration::from_secs(90);
 /// After a time-out: how long the program gets to end on TERM before the whole group is killed.
 const TERM_GRACE: Duration = Duration::from_millis(500);
 /// After a stop: how long the readers of the output are waited for (a straggler holding a pipe must not hold us).
@@ -102,6 +104,14 @@ pub enum CheckFailure {
     Shape(String),
     /// Anything else, with its own words.
     Other(String),
+    /// The Command Line Tools are missing, so the tap cannot be pulled (git is not called).
+    NoCommandLineTools,
+    /// The tap's refresh ran out of time (the detail says which step).
+    TapTimedOut(String),
+    /// The tap could not be refreshed (the detail says how).
+    TapFailed(String),
+    /// What `brew info` answered cannot be read (no cask, another shape, a version that is not `X.Y.Z`).
+    TapAnswer(String),
 }
 
 impl CheckFailure {
@@ -112,6 +122,13 @@ impl CheckFailure {
             CheckFailure::NoRelease => "公開された release がありません（HTTP 404）".to_owned(),
             CheckFailure::Shape(detail) => format!("GitHub の応答の形が想定と違います（{detail}）"),
             CheckFailure::Other(detail) => format!("確認できませんでした（{detail}）"),
+            CheckFailure::NoCommandLineTools => {
+                "Command Line Tools が無いので tap を更新できません（git は呼んでいません）".to_owned()
+            }
+            CheckFailure::TapTimedOut(detail) | CheckFailure::TapFailed(detail) => {
+                format!("tap {TAP} は更新できませんでした（{detail}）")
+            }
+            CheckFailure::TapAnswer(detail) => format!("tap の版を読めません（{detail}）"),
         }
     }
 }
@@ -124,6 +141,8 @@ pub enum UpdateCheck {
     /// `method` is how the update can be done from here, found out only for this state.
     Available { current: String, latest: String, method: UpdateMethod },
     Unknown { current: String, reason: String },
+    /// Not checked: an update or another check is running (nothing was touched).
+    Busy,
 }
 
 /// How a newer version can be installed from this app.
@@ -443,37 +462,145 @@ fn last_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).rfind(|line| !line.is_empty())
 }
 
+/// Why the tap could not be refreshed. The check and the update each say it in their own way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TapFailure {
+    NoCommandLineTools,
+    TimedOut(String),
+    Failed(String),
+}
+
 /// Refreshes the tap with git: `brew --repo unagents/tap` for its directory, `xcode-select -p`
 /// for the Command Line Tools, then `git pull --ff-only` in it (at most
-/// `TAP_PULL_TIME_LIMIT`). It never stops the update; what went wrong is returned as a sentence.
-fn refresh_tap(brew: &Path, runner: &dyn Runner, deadline: Instant) -> Option<String> {
+/// `TAP_PULL_TIME_LIMIT`). Shared by the check and the update; what to do about a failure is
+/// left to the caller.
+fn refresh_tap(brew: &Path, runner: &dyn Runner, deadline: Instant) -> Result<(), TapFailure> {
     let left = || deadline.saturating_duration_since(Instant::now());
-    let why = |reason: String| Some(format!("tap {TAP} は更新できませんでした（{reason}）。"));
     let dir = match runner.run(brew, &["--repo", TAP], &[], left()) {
         Ok(RunOutput { code: Some(0), timed_out: false, text }) => last_line(&text).map(str::to_owned),
-        Ok(RunOutput { timed_out: true, .. }) => return why("tap の場所を調べている間に時間切れになりました".into()),
+        Ok(RunOutput { timed_out: true, .. }) => {
+            return Err(TapFailure::TimedOut("tap の場所を調べている間に時間切れになりました".into()))
+        }
         Ok(_) => None,
-        Err(text) => return why(text),
+        Err(text) => return Err(TapFailure::Failed(text)),
     };
     let Some(dir) = dir else {
-        return why("tap の場所が分かりません".into());
+        return Err(TapFailure::Failed("tap の場所が分かりません".into()));
     };
     // Without the Command Line Tools `git` would open an installer dialog: it is not called then.
-    let tools_note = || Some("Command Line Tools が無いので tap の更新を省いた（git は呼んでいません）。".to_owned());
     match runner.run(Path::new(XCODE_SELECT), &["-p"], &[], left().min(LIST_TIME_LIMIT)) {
         Ok(RunOutput { code: Some(0), timed_out: false, .. }) => {}
-        Ok(RunOutput { timed_out: true, .. }) => return why("Command Line Tools の有無を調べている間に時間切れになりました".into()),
+        Ok(RunOutput { timed_out: true, .. }) => return Err(TapFailure::TimedOut("Command Line Tools の有無を調べている間に時間切れになりました".into())),
         // A non-zero code, or no such program: they are not there.
-        Ok(_) | Err(_) => return tools_note(),
+        Ok(_) | Err(_) => return Err(TapFailure::NoCommandLineTools),
     }
     match runner.run(Path::new(GIT), &["-C", &dir, "pull", "--ff-only"], &[], left().min(TAP_PULL_TIME_LIMIT)) {
-        Ok(RunOutput { code: Some(0), timed_out: false, .. }) => None,
-        Ok(RunOutput { timed_out: true, .. }) => why(format!("tap の更新が時間切れになりました（git pull は {} 秒まで）", TAP_PULL_TIME_LIMIT.as_secs())),
-        Ok(RunOutput { code, .. }) => why(match code {
+        Ok(RunOutput { code: Some(0), timed_out: false, .. }) => Ok(()),
+        Ok(RunOutput { timed_out: true, .. }) => Err(TapFailure::TimedOut(format!("tap の更新が時間切れになりました（git pull は {} 秒まで）", TAP_PULL_TIME_LIMIT.as_secs()))),
+        Ok(RunOutput { code, .. }) => Err(TapFailure::Failed(match code {
             Some(code) => format!("git pull が終了 code {code} で失敗しました"),
             None => "git pull が途中で止まりました".to_owned(),
-        }),
-        Err(text) => why(text),
+        })),
+        Err(text) => Err(TapFailure::Failed(text)),
+    }
+}
+
+/// The update's sentence about a tap that was not refreshed (it never stops the update).
+fn update_note(failure: TapFailure) -> String {
+    match failure {
+        TapFailure::NoCommandLineTools => {
+            "Command Line Tools が無いので tap の更新を省いた（git は呼んでいません）。".to_owned()
+        }
+        TapFailure::TimedOut(reason) | TapFailure::Failed(reason) => {
+            format!("tap {TAP} は更新できませんでした（{reason}）。")
+        }
+    }
+}
+
+impl From<TapFailure> for CheckFailure {
+    fn from(failure: TapFailure) -> Self {
+        match failure {
+            TapFailure::NoCommandLineTools => CheckFailure::NoCommandLineTools,
+            TapFailure::TimedOut(reason) => CheckFailure::TapTimedOut(reason),
+            TapFailure::Failed(reason) => CheckFailure::TapFailed(reason),
+        }
+    }
+}
+
+/// The version of the cask in the tap, from `brew info --cask --json=v2` (the tap is read by brew,
+/// not parsed here).
+fn tap_version(text: &str) -> Result<Version, CheckFailure> {
+    let answer = |detail: &str| Err(CheckFailure::TapAnswer(detail.to_owned()));
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return answer("brew info の答えが JSON ではありません");
+    };
+    let Some(cask) = value.get("casks").and_then(|v| v.as_array()).and_then(|casks| casks.first()) else {
+        return answer("cask が見つかりません");
+    };
+    let Some(version) = cask.get("version").and_then(|v| v.as_str()) else {
+        return answer("cask の version がありません");
+    };
+    match Version::parse(version) {
+        Some(version) => Ok(version),
+        None => {
+            answer(&format!("cask の版「{}」は X.Y.Z の形ではありません", version.chars().take(40).collect::<String>()))
+        }
+    }
+}
+
+/// The check for an app installed by the cask: refresh the tap, read the version brew gives for
+/// the cask there, and compare it with the running one. A tap that cannot be refreshed is not
+/// read (its old version must not be called the latest): the check is unknown, with the reason.
+/// Nothing here reaches GitHub. `deadline` is for all of it.
+pub fn check_tap(current: &str, brew: &Path, runner: &dyn Runner, deadline: Instant) -> UpdateCheck {
+    let unknown = |failure: CheckFailure| UpdateCheck::Unknown { current: current.to_owned(), reason: failure.text() };
+    let Some(running) = Version::parse(current) else {
+        return unknown(CheckFailure::Other(format!("このアプリの版「{current}」は a.b.c の形ではありません")));
+    };
+    if let Err(failure) = refresh_tap(brew, runner, deadline) {
+        return unknown(failure.into());
+    }
+    let info = format!("{TAP}/{CASK}");
+    let left = deadline.saturating_duration_since(Instant::now());
+    let latest = match runner.run(brew, &["info", "--cask", "--json=v2", &info], &UPGRADE_ENV, left) {
+        Ok(RunOutput { code: Some(0), timed_out: false, text }) => tap_version(&text),
+        Ok(RunOutput { timed_out: true, .. }) => {
+            Err(CheckFailure::TapAnswer("brew info が時間切れになりました".into()))
+        }
+        Ok(RunOutput { code, .. }) => Err(CheckFailure::TapAnswer(match code {
+            Some(code) => {
+                format!("brew info が終了 code {code} で失敗しました（cask が見つからないなど）")
+            }
+            None => "brew info が途中で止まりました".to_owned(),
+        })),
+        Err(text) => Err(CheckFailure::TapAnswer(text)),
+    };
+    match latest {
+        Err(failure) => unknown(failure),
+        Ok(latest) if latest > running => UpdateCheck::Available {
+            current: running.to_string(),
+            latest: latest.to_string(),
+            method: UpdateMethod::Brew,
+        },
+        Ok(latest) => UpdateCheck::UpToDate { current: running.to_string(), latest: latest.to_string() },
+    }
+}
+
+/// What the check does at its entrance: judge, every time, whether the cask installed this app
+/// (`brew list --cask binone`), and for the cask read the tap. `Err(method)` is an app the cask
+/// did not install: it is checked against GitHub's API, with `method` for the newer version.
+/// The judgment and the check share the one `limit`.
+pub fn check_installed(
+    current: &str,
+    bundle: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+    runner: &dyn Runner,
+    limit: Duration,
+) -> Result<UpdateCheck, UpdateMethod> {
+    let deadline = Instant::now() + limit;
+    match plan(bundle, exists, runner, LIST_TIME_LIMIT.min(limit)) {
+        Plan::Brew(brew) => Ok(check_tap(current, &brew, runner, deadline)),
+        manual => Err(manual.method()),
     }
 }
 
@@ -496,7 +623,7 @@ pub fn run_update(plan: &Plan, latest: &str, runner: &dyn Runner, limit: Duratio
     };
     let deadline = Instant::now() + limit;
     let left = || deadline.saturating_duration_since(Instant::now());
-    let note = refresh_tap(brew, runner, deadline);
+    let note = refresh_tap(brew, runner, deadline).err().map(update_note);
 
     let step = format!("brew {}", UPGRADE_ARGS.join(" "));
     let finished = |ok, code, output: String, timed_out| UpdateOutcome::Finished { ok, code, step: step.clone(), output, timed_out, note: note.clone() };
@@ -553,7 +680,7 @@ pub struct UpdateRunning<'a>(&'a UpdateGate);
 
 impl UpdateGate {
     pub fn enter(&self) -> Option<UpdateRunning<'_>> {
-        (!self.0.swap(true, Ordering::SeqCst)).then_some(UpdateRunning(self))
+        (!self.0.swap(true, Ordering::SeqCst)).then(|| UpdateRunning(self))
     }
 }
 
@@ -563,8 +690,18 @@ pub async fn run_exclusive<W>(gate: &UpdateGate, work: W) -> Result<UpdateOutcom
 where
     W: FnOnce() -> UpdateOutcome + Send + 'static,
 {
+    run_gated(gate, UpdateOutcome::Busy, work).await
+}
+
+/// The same for any answer: with the gate taken (by an update or a check) `busy` is returned at
+/// once and `work` is not started.
+pub async fn run_gated<T, W>(gate: &UpdateGate, busy: T, work: W) -> Result<T, String>
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+{
     let Some(_running) = gate.enter() else {
-        return Ok(UpdateOutcome::Busy);
+        return Ok(busy);
     };
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| format!("更新を実行できませんでした（{e}）"))
 }
@@ -1146,6 +1283,228 @@ mod tests {
         assert_eq!(run(run_exclusive(&gate, || panic!("must not run"))), Ok(UpdateOutcome::Busy));
     }
 
+    // --- The check by the tap --------------------------------------------------------------
+
+    const INFO: &str = "/opt/homebrew/bin/brew info --cask --json=v2 unagents/tap/binone";
+
+    fn info_json(version: &str) -> String {
+        format!(r#"{{"casks":[{{"token":"binone","version":"{version}"}}],"formulae":[]}}"#)
+    }
+
+    /// The calls of a check of an app the cask installed: the judgment, the tap, `brew info`.
+    fn tap_check_script(info: Result<RunOutput, String>) -> Fake {
+        let mut script = vec![out(0, &format!("{BUNDLE}/Contents/MacOS/binone"))];
+        script.extend(tap_ok());
+        script.push(info);
+        Fake::new(script)
+    }
+
+    fn judged(fake: &Fake, current: &str) -> Result<UpdateCheck, UpdateMethod> {
+        check_installed(current, Some(Path::new(BUNDLE)), &|p| p == Path::new(BREW), fake, CHECK_TIME_LIMIT)
+    }
+
+    fn unknown_reason(check: Result<UpdateCheck, UpdateMethod>) -> String {
+        let Ok(UpdateCheck::Unknown { reason, .. }) = check else { panic!("{check:?}") };
+        reason
+    }
+
+    #[test]
+    fn a_cask_install_reads_the_tap_in_order_and_never_reaches_github() {
+        let fake = tap_check_script(out(0, &info_json("0.6.0")));
+        let check = judged(&fake, "0.5.3");
+        assert_eq!(
+            check,
+            Ok(UpdateCheck::Available { current: "0.5.3".into(), latest: "0.6.0".into(), method: UpdateMethod::Brew })
+        );
+        // Only these programs run, and the answer needs no HTTP (nothing here can make one).
+        assert_eq!(
+            *fake.calls.borrow(),
+            [
+                format!("{BREW} list --cask binone"),
+                format!("{BREW} --repo unagents/tap"),
+                "/usr/bin/xcode-select -p".to_owned(),
+                format!("/usr/bin/git -C {TAP_DIR} pull --ff-only"),
+                INFO.to_owned(),
+            ]
+        );
+        // Only `brew info` is told not to update by itself.
+        let envs = fake.envs.borrow();
+        assert_eq!(envs[4], [("HOMEBREW_NO_AUTO_UPDATE".to_owned(), "1".to_owned())]);
+        assert!(envs[..4].iter().all(Vec::is_empty));
+        assert!(fake
+            .calls
+            .borrow()
+            .iter()
+            .all(|c| !c.contains("update") || c.contains("--ff-only") || c.contains("NO_AUTO")));
+    }
+
+    #[test]
+    fn the_version_in_the_tap_is_compared_as_numbers() {
+        let latest = |current: &str, tap: &str| judged(&tap_check_script(out(0, &info_json(tap))), current);
+        assert!(matches!(latest("0.9.0", "0.10.0"), Ok(UpdateCheck::Available { .. })));
+        assert_eq!(
+            latest("0.5.3", "0.5.3"),
+            Ok(UpdateCheck::UpToDate { current: "0.5.3".into(), latest: "0.5.3".into() })
+        );
+        assert_eq!(
+            latest("0.5.3", "0.5.2"),
+            Ok(UpdateCheck::UpToDate { current: "0.5.3".into(), latest: "0.5.2".into() })
+        );
+        assert!(matches!(latest("0.5.3-dev", "0.6.0"), Ok(UpdateCheck::Unknown { .. })));
+    }
+
+    #[test]
+    fn a_tap_that_cannot_be_taken_in_is_unknown_and_its_old_version_is_not_read() {
+        type Script = Vec<Result<RunOutput, String>>;
+        let cases: [(&str, Script, &str); 6] = [
+            (
+                "no tools",
+                vec![out(0, "/b"), out(2, "")],
+                "Command Line Tools が無いので tap を更新できません（git は呼んでいません）",
+            ),
+            ("tools cannot run", vec![out(0, "/b"), Err("x".into())], "Command Line Tools が無いので"),
+            (
+                "pull times out",
+                vec![out(0, "/b"), out(0, ""), stopped("")],
+                "tap unagents/tap は更新できませんでした（tap の更新が時間切れになりました",
+            ),
+            (
+                "pull fails",
+                vec![out(0, "/b"), out(0, ""), out(1, "")],
+                "tap unagents/tap は更新できませんでした（git pull が終了 code 1 で失敗しました）",
+            ),
+            ("no directory", vec![out(1, "")], "tap unagents/tap は更新できませんでした（tap の場所が分かりません）"),
+            (
+                "repo cannot start",
+                vec![Err("brew を起動できませんでした".into())],
+                "tap unagents/tap は更新できませんでした（brew を起動できませんでした）",
+            ),
+        ];
+        for (name, tap, expected) in cases {
+            let mut script = vec![out(0, BUNDLE)];
+            script.extend(tap);
+            // A script that would give a newer version if it were asked: it must not be.
+            script.push(out(0, &info_json("9.9.9")));
+            let fake = Fake::new(script);
+            let reason = unknown_reason(judged(&fake, "0.5.3"));
+            assert!(reason.contains(expected), "{name}: {reason}");
+            assert!(fake.calls.borrow().iter().all(|c| !c.contains(" info ")), "{name}: {:?}", fake.calls.borrow());
+        }
+    }
+
+    #[test]
+    fn the_failures_of_the_tap_have_their_own_kinds() {
+        let tap_failure = |tap: Vec<Result<RunOutput, String>>| {
+            let mut script = vec![out(0, BUNDLE)];
+            script.extend(tap);
+            let fake = Fake::new(script);
+            unknown_reason(judged(&fake, "0.5.3"))
+        };
+        assert_eq!(tap_failure(vec![out(0, "/b"), out(2, "")]), CheckFailure::NoCommandLineTools.text());
+        assert_eq!(
+            tap_failure(vec![out(0, "/b"), out(0, ""), stopped("")]),
+            CheckFailure::TapTimedOut("tap の更新が時間切れになりました（git pull は 60 秒まで）".into()).text()
+        );
+        assert_eq!(
+            tap_failure(vec![out(0, "/b"), out(0, ""), out(128, "")]),
+            CheckFailure::TapFailed("git pull が終了 code 128 で失敗しました".into()).text()
+        );
+    }
+
+    #[test]
+    fn a_brew_info_that_cannot_be_read_is_unknown_with_a_reason() {
+        let bad: [(&str, Result<RunOutput, String>); 9] = [
+            ("fails", out(1, "Error: Cask 'binone' is unavailable")),
+            ("stopped", stopped("")),
+            ("cannot start", Err("x".into())),
+            ("not json", out(0, "Warning")),
+            ("no casks", out(0, r#"{"casks":[]}"#)),
+            ("no casks key", out(0, "{}")),
+            ("no version", out(0, r#"{"casks":[{"token":"binone"}]}"#)),
+            ("version is not a version", out(0, &info_json("latest"))),
+            ("version has a suffix", out(0, &info_json("0.6.0,abc"))),
+        ];
+        for (name, info) in bad {
+            let reason = unknown_reason(judged(&tap_check_script(info), "0.5.3"));
+            assert!(reason.starts_with("tap の版を読めません（"), "{name}: {reason}");
+        }
+        let reason = unknown_reason(judged(&tap_check_script(out(0, "{}")), "0.5.3"));
+        assert_eq!(reason, "tap の版を読めません（cask が見つかりません）");
+        let reason = unknown_reason(judged(&tap_check_script(out(0, &info_json("latest"))), "0.5.3"));
+        assert!(reason.contains("「latest」は X.Y.Z の形ではありません"), "{reason}");
+    }
+
+    #[test]
+    fn an_app_the_cask_did_not_install_is_checked_as_before() {
+        // No Homebrew: nothing is run.
+        let fake = Fake::new(vec![]);
+        assert_eq!(
+            check_installed("0.5.3", Some(Path::new(BUNDLE)), &|_| false, &fake, CHECK_TIME_LIMIT),
+            Err(UpdateMethod::Manual { reason: ManualReason::NoBrew })
+        );
+        // A development build: nothing is run.
+        assert_eq!(
+            check_installed("0.5.3", None, &|_| true, &fake, CHECK_TIME_LIMIT),
+            Err(UpdateMethod::Manual { reason: ManualReason::NotInstalledByCask })
+        );
+        assert!(fake.calls.borrow().is_empty());
+        // The cask is in neither brew: both are asked, then GitHub's way.
+        let fake = Fake::new(vec![out(1, "Error"), out(1, "Error")]);
+        assert_eq!(
+            check_installed("0.5.3", Some(Path::new(BUNDLE)), &|_| true, &fake, CHECK_TIME_LIMIT),
+            Err(UpdateMethod::Manual { reason: ManualReason::NotInstalledByCask })
+        );
+        assert_eq!(fake.calls.borrow().len(), 2);
+        // The judgment is made at each check: a second check asks again.
+        let fake = Fake::new(vec![out(1, ""), out(1, "")]);
+        for _ in 0..2 {
+            let _ =
+                check_installed("0.5.3", Some(Path::new(BUNDLE)), &|p| p == Path::new(BREW), &fake, CHECK_TIME_LIMIT);
+        }
+        assert_eq!(fake.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn the_check_shares_one_limit_over_the_judgment_the_tap_and_the_info() {
+        let fake = tap_check_script(out(0, &info_json("0.5.3")));
+        judged(&fake, "0.5.3").unwrap();
+        let limits = fake.limits.borrow();
+        assert_eq!(limits.len(), 5);
+        assert_eq!(limits[0], LIST_TIME_LIMIT);
+        assert!(limits[1] <= CHECK_TIME_LIMIT && limits[1] > CHECK_TIME_LIMIT - Duration::from_secs(5));
+        assert!(
+            limits[2] <= LIST_TIME_LIMIT && limits[3] <= TAP_PULL_TIME_LIMIT && limits[4] <= limits[1],
+            "{limits:?}"
+        );
+        assert_eq!(CHECK_TIME_LIMIT, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_check_and_an_update_do_not_run_together_and_touch_nothing() {
+        let gate = UpdateGate::default();
+        let fake = Arc::new(Mutex::new(Vec::<String>::new()));
+        // An update is running: a check is answered busy and runs nothing.
+        let running = gate.enter();
+        let seen = Arc::clone(&fake);
+        let answer = run(run_gated(&gate, UpdateCheck::Busy, move || {
+            seen.lock().unwrap().push("ran".into());
+            UpdateCheck::Busy
+        }));
+        assert_eq!(answer, Ok(UpdateCheck::Busy));
+        assert_eq!(serde_json::to_string(&UpdateCheck::Busy).unwrap(), r#"{"state":"busy"}"#);
+        // A check is running: an update is answered busy, and `work` is not called.
+        assert_eq!(run(run_exclusive(&gate, || panic!("must not run"))), Ok(UpdateOutcome::Busy));
+        assert!(fake.lock().unwrap().is_empty());
+        drop(running);
+        // Open again: the check runs and then leaves the gate open.
+        let ran = run(run_gated(&gate, UpdateCheck::Busy, || UpdateCheck::UpToDate {
+            current: "1.0.0".into(),
+            latest: "1.0.0".into(),
+        }));
+        assert!(matches!(ran, Ok(UpdateCheck::UpToDate { .. })));
+        assert!(gate.enter().is_some());
+    }
+
     #[cfg(unix)]
     mod system {
         use super::*;
@@ -1154,6 +1513,53 @@ mod tests {
             let started = Instant::now();
             let answer = SystemRunner.run(Path::new("/bin/sh"), &["-c", script], &[], limit);
             (answer, started.elapsed())
+        }
+
+        /// Every program is a shell that starts a child that ignores TERM, and says its pid.
+        struct Hanging(RefCell<Vec<String>>);
+
+        impl Runner for Hanging {
+            fn run(&self, _: &Path, _: &[&str], _: &[(&str, &str)], limit: Duration) -> Result<RunOutput, String> {
+                let answer = SystemRunner.run(
+                    Path::new("/bin/sh"),
+                    &["-c", "trap '' TERM; sleep 300 & echo child=$!; wait"],
+                    &[],
+                    limit,
+                )?;
+                self.0.borrow_mut().push(answer.text.clone());
+                Ok(answer)
+            }
+        }
+
+        #[test]
+        fn a_check_that_runs_out_of_time_leaves_no_child() {
+            let hanging = Hanging(RefCell::new(Vec::new()));
+            let started = Instant::now();
+            // The one limit is made short; the tap's first step is the one that hangs.
+            let check = check_tap("0.5.3", Path::new(BREW), &hanging, Instant::now() + Duration::from_millis(400));
+            let UpdateCheck::Unknown { reason, .. } = check else { panic!("{check:?}") };
+            assert!(reason.contains("時間切れ"), "{reason}");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            let texts = hanging.0.borrow();
+            assert_eq!(texts.len(), 1, "{texts:?}");
+            let pid: u32 = texts[0]
+                .split("child=")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap();
+            let mut gone = false;
+            for _ in 0..100 {
+                if !alive(pid) {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !gone {
+                let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+            assert!(gone, "the child {pid} outlived the time-out");
         }
 
         #[test]
@@ -1242,7 +1648,10 @@ mod tests {
 
         #[test]
         fn what_was_written_just_before_the_stop_is_kept_to_its_end() {
-            let (answer, _) = sh("trap '' TERM; i=0; while [ $i -lt 20 ]; do echo line$i; i=$((i+1)); done; echo last-line; exec sleep 300", Duration::from_millis(500));
+            let (answer, _) = sh(
+                "trap '' TERM; i=0; while [ $i -lt 20 ]; do echo line$i; i=$((i+1)); done; echo last-line; exec sleep 300",
+                Duration::from_millis(500),
+            );
             let output = answer.unwrap();
             assert!(output.timed_out);
             assert!(output.text.trim_end().ends_with("last-line"), "{:?}", output.text);
