@@ -8,6 +8,7 @@ import {
   DELETE_CONFIRM,
   canCloseDelete,
   canSendDelete,
+  leavesOnClose,
   deleteConfirmation,
   stepDelete,
   type DeleteEvent,
@@ -20,6 +21,8 @@ const emit = defineEmits<{
   close: [];
   /** The request was deleted. */
   deleted: [];
+  /** The dialog was closed after "already gone": the screen showing this request leaves it. */
+  gone: [];
   /** The request may be gone or half gone: read the list again. */
   settled: [];
 }>();
@@ -31,7 +34,9 @@ const confirmation = computed(() => deleteConfirmation(props.target));
 const canClose = computed(() => canCloseDelete(state.value));
 
 watch(open, (value) => {
-  if (!value) emit("close");
+  if (value) return;
+  if (leavesOnClose(state.value)) emit("gone");
+  else emit("close");
 });
 // A way out of the screen is refused while the call is in flight: its answer is shown here.
 onBeforeRouteLeave(() => canCloseDelete(state.value));

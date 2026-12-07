@@ -39,7 +39,7 @@ function refresh() {
 }
 function askDelete() {
   const d = detail.value;
-  if (d) deleting.value = { id: id.value, title: d.request.title, change: d.request.change_ref ?? null, lane: d.lane ?? "" };
+  if (d) deleting.value = { id: id.value, title: d.request.title ?? "", change: d.request.change_ref ?? null, lane: d.lane ?? "" };
 }
 function deleted() {
   deleting.value = null;
@@ -169,7 +169,7 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
           </section>
 
           <UnsupportedNotice v-if="deleteUnsupported" what="依頼の削除" />
-          <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @deleted="deleted" @settled="refresh" />
+          <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @gone="deleted" @deleted="deleted" @settled="refresh" />
 
           <UnsupportedNotice
             what="承認・修正の指示・質問への回答"

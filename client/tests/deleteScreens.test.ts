@@ -68,6 +68,17 @@ describe("what happens after the answer", () => {
     expect(detail).toMatch(/function deleted\(\) \{[^}]*navigateTo\("\/requests"\)/);
     expect(edit).toMatch(/function deleted\(\) \{[^}]*navigateTo\("\/requests"\)/);
   });
+  it("leaves for /requests when the dialog is closed after 'already gone', on the two screens of one request", () => {
+    expect(detail).toMatch(/@gone="deleted"/);
+    expect(edit).toMatch(/@gone="deleted"/);
+    expect(swimlane).toContain('@gone="deleting = null"');
+    expect(modal).toContain("leavesOnClose(state.value)");
+    expect(modal).toContain('emit("gone")');
+  });
+  it("shows （題名なし） for a request whose title is null", () => {
+    expect(detail).toContain('title: d.request.title ?? ""');
+    expect(modal).toContain('confirmation.title || "（題名なし）"');
+  });
   it("removes the request from the sample server's lists, for good", async () => {
     const server = createSampleServer();
     const before = (await call(server, "requests", {})) as { id: string }[];

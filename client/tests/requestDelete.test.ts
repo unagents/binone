@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   DELETE_CONFIRM,
   canCloseDelete,
+  afterDelete,
   canSendDelete,
+  leavesOnClose,
   deleteConfirmation,
   describeDeleteError,
   shouldSettle,
@@ -75,12 +77,37 @@ describe("the dialog's phases", () => {
     const step = stepDelete({ phase: "sending" }, { type: "failed", error: err("conflict", "not_deletable") });
     expect(step.send).toBe(false);
     expect(step.emit).toBeNull();
-    expect(step.state).toEqual({ phase: "failed", message: "todo より先に進んでいるため削除できません。", detail: "server text", settle: false });
+    expect(step.state).toEqual({ phase: "failed", message: "todo より先に進んでいるため削除できません。", detail: "server text", settle: false, after: "none" });
     expect(canCloseDelete(step.state)).toBe(true);
     // a failed dialog does not send again by itself, nor by a stray confirm
     expect(stepDelete(step.state, { type: "confirm" }).send).toBe(false);
   });
   it("ignores an answer that arrives when nothing is being sent", () => {
     expect(stepDelete(DELETE_CONFIRM, { type: "succeeded" })).toEqual({ state: DELETE_CONFIRM, send: false, emit: null });
+  });
+});
+
+describe("what a screen does after each answer", () => {
+  it("leaves for the list on success and on 'already gone', reads again when the outcome is unknown or partial, and does nothing otherwise", () => {
+    expect(afterDelete({ type: "succeeded" })).toBe("leave");
+    expect(afterDelete({ type: "failed", error: err("not_found") })).toBe("leave");
+    expect(afterDelete({ type: "failed", error: err("outcome_unknown") })).toBe("reload");
+    expect(afterDelete({ type: "failed", error: err("conflict", "outcome_unknown") })).toBe("reload");
+    expect(afterDelete({ type: "failed", error: err("conflict", "delete_failed") })).toBe("reload");
+    expect(afterDelete({ type: "failed", error: err("conflict", "not_deletable") })).toBe("none");
+    expect(afterDelete({ type: "failed", error: err("external_unavailable") })).toBe("none");
+  });
+  it("leaves when the dialog is closed after not_found, and not after an unknown outcome", () => {
+    const sending = stepDelete(DELETE_CONFIRM, { type: "confirm" }).state;
+    const gone = stepDelete(sending, { type: "failed", error: err("not_found") });
+    expect(gone.state).toMatchObject({ phase: "failed", settle: true, after: "leave" });
+    expect(leavesOnClose(gone.state)).toBe(true);
+    const unknown = stepDelete(sending, { type: "failed", error: err("outcome_unknown") });
+    expect(leavesOnClose(unknown.state)).toBe(false);
+    expect(leavesOnClose(stepDelete(sending, { type: "failed", error: err("conflict", "delete_failed") }).state)).toBe(false);
+    expect(leavesOnClose(DELETE_CONFIRM)).toBe(false);
+  });
+  it("shows an empty title as the confirmation's fallback wording (see the modal)", () => {
+    expect(deleteConfirmation({ id: "r1", title: "", change: null, lane: "draft" }).title).toBe("");
   });
 });

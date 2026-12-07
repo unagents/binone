@@ -304,7 +304,7 @@ async function createProject() {
         </template>
 
         <UnsupportedNotice v-if="deleteUnsupported && base" what="依頼の削除" />
-        <RequestDeleteModal v-if="deleting && deleteTarget" :key="deleteTarget.id" :target="deleteTarget" @close="deleting = false" @deleted="deleted" @settled="base && loadDeletable([base.id])" />
+        <RequestDeleteModal v-if="deleting && deleteTarget" :key="deleteTarget.id" :target="deleteTarget" @close="deleting = false" @gone="deleted" @deleted="deleted" @settled="base && loadDeletable([base.id])" />
         <p v-if="storeText" class="text-xs text-muted" data-testid="save-target">{{ storeText }}</p>
         <p v-if="loading" class="text-sm text-muted" data-testid="loading">読み込んでいます…</p>
         <UAlert v-if="loadError && !canStartEditing(loadError)" color="warning" variant="subtle" :title="describeOpenFailure(loadError).title" :description="describeOpenFailure(loadError).reason" data-testid="open-failed" />

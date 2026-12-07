@@ -53,12 +53,28 @@ export function shouldSettle(error: Pick<ApiError, "kind" | "reason">): boolean 
   return error.kind === "not_found" || error.kind === "outcome_unknown" || error.reason === "outcome_unknown" || error.reason === "delete_failed";
 }
 
+/** What a screen does with an answer: `leave` (the request is gone: go to the list), `reload` (it may be gone or half gone: read again), `none`. */
+export type AfterDelete = "leave" | "reload" | "none";
+
+/** `not_found` means it is already gone (leave); an unknown or partial outcome is read again; other failures change nothing. */
+export function afterDelete(result: { type: "succeeded" } | { type: "failed"; error: Pick<ApiError, "kind" | "reason"> }): AfterDelete {
+  if (result.type === "succeeded") return "leave";
+  const { error } = result;
+  if (error.kind === "not_found" && !error.reason) return "leave";
+  return shouldSettle(error) ? "reload" : "none";
+}
+
 export type DeletePhase =
   | { phase: "confirm" }
   | { phase: "sending" }
-  | { phase: "failed"; message: string; detail: string; settle: boolean };
+  | { phase: "failed"; message: string; detail: string; settle: boolean; after: AfterDelete };
 
 export const DELETE_CONFIRM: DeletePhase = { phase: "confirm" };
+
+/** When the dialog is closed after a failure that found the request already gone, the screen leaves for the list. */
+export function leavesOnClose(state: DeletePhase): boolean {
+  return state.phase === "failed" && state.after === "leave";
+}
 
 /** The dialog may be closed unless a deletion is on its way. */
 export function canCloseDelete(state: DeletePhase): boolean {
@@ -83,7 +99,7 @@ export function stepDelete(state: DeletePhase, event: DeleteEvent): DeleteStep {
   if (event.type === "succeeded") return { state: DELETE_CONFIRM, send: false, emit: "deleted" };
   const { error } = event;
   return {
-    state: { phase: "failed", message: describeDeleteError(error), detail: error.detail, settle: shouldSettle(error) },
+    state: { phase: "failed", message: describeDeleteError(error), detail: error.detail, settle: shouldSettle(error), after: afterDelete(event) },
     send: false,
     emit: null,
   };

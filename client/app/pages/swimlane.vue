@@ -278,7 +278,7 @@ function deleted() {
     <UnsupportedNotice what="エージェントによる点検と質疑" missing="draft の問題をエージェントが調べ、モーダルで質疑する仕組み（サーバー・エージェントの接続）。今はサーバーの検証だけ行います" />
 
     <UnsupportedNotice v-if="deleteUnsupported" what="依頼の削除" />
-    <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @deleted="deleted" @settled="refresh" />
+    <RequestDeleteModal v-if="deleting" :key="deleting.id" :target="deleting" @close="deleting = null" @gone="deleting = null" @deleted="deleted" @settled="refresh" />
     <SwimlaneSubmitModal v-if="batch" :items="batch" @close="batchClosed" @settled="batchSettled" />
   </ScreenFrame>
 </template>
