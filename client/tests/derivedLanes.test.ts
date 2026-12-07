@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { LaneDef, RequestLaneRow, RequestSummary } from "../app/types/binone";
 import { readLaneRows } from "../app/utils/api/lanes";
 import { createSampleServer } from "../app/utils/api/sample";
+import { laneText } from "../app/utils/requests";
 import { requestRoute } from "../app/utils/routes";
 import { EMPTY_FILTER, applyFilter, buildBoard, groupItems } from "../app/utils/swimlane";
 
@@ -39,6 +40,21 @@ describe("every lane the server derives is shown as that lane", () => {
     const listed = (await server("api_call", { op: "requests", args: {} })) as RequestSummary[];
     expect(new Set(listed.map((r) => r.lane))).toEqual(new Set(lanes.map((r) => r.lane)));
     expect(Object.fromEntries(lanes.map((r) => [r.id, r.lane]))).toEqual(Object.fromEntries(listed.map((r) => [r.id, r.lane])));
+  });
+});
+
+describe("a lane the settings do not have is kept as the server returned it", () => {
+  it("request list keeps the row's lane and laneText shows it", async () => {
+    const rows = await readLaneRows({ requestLanes: async () => [laneRow("review"), laneRow("todo")] });
+    expect(rows.map((r) => r.lane)).toEqual(["review", "todo"]);
+    expect(laneText("review", defs)).toBe("review");
+  });
+  it("swimlane: the card is in no column and is set apart as an unconfigured lane's", () => {
+    const board = buildBoard([summary("review")], defs, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    expect(board.columns.map((c) => c.lane)).toEqual(LANES);
+    for (const column of board.columns) expect(column.groups.flatMap((g) => g.items)).toEqual([]);
+    expect(board.orphans.map((i) => i.id)).toEqual(["id_review"]);
+    expect(board.orphans[0]?.lane).toBe("review");
   });
 });
 
