@@ -253,6 +253,8 @@ pub struct RunOutput {
     pub code: Option<i32>,
     /// Standard output, then standard error (what there was when the program was stopped, too).
     pub text: String,
+    /// Standard output alone (what a program that prints JSON on it and warnings on stderr needs).
+    pub stdout: String,
     /// The program did not finish within its time limit and was killed.
     pub timed_out: bool,
 }
@@ -359,9 +361,10 @@ impl Runner for SystemRunner {
         // The pipes reach their end once the program (and its children) are gone; wait for the
         // tail of the output, but only a short while.
         drain(vec![out_reader, err_reader], DRAIN_LIMIT);
-        let mut text = text_of(&stdout);
+        let stdout = text_of(&stdout);
+        let mut text = stdout.clone();
         text.push_str(&text_of(&stderr));
-        Ok(RunOutput { code, text, timed_out })
+        Ok(RunOutput { code, text, stdout, timed_out })
     }
 }
 
@@ -413,7 +416,7 @@ pub fn plan(bundle: Option<&Path>, exists: &dyn Fn(&Path) -> bool, runner: &dyn 
     let bundle = bundle.to_string_lossy();
     let mut chosen: Option<PathBuf> = None;
     for brew in brews {
-        let Ok(RunOutput { code: Some(0), timed_out: false, text }) = runner.run(&brew, &["list", "--cask", CASK], &[], list_limit) else {
+        let Ok(RunOutput { code: Some(0), timed_out: false, text, .. }) = runner.run(&brew, &["list", "--cask", CASK], &[], list_limit) else {
             continue;
         };
         // `brew list --cask` prints the paths of what the cask installed, the app among them.
@@ -477,7 +480,7 @@ enum TapFailure {
 fn refresh_tap(brew: &Path, runner: &dyn Runner, deadline: Instant) -> Result<(), TapFailure> {
     let left = || deadline.saturating_duration_since(Instant::now());
     let dir = match runner.run(brew, &["--repo", TAP], &[], left()) {
-        Ok(RunOutput { code: Some(0), timed_out: false, text }) => last_line(&text).map(str::to_owned),
+        Ok(RunOutput { code: Some(0), timed_out: false, text, .. }) => last_line(&text).map(str::to_owned),
         Ok(RunOutput { timed_out: true, .. }) => {
             return Err(TapFailure::TimedOut("tap の場所を調べている間に時間切れになりました".into()))
         }
@@ -561,18 +564,26 @@ pub fn check_tap(current: &str, brew: &Path, runner: &dyn Runner, deadline: Inst
         return unknown(failure.into());
     }
     let info = format!("{TAP}/{CASK}");
-    let left = deadline.saturating_duration_since(Instant::now());
+    let left = deadline.saturating_duration_since(Instant::now()).min(LIST_TIME_LIMIT);
     let latest = match runner.run(brew, &["info", "--cask", "--json=v2", &info], &UPGRADE_ENV, left) {
-        Ok(RunOutput { code: Some(0), timed_out: false, text }) => tap_version(&text),
+        // JSON is read from stdout alone: a warning on stderr with code 0 must not spoil it.
+        Ok(RunOutput { code: Some(0), timed_out: false, stdout, .. }) => tap_version(&stdout),
         Ok(RunOutput { timed_out: true, .. }) => {
             Err(CheckFailure::TapAnswer("brew info が時間切れになりました".into()))
         }
-        Ok(RunOutput { code, .. }) => Err(CheckFailure::TapAnswer(match code {
-            Some(code) => {
-                format!("brew info が終了 code {code} で失敗しました（cask が見つからないなど）")
+        Ok(RunOutput { code, text, .. }) => {
+            let mut reason = match code {
+                Some(code) => format!("brew info が終了 code {code} で失敗しました（cask が見つからないなど）"),
+                None => "brew info が途中で止まりました".to_owned(),
+            };
+            // Why brew refused (an untrusted tap, for one) is in the end of what it printed.
+            let end = tail(&text);
+            if !end.is_empty() {
+                reason.push('\n');
+                reason.push_str(&end);
             }
-            None => "brew info が途中で止まりました".to_owned(),
-        })),
+            Err(CheckFailure::TapAnswer(reason))
+        }
         Err(text) => Err(CheckFailure::TapAnswer(text)),
     };
     match latest {
@@ -629,14 +640,14 @@ pub fn run_update(plan: &Plan, latest: &str, runner: &dyn Runner, limit: Duratio
     let finished = |ok, code, output: String, timed_out| UpdateOutcome::Finished { ok, code, step: step.clone(), output, timed_out, note: note.clone() };
     let (code, text) = match runner.run(brew, &UPGRADE_ARGS, &UPGRADE_ENV, left()) {
         Err(text) => return finished(false, None, text, false),
-        Ok(RunOutput { code, text, timed_out }) if timed_out || code != Some(0) => return finished(false, code, tail(&text), timed_out),
+        Ok(RunOutput { code, text, timed_out, .. }) if timed_out || code != Some(0) => return finished(false, code, tail(&text), timed_out),
         Ok(RunOutput { code, text, .. }) => (code, text),
     };
 
     let latest = Version::parse(latest);
     let shown = latest.map_or_else(|| "不明".to_owned(), |v| v.to_string());
     let verdict = match runner.run(brew, &["list", "--cask", "--versions", CASK], &[], left()) {
-        Ok(RunOutput { code: Some(0), timed_out: false, text }) => {
+        Ok(RunOutput { code: Some(0), timed_out: false, text, .. }) => {
             let versions = installed_versions(&text);
             match (latest, versions.as_slice()) {
                 (Some(latest), versions) if versions.contains(&latest) => None,
@@ -704,6 +715,26 @@ where
         return Ok(busy);
     };
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| format!("更新を実行できませんでした（{e}）"))
+}
+
+/// The check, as lib.rs runs it: the gate is taken first (`Busy` at once when it is not free), then
+/// `judge` (which waits for programs) runs off the async threads. `Err(method)` from it is an app
+/// the cask did not install: `github` checks it, with the gate still held. However the check ends
+/// (a failure, a timeout, a panic) the gate is open again afterwards.
+pub async fn run_check<J, G, GFut>(gate: &UpdateGate, current: String, judge: J, github: G) -> UpdateCheck
+where
+    J: FnOnce() -> Result<UpdateCheck, UpdateMethod> + Send + 'static,
+    G: FnOnce(UpdateMethod) -> GFut,
+    GFut: std::future::Future<Output = UpdateCheck>,
+{
+    let Some(_running) = gate.enter() else {
+        return UpdateCheck::Busy;
+    };
+    match tauri::async_runtime::spawn_blocking(judge).await {
+        Ok(Ok(check)) => check,
+        Ok(Err(method)) => github(method).await,
+        Err(e) => UpdateCheck::Unknown { current, reason: format!("確認を実行できませんでした（{e}）") },
+    }
 }
 
 impl Drop for UpdateRunning<'_> {
@@ -892,11 +923,11 @@ mod tests {
     }
 
     fn out(code: i32, text: &str) -> Result<RunOutput, String> {
-        Ok(RunOutput { code: Some(code), text: text.to_owned(), timed_out: false })
+        Ok(RunOutput { code: Some(code), text: text.to_owned(), stdout: text.to_owned(), timed_out: false })
     }
 
     fn stopped(text: &str) -> Result<RunOutput, String> {
-        Ok(RunOutput { code: None, text: text.to_owned(), timed_out: true })
+        Ok(RunOutput { code: None, text: text.to_owned(), stdout: text.to_owned(), timed_out: true })
     }
 
     fn brew() -> Plan {
@@ -1114,7 +1145,7 @@ mod tests {
             UpdateOutcome::Finished { ok: false, code: Some(1), step: "brew upgrade --cask binone".into(), output: "Error: Cask 'binone' is not installed".into(), timed_out: false, note: None }
         );
 
-        let killed = update_script(Ok(RunOutput { code: None, text: String::new(), timed_out: false }), out(0, ""));
+        let killed = update_script(Ok(RunOutput { code: None, text: String::new(), stdout: String::new(), timed_out: false }), out(0, ""));
         let (ok, code, ..) = finished(run_update(&brew(), "0.3.0", &killed, LIMIT));
         assert!(!ok && code.is_none());
 
@@ -1505,6 +1536,191 @@ mod tests {
         assert!(gate.enter().is_some());
     }
 
+    // --- The details of `brew info` ----------------------------------------------------------
+
+    /// What a check of a cask install leaves of the calls to `brew info`: its limit.
+    fn info_limit(deadline: Instant) -> Duration {
+        let fake = Fake::new({
+            let mut script = tap_ok();
+            script.push(out(0, &info_json("0.5.3")));
+            script
+        });
+        check_tap("0.5.3", Path::new(BREW), &fake, deadline);
+        let limits = fake.limits.borrow();
+        assert_eq!(limits.len(), 4);
+        limits[3]
+    }
+
+    #[test]
+    fn brew_info_gets_at_most_ten_seconds_of_the_whole_limit() {
+        // Plenty of the whole limit left: not more than LIST_TIME_LIMIT is given.
+        assert_eq!(LIST_TIME_LIMIT, Duration::from_secs(10));
+        assert_eq!(info_limit(Instant::now() + CHECK_TIME_LIMIT), LIST_TIME_LIMIT);
+        // Less than that left: what is left.
+        let short = info_limit(Instant::now() + Duration::from_secs(4));
+        assert!(short <= Duration::from_secs(4) && short > Duration::from_secs(3), "{short:?}");
+    }
+
+    fn split(code: i32, stdout: &str, stderr: &str) -> Result<RunOutput, String> {
+        Ok(RunOutput { code: Some(code), text: format!("{stdout}{stderr}"), stdout: stdout.to_owned(), timed_out: false })
+    }
+
+    #[test]
+    fn brew_info_is_read_from_stdout_alone() {
+        let json = info_json("0.6.0");
+        // A warning on stderr (code 0) is not part of the JSON.
+        let fake = tap_check_script(split(0, &json, "Warning: something odd about the tap\n"));
+        assert_eq!(
+            judged(&fake, "0.5.3"),
+            Ok(UpdateCheck::Available { current: "0.5.3".into(), latest: "0.6.0".into(), method: UpdateMethod::Brew })
+        );
+        // And what stdout holds that is not JSON is still refused, whatever stderr says.
+        let fake = tap_check_script(split(0, "Warning", &json));
+        assert!(unknown_reason(judged(&fake, "0.5.3")).starts_with("tap の版を読めません（"));
+    }
+
+    #[test]
+    fn a_failing_brew_info_shows_the_end_of_what_brew_printed() {
+        let refused = "Error: Refusing to load cask unagents/tap/binone from untrusted tap unagents/tap.\n\
+                       Run `brew trust --cask unagents/tap/binone` or `brew trust unagents/tap` to trust it.\n";
+        let fake = tap_check_script(split(1, "", refused));
+        let reason = unknown_reason(judged(&fake, "0.5.3"));
+        assert!(reason.contains("終了 code 1 で失敗しました"), "{reason}");
+        assert!(reason.contains("Error: Refusing to load cask unagents/tap/binone from untrusted tap unagents/tap."), "{reason}");
+        assert!(reason.contains("Run `brew trust --cask unagents/tap/binone` or `brew trust unagents/tap` to trust it."), "{reason}");
+        // Only brew info, and nothing that trusts: the app never runs `brew trust`.
+        assert!(fake.calls.borrow().iter().all(|c| !c.contains(" trust")), "{:?}", fake.calls.borrow());
+        // It is cut as an update's output is: the last lines, and no more characters than that.
+        let long = (1..=100).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let reason = unknown_reason(judged(&tap_check_script(split(1, "", &long)), "0.5.3"));
+        assert!(reason.contains("line 100") && reason.contains("line 81") && !reason.contains("line 80"), "{reason}");
+        let reason = unknown_reason(judged(&tap_check_script(split(1, "", &"x".repeat(10_000))), "0.5.3"));
+        assert!(reason.chars().count() < OUTPUT_TAIL_CHARS + 200, "{}", reason.chars().count());
+        // A brew that printed nothing adds nothing.
+        let reason = unknown_reason(judged(&tap_check_script(out(1, "")), "0.5.3"));
+        assert!(!reason.contains('\n'), "{reason}");
+    }
+
+    // --- The check as the command runs it ---------------------------------------------------
+
+    fn up_to_date() -> Result<UpdateCheck, UpdateMethod> {
+        Ok(UpdateCheck::UpToDate { current: "1.0.0".into(), latest: "1.0.0".into() })
+    }
+
+    async fn github_not_asked(_: UpdateMethod) -> UpdateCheck {
+        panic!("GitHub must not be asked")
+    }
+
+    #[test]
+    fn the_check_runs_off_the_async_threads() {
+        let polled = Arc::new(Mutex::new(None));
+        let judged_on = Arc::new(Mutex::new(None));
+        let gate = UpdateGate::default();
+        let (p, j) = (Arc::clone(&polled), Arc::clone(&judged_on));
+        let answer = run(async {
+            *p.lock().unwrap() = Some(std::thread::current().id());
+            run_check(
+                &gate,
+                "1.0.0".into(),
+                move || {
+                    *j.lock().unwrap() = Some(std::thread::current().id());
+                    up_to_date()
+                },
+                github_not_asked,
+            )
+            .await
+        });
+        assert!(matches!(answer, UpdateCheck::UpToDate { .. }));
+        let (polled, judged_on) = (polled.lock().unwrap().unwrap(), judged_on.lock().unwrap().unwrap());
+        assert_ne!(polled, judged_on, "the judgment ran on the thread that polls the future");
+    }
+
+    #[test]
+    fn overlapping_checks_take_the_tap_in_once_and_the_later_one_is_busy() {
+        let gate = Arc::new(UpdateGate::default());
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let (gate, calls) = (Arc::clone(&gate), Arc::clone(&calls));
+            std::thread::spawn(move || {
+                run(run_check(
+                    &gate,
+                    "0.5.3".into(),
+                    move || {
+                        started_tx.send(()).unwrap();
+                        released.recv().unwrap();
+                        let fake = tap_check_script(out(0, &info_json("0.5.3")));
+                        let check = judged(&fake, "0.5.3");
+                        calls.lock().unwrap().extend(fake.calls.borrow().iter().cloned());
+                        check
+                    },
+                    github_not_asked,
+                ))
+            })
+        };
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The first is inside its work: the second is answered at once and runs nothing.
+        let seen = Arc::clone(&calls);
+        let second = run(run_check(
+            &gate,
+            "0.5.3".into(),
+            move || {
+                seen.lock().unwrap().push("second ran".into());
+                up_to_date()
+            },
+            github_not_asked,
+        ));
+        assert_eq!(second, UpdateCheck::Busy);
+        release.send(()).unwrap();
+        let first = first.join().unwrap();
+        assert!(matches!(first, UpdateCheck::UpToDate { .. }), "{first:?}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|c| c.contains("pull --ff-only")).count(), 1, "{calls:?}");
+        assert!(!calls.iter().any(|c| c == "second ran"));
+        assert!(gate.enter().is_some());
+    }
+
+    #[test]
+    fn the_gate_is_open_again_however_the_check_ends() {
+        let gate = UpdateGate::default();
+        type Judge = Box<dyn FnOnce() -> Result<UpdateCheck, UpdateMethod> + Send>;
+        let endings: [(&str, Judge); 5] = [
+            ("success", Box::new(|| judged(&tap_check_script(out(0, &info_json("0.6.0"))), "0.5.3"))),
+            ("failure", Box::new(|| judged(&tap_check_script(out(1, "Error")), "0.5.3"))),
+            ("timeout", Box::new(|| judged(&tap_check_script(stopped("")), "0.5.3"))),
+            ("github", Box::new(|| Err(UpdateMethod::Manual { reason: ManualReason::NoBrew }))),
+            ("panic", Box::new(|| panic!("the check panicked"))),
+        ];
+        for (name, judge) in endings {
+            let answer = run(run_check(&gate, "0.5.3".into(), judge, |_| async {
+                UpdateCheck::UpToDate { current: "0.5.3".into(), latest: "0.5.3".into() }
+            }));
+            match name {
+                "success" => assert!(matches!(answer, UpdateCheck::Available { .. }), "{answer:?}"),
+                "github" => assert!(matches!(answer, UpdateCheck::UpToDate { .. }), "{answer:?}"),
+                "panic" => assert!(matches!(&answer, UpdateCheck::Unknown { reason, .. } if reason.contains("確認を実行できませんでした")), "{answer:?}"),
+                _ => assert!(matches!(answer, UpdateCheck::Unknown { .. }), "{name}: {answer:?}"),
+            }
+            assert!(gate.enter().is_some(), "the gate stayed closed after {name}");
+        }
+    }
+
+    #[test]
+    fn a_refused_check_opens_no_gate() {
+        let taken = UpdateGate::default();
+        let other = UpdateGate::default();
+        let _running = taken.enter();
+        let _other_running = other.enter();
+        for _ in 0..2 {
+            let answer = run(run_check(&taken, "1.0.0".into(), || panic!("must not run"), github_not_asked));
+            assert_eq!(answer, UpdateCheck::Busy);
+        }
+        // The one that runs stays closed, and so does the other gate that something else holds.
+        assert!(taken.enter().is_none());
+        assert!(other.enter().is_none());
+    }
+
     #[cfg(unix)]
     mod system {
         use super::*;
@@ -1569,6 +1785,37 @@ mod tests {
             assert_eq!(output.code, Some(3));
             assert!(!output.timed_out);
             assert!(output.text.contains("out") && output.text.contains("err"), "{:?}", output.text);
+        }
+
+        #[test]
+        fn stdout_is_kept_apart_from_stderr_and_text_is_both() {
+            let (answer, _) = sh("echo out; echo err >&2", Duration::from_secs(30));
+            let output = answer.unwrap();
+            assert_eq!(output.stdout, "out\n");
+            assert_eq!(output.text, "out\nerr\n");
+        }
+
+        /// A brew that prints the JSON on stdout and a warning on stderr, and ends with code 0.
+        struct WarningBrew;
+
+        impl Runner for WarningBrew {
+            fn run(&self, _: &Path, args: &[&str], _: &[(&str, &str)], limit: Duration) -> Result<RunOutput, String> {
+                if args.first() == Some(&"info") {
+                    let script = format!("echo 'Warning: the tap has a problem' >&2; cat <<'EOF'\n{}\nEOF", info_json("0.6.0"));
+                    SystemRunner.run(Path::new("/bin/sh"), &["-c", &script], &[], limit)
+                } else {
+                    out(0, &format!("{TAP_DIR}\n"))
+                }
+            }
+        }
+
+        #[test]
+        fn a_warning_on_stderr_of_a_real_brew_info_does_not_spoil_the_json() {
+            let check = check_tap("0.5.3", Path::new(BREW), &WarningBrew, Instant::now() + Duration::from_secs(60));
+            assert_eq!(
+                check,
+                UpdateCheck::Available { current: "0.5.3".into(), latest: "0.6.0".into(), method: UpdateMethod::Brew }
+            );
         }
 
         #[test]

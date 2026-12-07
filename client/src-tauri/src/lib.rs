@@ -153,29 +153,25 @@ fn app_bundle() -> Option<std::path::PathBuf> {
 /// gate with the update: while either runs, the other is answered `busy` and nothing is touched.
 #[tauri::command]
 async fn check_update(app: AppHandle, gate: State<'_, update::UpdateGate>) -> Result<update::UpdateCheck, String> {
-    let Some(_running) = gate.enter() else {
-        return Ok(update::UpdateCheck::Busy);
-    };
     let current = app.package_info().version.to_string();
-    let judged = {
-        let current = current.clone();
-        // Runs programs and waits for them: off the async threads.
-        tauri::async_runtime::spawn_blocking(move || {
+    let judged = current.clone();
+    let fallback = current.clone();
+    // Runs programs and waits for them: off the async threads (inside `run_check`).
+    Ok(update::run_check(
+        &gate,
+        current,
+        move || {
             update::check_installed(
-                &current,
+                &judged,
                 app_bundle().as_deref(),
                 &|path| path.is_file(),
                 &update::SystemRunner,
                 update::CHECK_TIME_LIMIT,
             )
-        })
-        .await
-    };
-    Ok(match judged {
-        Ok(Ok(check)) => check,
-        Ok(Err(method)) => update::check(&current, update::fetch_latest, || async move { method }).await,
-        Err(e) => update::UpdateCheck::Unknown { current, reason: format!("確認を実行できませんでした（{e}）") },
-    })
+        },
+        |method| async move { update::check(&fallback, update::fetch_latest, || async move { method }).await },
+    )
+    .await)
 }
 
 /// The update through Homebrew, or `manual` when it cannot be run from here (no Homebrew, or

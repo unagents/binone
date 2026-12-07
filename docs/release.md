@@ -37,12 +37,19 @@ For an app installed by the cask, GitHub's API is not used. Only the tap `unagen
 the same way the update does it (`brew --repo unagents/tap`; `/usr/bin/xcode-select -p`, so that
 `git` is not called without the Command Line Tools; `git pull --ff-only`, 60 seconds at most; never
 `brew update`), and the version of the cask is read from `HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask
---json=v2 unagents/tap/binone` (brew reads the Ruby file; it is not parsed here). It is compared with
+--json=v2 unagents/tap/binone` (brew reads the Ruby file; it is not parsed here; at most 10 seconds,
+or what is left of the 90; the JSON is read from its standard output alone, so a warning brew prints on
+standard error does not spoil it). It is compared with
 the running version as three numbers (`0.10.0` is newer than `0.9.0`); a version that is not a plain
 `X.Y.Z` is not a candidate. When the tap cannot be taken in (no Command Line Tools, the pull runs out
 of time or fails) or `brew info` cannot be read (no such cask, another shape, a version that is not
-`X.Y.Z`), the screen says "確認できません" with the reason in Japanese; the old version in the tap is
-never called the latest, and GitHub is not asked instead. The check has 90 seconds in all (the
+`X.Y.Z`), the screen says "確認できません" with the reason in Japanese; when `brew info` fails, the
+end of what brew printed (the last 20 lines, 2000 characters at most) follows the reason. Homebrew 6 and
+later do not load a cask from a tap that is not trusted: `brew info` ends with code 1 and prints
+`Error: Refusing to load cask unagents/tap/binone from untrusted tap unagents/tap.` and
+``Run `brew trust --cask unagents/tap/binone` or `brew trust unagents/tap` to trust it.``, and these
+two lines are what the screen shows. The app never runs `brew trust`; the person does, once, in the
+terminal. The old version in the tap is never called the latest, and GitHub is not asked instead. The check has 90 seconds in all (the
 judgment included); when it runs out, what it started is stopped with it, child processes too.
 
 For an app that the cask did not install (a development build, no Homebrew, or the cask in neither
