@@ -33,7 +33,7 @@ export interface SettingsView {
   listen_port: number;
 }
 
-/** Where the content of a request (title, body, state) is kept: openspec-mcp requirements. A server older than this change may still say `sqlite`; that is shown as the name it gives. */
+/** Where the content of a request (title, body, state) is kept: openspec-mcp requirements. A name this client does not know is shown as the server gives it. */
 export type ContentBackend = "requirement";
 
 export interface ServerInfo {
