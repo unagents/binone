@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { LaneDef, RequestSummary } from "../app/types/binone";
 import {
@@ -104,6 +105,21 @@ describe("buildBoard", () => {
     const board = buildBoard([card("x", { lane: "ghost" })], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.orphans.map((i) => i.id)).toEqual(["x"]);
     expect(board.columns.every((c) => c.count === 0)).toBe(true);
+  });
+  it("draws every lane with no card at all, whatever the grouping", () => {
+    for (const groupBy of ["none", "project", "kind"] as const) {
+      const board = buildBoard([], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy });
+      expect(board.columns).toHaveLength(lanes.length);
+      expect(board.columns.every((c) => c.count === 0 && c.groups.length === 0)).toBe(true);
+      expect(board.orphans).toEqual([]);
+    }
+  });
+  it("draws a card whose currentStep is null, with no step line to show", () => {
+    const board = buildBoard([card("n", { lane: "doing", currentStep: null })], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "project" });
+    const doing = board.columns.find((c) => c.lane === "doing")!;
+    expect(doing.count).toBe(1);
+    expect(doing.groups[0]!.items[0]!.currentStep).toBeNull();
+    expect(readFileSync(new URL("../app/pages/swimlane.vue", import.meta.url), "utf8")).toContain('v-if="item.currentStep"');
   });
   it("uses the label when the lane has one", () => {
     const board = buildBoard([], [{ name: "draft", label: "下書き" }, { name: "todo", label: null }], { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
