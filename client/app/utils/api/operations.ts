@@ -71,7 +71,7 @@ export interface OperationTable {
   requestLanes: { args: undefined; result: RequestLaneRow[] };
   request: { args: { id: string }; result: Request };
   requestDetail: { args: { id: string }; result: RequestDetail };
-  artifact: { args: { requestId: string; artifactRef: string }; result: Artifact };
+  artifact: { args: { requestId: string; artifactRef: string; capability?: string }; result: Artifact };
   /** The id of the conversation registered for the request, or `null` when there is none. */
   conversation: { args: { requestId: string }; result: string | null };
   notifications: { args: { limit?: number | null } | undefined; result: Notification[] };

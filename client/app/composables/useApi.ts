@@ -23,7 +23,8 @@ export function useApi() {
     requestLanes: () => callApi("requestLanes"),
     request: (id: string) => callApi("request", { id }),
     requestDetail: (id: string) => callApi("requestDetail", { id }),
-    artifact: (requestId: string, artifactRef: string) => callApi("artifact", { requestId, artifactRef }),
+    artifact: (requestId: string, artifactRef: string, capability?: string) =>
+      callApi("artifact", capability === undefined ? { requestId, artifactRef } : { requestId, artifactRef, capability }),
     conversation: (requestId: string) => callApi("conversation", { requestId }),
     notifications: (limit?: number) => callApi("notifications", { limit: limit ?? null }),
     projects: () => callApi("projects"),

@@ -255,17 +255,20 @@ export type ServerErrorKind =
 export interface MissingSource {
   /**
    * What of the request could not be read, when the server says: `body`, or `artifact` (the generic mark of an
-   * artifact row; which artifact is in `artifact`, e.g. the row of the proposal has `artifact: "proposal"`).
+   * artifact row; which artifact is in `artifact`, when the server knows it).
    */
   item?: string | null;
-  /** The artifact's name, only on an `artifact` row. Rows of other items have none. */
+  /**
+   * The artifact's name, only on an `artifact` row, and only when the row is about one artifact (e.g. one whose
+   * capability could not be taken out). The row for `status` that could not be read has none. Rows of other items have none.
+   */
   artifact?: string | null;
   service: ExternalServiceName;
   kind: ServerErrorKind;
   detail: string;
   /**
    * Why the item could not be read. On the `body` item: `change_not_set`, `show_unsupported`, `not_found` or
-   * `unavailable`. On an `artifact` row (the proposal's): `unavailable` (openspec-mcp not reached) or `unreadable`
+   * `unavailable`. On an `artifact` row: `unavailable` (openspec-mcp not reached) or `unreadable`
    * (openspec-mcp answered, but it could not be read). Absent, or a value not known here, is shown with `detail`.
    */
   reason?: string | null;
@@ -294,7 +297,7 @@ export interface RequestDetail {
   missing_sources: MissingSource[];
   external_notes: ExternalNote[];
   /**
-   * The artifacts of the request's change as openspec-mcp's `status` reports them (the proposal only, at most one).
+   * Every artifact of the request's change in the order openspec-mcp's `status` lists them.
    * Absent from a server older than this field.
    */
   artifacts?: ArtifactEntry[];
@@ -305,8 +308,10 @@ export type ArtifactApproval = { state: "approved"; approved_at: string } | { st
 
 /** One artifact of the request's change. */
 export interface ArtifactEntry {
-  /** The artifact's name in openspec-mcp (`proposal`). */
+  /** The artifact's name in openspec-mcp. */
   name: string;
+  /** Which document of the artifact, when the artifact is one file per capability. Absent otherwise. */
+  capability?: string;
   /** openspec-mcp's word as it is (`done`, `ready`, `blocked`, or a word not known here). */
   status: string;
   /** `true` only when `status` is `done` (the file is there; not "complete", not "approved"). */
