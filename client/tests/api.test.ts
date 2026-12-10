@@ -134,6 +134,92 @@ describe("the sample server", () => {
       expect(((await call(server, "requestDetail", { id })) as Detail).artifacts).toEqual([]);
     }
   });
+  type Entry = { name: string; capability?: string; status: string; present: boolean; approval: { state: string; approved_at?: string } };
+  type DetailOf = { artifacts: Entry[]; missing_sources: Array<Record<string, unknown>> };
+  const detailOf = async (server: ReturnType<typeof createSampleServer>, id: string) => (await call(server, "requestDetail", { id })) as DetailOf;
+  const keyOf = (e: Entry) => `${e.name}|${e.capability ?? ""}`;
+  it("returns four done artifacts with two capabilities and mixed approval for req_12", async () => {
+    const got = await detailOf(createSampleServer(), "req_12");
+    expect(got.artifacts.map((e) => e.name)).toEqual(expect.arrayContaining(["proposal", "design", "tasks", "specs"]));
+    expect(got.artifacts.every((e) => e.status === "done" && e.present)).toBe(true);
+    const documents = got.artifacts.filter((e) => e.name === "specs");
+    expect(documents).toHaveLength(2);
+    expect(documents.every((e) => typeof e.capability === "string" && e.capability.length > 0)).toBe(true);
+    expect(new Set(documents.map((e) => e.capability)).size).toBe(2);
+    expect(got.artifacts.some((e) => e.approval.state === "approved" && /^\d{4}-\d{2}-\d{2}$/.test(e.approval.approved_at ?? ""))).toBe(true);
+    expect(got.artifacts.some((e) => e.approval.state === "none")).toBe(true);
+    expect(got.missing_sources).toEqual([]);
+  });
+  it("returns the step-by-step case for req_13: proposal done, design ready, tasks and specs blocked", async () => {
+    const got = await detailOf(createSampleServer(), "req_13");
+    expect(got.artifacts.map((e) => [e.name, e.status, e.present])).toEqual([
+      ["proposal", "done", true],
+      ["design", "ready", false],
+      ["tasks", "blocked", false],
+      ["specs", "blocked", false],
+    ]);
+  });
+  it("returns an unknown word and an unknown name for req_14", async () => {
+    const got = await detailOf(createSampleServer(), "req_14");
+    expect(got.artifacts.some((e) => !["done", "ready", "blocked"].includes(e.status))).toBe(true);
+    expect(got.artifacts.some((e) => !["proposal", "design", "tasks", "specs"].includes(e.name))).toBe(true);
+  });
+  it("returns a row without a name for req_15 (status could not be read)", async () => {
+    const got = await detailOf(createSampleServer(), "req_15");
+    expect(got.missing_sources).toHaveLength(1);
+    expect(got.missing_sources[0]).toMatchObject({ item: "artifact", reason: "unreadable" });
+    expect(got.missing_sources[0]!.artifact ?? null).toBeNull();
+  });
+  it("returns a specs row whose capability cannot be taken out, next to another artifact's entry, for req_16", async () => {
+    const got = await detailOf(createSampleServer(), "req_16");
+    expect(got.missing_sources).toHaveLength(1);
+    expect(got.missing_sources[0]).toMatchObject({ item: "artifact", artifact: "specs", reason: "unreadable" });
+    expect(got.artifacts.length).toBeGreaterThan(0);
+    expect(got.artifacts.some((e) => e.name !== "specs")).toBe(true);
+  });
+  it("returns a document whose content cannot be read for req_17", async () => {
+    const server = createSampleServer();
+    const got = await detailOf(server, "req_17");
+    const failing = got.artifacts.filter((e) => e.present);
+    expect(failing.length).toBeGreaterThan(1);
+    let failed = 0;
+    for (const e of failing) {
+      try {
+        await call(server, "artifact", { requestId: "req_17", artifactRef: e.name, capability: e.capability ?? null });
+      } catch (error) {
+        expect(error).toMatchObject({ kind: "external_unavailable" });
+        failed += 1;
+      }
+    }
+    expect(failed).toBeGreaterThan(0);
+    expect(failed).toBeLessThan(failing.length);
+  });
+  it("picks a document by name and capability, without frontmatter, and fails for a missing one", async () => {
+    const server = createSampleServer();
+    const got = await detailOf(server, "req_12");
+    const bodies = new Set<string>();
+    for (const e of got.artifacts) {
+      const doc = (await call(server, "artifact", { requestId: "req_12", artifactRef: e.name, capability: e.capability })) as { artifact_ref: string; content: string };
+      expect(doc.artifact_ref).toBe(e.name);
+      expect(doc.content.length).toBeGreaterThan(0);
+      expect(doc.content.split("\n")[0]).not.toBe("---");
+      bodies.add(`${keyOf(e)}\n${doc.content}`);
+    }
+    expect(bodies.size).toBe(got.artifacts.length);
+    const contents = new Set([...bodies].map((b) => b.split("\n").slice(1).join("\n")));
+    expect(contents.size).toBe(got.artifacts.length);
+    await expect(call(server, "artifact", { requestId: "req_12", artifactRef: "specs", capability: "no/such" })).rejects.toBeDefined();
+    await expect(call(server, "artifact", { requestId: "req_12", artifactRef: "nothing" })).rejects.toBeDefined();
+    await expect(call(server, "artifact", { requestId: "req_13", artifactRef: "design" })).rejects.toBeDefined();
+  });
+  it("keeps the requests before the change with the same entries (a proposal only, no capability)", async () => {
+    const server = createSampleServer();
+    for (const id of ["req_6", "req_7", "req_8", "req_10"]) {
+      const got = await detailOf(server, id);
+      expect(got.artifacts).toHaveLength(1);
+      expect(got.artifacts[0]).not.toHaveProperty("capability");
+    }
+  });
   it("answers the connection commands", async () => {
     const server = createSampleServer();
     expect(await server("restore")).toMatchObject({ state: "connected" });

@@ -81,6 +81,13 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     { ...sample("req_10", "bantou の報告の形を揃える", "bantou", "feature", [], "doing", now - 50 * MINUTE), change: "align-report-shape" },
     // Made outside binone, with no frontmatter: its managed items are empty (not "unreadable").
     { ...sample("req_11", "外で作った依頼（frontmatter なし）", "", "", [], "todo", now - 70 * MINUTE), body: "frontmatter の無い本文です。" },
+    // Requests with a change whose documents are all there, in steps, of an unknown kind, or not readable.
+    { ...sample("req_12", "全ての文書が揃った依頼", "binone", "feature", [], "doing", now - 80 * MINUTE), change: "all-documents-done" },
+    { ...sample("req_13", "文書が順に出てくる依頼", "binone", "feature", [], "plan", now - 90 * MINUTE), change: "documents-in-steps" },
+    { ...sample("req_14", "知らない語と名の文書がある依頼", "binone", "feature", [], "plan", now - 100 * MINUTE), change: "unknown-words" },
+    { ...sample("req_15", "状態を読めなかった依頼", "binone", "feature", [], "plan", now - 110 * MINUTE), change: "status-unreadable" },
+    { ...sample("req_16", "一部の文書を取り出せなかった依頼", "binone", "feature", [], "plan", now - 120 * MINUTE), change: "one-document-unreadable" },
+    { ...sample("req_17", "中身の取得が失敗する文書がある依頼", "binone", "feature", [], "doing", now - 130 * MINUTE), change: "content-fails" },
   ];
   // The version is the update time; a change moves it on, even within one millisecond.
   let lastTick = 0;
@@ -89,7 +96,16 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     r.updatedMs = lastTick;
     r.version = lastTick;
   };
-  const entry = (status: string, approval: ArtifactEntry["approval"] = { state: "none" }): ArtifactEntry => ({ name: "proposal", status, present: status === "done", approval });
+  const entry = (status: string, approval: ArtifactEntry["approval"] = { state: "none" }, name = "proposal", capability?: string): ArtifactEntry => ({
+    name,
+    ...(capability === undefined ? {} : { capability }),
+    status,
+    present: status === "done",
+    approval,
+  });
+  const approvedOn: ArtifactEntry["approval"] = { state: "approved", approved_at: "2026-12-01" };
+  const capA = "ui/page/sample-list";
+  const capB = "tools/sample/show";
   /** The artifacts of the requests with a change; every other request has none. */
   const artifactsOf: Record<string, ArtifactEntry[]> = {
     req_6: [entry("done")],
@@ -97,19 +113,43 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     req_8: [entry("ready")],
     req_9: [],
     req_10: [entry("done")],
+    req_12: [entry("done", approvedOn), entry("done", approvedOn, "design"), entry("done", { state: "none" }, "tasks"), entry("done", approvedOn, "specs", capA), entry("done", { state: "none" }, "specs", capB)],
+    req_13: [entry("done"), entry("ready", undefined, "design"), entry("blocked", undefined, "tasks"), entry("blocked", undefined, "specs")],
+    req_14: [entry("done"), entry("pending", undefined, "design"), entry("done", undefined, "notes")],
+    req_15: [],
+    req_16: [entry("done"), entry("done", undefined, "design")],
+    req_17: [entry("done"), entry("done", undefined, "design"), entry("done", undefined, "specs", capA)],
   };
   /** Rows of an artifact that could not be read. */
   const artifactRows: Record<string, MissingSource[]> = {
     req_9: [{ item: "artifact", artifact: "proposal", service: "open_spec", kind: "external_unavailable", detail: "connection refused (127.0.0.1:47700)", reason: "unavailable" }],
+    // The status could not be read: the row has no name.
+    req_15: [{ item: "artifact", service: "open_spec", kind: "external_unavailable", detail: "openspec-mcp answered, but its status could not be read", reason: "unreadable" }],
+    // The capability of a specs file could not be taken out: the row has the name only.
+    req_16: [{ item: "artifact", artifact: "specs", service: "open_spec", kind: "external_unavailable", detail: "a specs file with no capability", reason: "unreadable" }],
   };
-  /** The content of an artifact, after its frontmatter (the server takes it off). */
+  /** The content of the documents, after their frontmatter (the server takes it off), by request, name and capability. */
+  const doc = (title: string) => `## ${title}\n\nこれは見本の文書です。\n\n- 一つ目の項目\n- 二つ目の項目\n`;
   const contentOf: Record<string, string> = {
-    req_6: "## Why\n\n通知を別の端末で読んでも、既読にならない。\n\n## What Changes\n\n- 既読の印を server に保存し、各端末が読む。\n",
-    req_7: "## Why\n\n依頼が増え、一覧から探しにくい。\n\n## What Changes\n\n- 依頼の一覧に、レーンとタグで絞り込む操作を足す。\n",
+    "req_6|proposal|": "## Why\n\n通知を別の端末で読んでも、既読にならない。\n\n## What Changes\n\n- 既読の印を server に保存し、各端末が読む。\n",
+    "req_7|proposal|": "## Why\n\n依頼が増え、一覧から探しにくい。\n\n## What Changes\n\n- 依頼の一覧に、レーンとタグで絞り込む操作を足す。\n",
+    "req_12|proposal|": doc("全ての文書が揃った依頼: 理由"),
+    "req_12|design|": doc("全ての文書が揃った依頼: 作り方"),
+    "req_12|tasks|": doc("全ての文書が揃った依頼: 作業"),
+    [`req_12|specs|${capA}`]: doc("全ての文書が揃った依頼: 一覧の仕様"),
+    [`req_12|specs|${capB}`]: doc("全ての文書が揃った依頼: 表示の仕様"),
+    "req_13|proposal|": doc("文書が順に出てくる依頼: 理由"),
+    "req_14|proposal|": doc("知らない語と名の文書がある依頼: 理由"),
+    "req_14|notes|": doc("知らない名の文書"),
+    "req_16|proposal|": doc("一部の文書を取り出せなかった依頼: 理由"),
+    "req_16|design|": doc("一部の文書を取り出せなかった依頼: 作り方"),
+    "req_17|proposal|": doc("中身の取得が失敗する文書がある依頼: 理由"),
+    [`req_17|specs|${capA}`]: doc("中身の取得が失敗する文書がある依頼: 仕様"),
   };
-  function readContent(id: string, ref: string) {
-    const text = ref === "proposal" ? contentOf[id] : undefined;
-    if (id === "req_10") fail("external_unavailable", "openspec-mcp could not read the document (show failed)");
+  function readContent(id: string, ref: string, capability: unknown) {
+    const cap = typeof capability === "string" ? capability : "";
+    if (id === "req_10" || (id === "req_17" && ref === "design")) fail("external_unavailable", "openspec-mcp could not read the document (show failed)");
+    const text = contentOf[`${id}|${ref}|${cap}`];
     if (text === undefined) fail("not_found", "no artifact in the sample data");
     return { artifact_ref: ref, content: text };
   }
@@ -187,7 +227,7 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     requests: (a) => filtered(a.filter as RequestFilter | null | undefined),
     request: (a) => find(String(a.id)),
     requestDetail: (a) => detail(find(String(a.id))),
-    artifact: (a) => readContent(String(a.requestId), String(a.artifactRef)),
+    artifact: (a) => readContent(String(a.requestId), String(a.artifactRef), a.capability),
     conversation: () => null,
     notifications: (a) => notifications.slice(0, typeof a.limit === "number" ? a.limit : undefined),
     projects: () => [...projects],
