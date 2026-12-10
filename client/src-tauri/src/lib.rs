@@ -3,6 +3,8 @@
 
 mod api;
 mod assist;
+#[cfg(unix)]
+mod procgroup;
 mod server;
 mod storage;
 mod update;
