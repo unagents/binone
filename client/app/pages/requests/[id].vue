@@ -52,15 +52,19 @@ const steps = computed(() => [...(detail.value?.steps ?? [])].sort((a, b) => a.p
 const current = computed(() => currentStep(detail.value?.steps ?? []));
 const missing = computed(() => (detail.value?.missing_sources ?? []).map(describeMissingSource));
 const area = computed(() => (detail.value ? artifactArea(detail.value) : null));
-const present = computed(() => (area.value?.kind === "present" ? area.value : null));
+// Until the screen shows every document (the next step), the first document is the one frame and card.
+const present = computed(() => area.value?.documents[0] ?? null);
 // The artifact area's sentence when there is no frame: not there yet (with the status word as it is), no
 // change, or could not be read (with the cause).
 const areaText = computed(() => {
   const a = area.value;
-  if (!a || a.kind === "present") return null;
-  if (a.kind === "unreadable") return { warn: true, text: a.source ? describeArtifactUnreadable(a.source) : `${a.name} を読めません: ${describeArtifactUnreadable(null)}` };
-  if (a.kind === "unset") return { warn: false, text: `change が未記入のため、${a.name} はありません。` };
-  return { warn: false, text: a.status ? `${a.name} はまだありません（状態: ${a.status}）。` : `${a.name} はまだありません。` };
+  if (!a || present.value) return null;
+  if (a.noField) return { warn: true, text: describeArtifactUnreadable(null) };
+  if (a.unreadable.length) return { warn: true, text: a.unreadable.map(describeArtifactUnreadable).join(" / ") };
+  if (a.unset) return { warn: false, text: "change が未記入のため、成果物はありません。" };
+  const first = a.absent[0];
+  if (first) return { warn: false, text: `${first.name} はまだありません（状態: ${first.status}）。` };
+  return { warn: false, text: "成果物はまだありません。" };
 });
 // One preview for the frame and the card; the screen holds whether it is open.
 const previewOpen = ref(false);

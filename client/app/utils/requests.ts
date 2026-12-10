@@ -382,34 +382,33 @@ export function canEditDraft(detail: Pick<RequestDetail, "allowed_operations">):
   return detail.allowed_operations.includes("save_draft");
 }
 
-/** The artifact the artifact area of the status screen looks at (a value, not a name in the code). */
-export const AREA_ARTIFACT = "proposal";
-
-/** The generic mark of an artifact row in `missing_sources`; which artifact is in the row's `artifact`. */
+/** The generic mark of an artifact row in `missing_sources`; which artifact is in the row's `artifact`, when it has one. */
 export const ARTIFACT_ITEM = "artifact";
 
 /**
- * The rows of `missing_sources` for one artifact (by its name). Only those warn in the artifact area: a row of
- * the body or of another item says nothing about the artifact.
+ * The rows of `missing_sources` of the artifacts, named or not. Only those warn in the artifact area: a row of
+ * the body or of another item says nothing about the artifacts.
  */
-export function missingArtifactSources(sources: readonly MissingSource[], name: string = AREA_ARTIFACT): MissingSource[] {
-  return sources.filter((s) => s.item === ARTIFACT_ITEM && s.artifact === name);
+export function missingArtifactSources(sources: readonly MissingSource[]): MissingSource[] {
+  return sources.filter((s) => s.item === ARTIFACT_ITEM);
 }
 
 /**
- * Why an artifact could not be read, as one sentence (D7). `null`: the server sent no `artifacts` at all. A row:
+ * Why an artifact could not be read, as one sentence (D5). `null`: the server sent no `artifacts` at all. A row:
  * by its reason (`unavailable`: openspec-mcp not reached; `unreadable`: it answered but it could not be read),
- * with the row's detail as it is. The same sentence is used in the artifact area and in the list at the top.
+ * with the row's detail as it is. A row with no name (the status could not be read) says "成果物" (all of them).
+ * The same sentence is used in the artifact area and in the list at the top.
  */
 export function describeArtifactUnreadable(source: MissingSource | null): string {
   if (!source) return "サーバーが成果物の情報を返していません（この版のサーバーは成果物を読みません）";
   const name = source.artifact || "成果物";
+  const object = source.artifact ? `${name} を` : "成果物を";
   const head =
     source.reason === "unavailable"
-      ? `openspec-mcp に届かないため、${name} を読めません`
+      ? `openspec-mcp に届かないため、${object}読めません`
       : source.reason === "unreadable"
-        ? `openspec-mcp は答えましたが、${name} を読めませんでした`
-        : `${name} を読めません`;
+        ? `openspec-mcp は答えましたが、${object}読めませんでした`
+        : `${object}読めません`;
   const detail = source.detail?.trim();
   return detail ? `${head}（${detail}）` : head;
 }
@@ -425,32 +424,68 @@ export function approvalShown(entry: Pick<ArtifactEntry, "approval"> | null | un
   return { shown: false };
 }
 
-/**
- * What the artifact area shows for one artifact:
- * - `present`: the file is there (frame and card), with whether an approval is shown. No status word.
- * - `absent`: not there yet, with the status word as it is when openspec-mcp gave one.
- * - `unset`: the request has no change.
- * - `unreadable`: could not be read; `source` is the row of the artifact, or `null` when the server sent no
- *   `artifacts` at all (a server older than that field).
- */
-export type ArtifactArea =
-  | { kind: "present"; name: string; approval: ApprovalShown }
-  | { kind: "absent"; name: string; status: string | null }
-  | { kind: "unset"; name: string }
-  | { kind: "unreadable"; name: string; source: MissingSource | null };
+/** A document that is there (frame and card): its name, its capability when it has one, and whether an approval is shown. No status word. */
+export interface AreaDocument {
+  name: string;
+  capability?: string;
+  approval: ApprovalShown;
+}
 
-/** The artifact area by the reading order of D7: the first rule that holds wins. */
-export function artifactArea(
-  detail: Pick<RequestDetail, "request" | "missing_sources" | "artifacts">,
-  name: string = AREA_ARTIFACT,
-): ArtifactArea {
-  if (!Array.isArray(detail.artifacts)) return { kind: "unreadable", name, source: null };
-  const row = missingArtifactSources(detail.missing_sources ?? [], name)[0];
-  if (row) return { kind: "unreadable", name, source: row };
-  const entry = detail.artifacts.find((a) => a.name === name);
-  if (entry?.present) return { kind: "present", name, approval: approvalShown(entry) };
-  if (!detail.request.change_ref) return { kind: "unset", name };
-  return { kind: "absent", name, status: entry ? entry.status : null };
+/** An artifact not there yet, with openspec-mcp's status word as it is. */
+export interface AreaAbsent {
+  name: string;
+  capability?: string;
+  status: string;
+}
+
+/**
+ * What the artifact area shows, decided at once from the whole `artifacts` (D8):
+ * - `noField`: the server sent no `artifacts` at all (a server older than that field); nothing else is shown.
+ * - `documents`: the entries that are there, in the order of the answer.
+ * - `absent`: the entries not there yet, with their words, in the order of the answer.
+ * - `unreadable`: the rows of the artifacts that could not be read, named or not (shown even with documents).
+ * - `unset`: no entry, no row, and the request has no change.
+ * - `empty`: no entry, no row, and the request has a change (no artifact yet).
+ */
+export interface ArtifactArea {
+  noField: boolean;
+  documents: AreaDocument[];
+  absent: AreaAbsent[];
+  unreadable: MissingSource[];
+  unset: boolean;
+  empty: boolean;
+}
+
+function withCapability<T extends object>(base: T, capability: string | undefined): T & { capability?: string } {
+  return capability ? { ...base, capability } : base;
+}
+
+/** The artifact area by the reading order of D8: from the whole `artifacts`. */
+export function artifactArea(detail: Pick<RequestDetail, "request" | "missing_sources" | "artifacts">): ArtifactArea {
+  const none: ArtifactArea = { noField: false, documents: [], absent: [], unreadable: [], unset: false, empty: false };
+  if (!Array.isArray(detail.artifacts)) return { ...none, noField: true };
+  const unreadable = missingArtifactSources(detail.missing_sources ?? []);
+  const documents: AreaDocument[] = [];
+  const absent: AreaAbsent[] = [];
+  for (const entry of detail.artifacts) {
+    if (entry.present) documents.push(withCapability({ name: entry.name, approval: approvalShown(entry) }, entry.capability));
+    else absent.push(withCapability({ name: entry.name, status: entry.status }, entry.capability));
+  }
+  const any = documents.length > 0 || absent.length > 0 || unreadable.length > 0;
+  return { ...none, documents, absent, unreadable, unset: !any && !detail.request.change_ref, empty: !any && !!detail.request.change_ref };
+}
+
+/** One item of the list of the artifacts' states: the name, the capability when there is one, and the word as it is. */
+export interface StatusItem {
+  name: string;
+  capability?: string;
+  status: string;
+}
+
+/** The list of the artifacts' states (D7): one item per entry of `artifacts`, the word as openspec-mcp gave it. */
+export function statusList(detail: Pick<RequestDetail, "request" | "artifacts">): StatusItem[] {
+  if (!Array.isArray(detail.artifacts) || !detail.request.change_ref) return [];
+  return detail.artifacts.map((e) => withCapability({ name: e.name, status: e.status }, e.capability));
 }
 
 /**
