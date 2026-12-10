@@ -55,15 +55,40 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    /// Signal 0 to a positive pid: only asks whether it exists.
+    /// Whether the process exists and is not a zombie. A zombie answers kill -0 but is already
+    /// dead, and an orphan that nobody reaps stays a zombie; the same check as update.rs.
     fn alive(pid: u32) -> bool {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        let shown = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// Stops, on drop (also while panicking), only the processes this test started: its own
+    /// children and the pids it registered. Every pid is positive; no group is signalled.
+    struct Reap {
+        children: Vec<Child>,
+        pids: Vec<u32>,
+    }
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            for pid in &self.pids {
+                if *pid >= 2 {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
     }
 
     fn gone_within(pid: u32, limit: Duration) -> bool {
@@ -75,6 +100,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         !alive(pid)
+    }
+
+    #[test]
+    fn a_zombie_is_not_alive() {
+        let mut reap = Reap {
+            children: Vec::new(),
+            pids: Vec::new(),
+        };
+        let child = Command::new("sleep").arg("300").spawn().unwrap();
+        let pid = child.id();
+        reap.children.push(child);
+        assert!(alive(pid));
+        // Stopped but not waited for: it stays a zombie, and kill -0 would still answer.
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        assert!(gone_within(pid, Duration::from_secs(5)));
     }
 
     #[test]
@@ -105,48 +147,46 @@ mod tests {
 
     #[test]
     fn a_signal_reaches_only_the_group_of_the_child() {
+        let mut reap = Reap {
+            children: Vec::new(),
+            pids: Vec::new(),
+        };
         let mut leader: Child = Command::new("sh")
             .args(["-c", "sleep 300 & echo $!; wait"])
             .process_group(0)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let leader_out = leader.stdout.take().unwrap();
+        let leader_pid = leader.id();
+        reap.children.push(leader);
         let mut line = String::new();
-        BufReader::new(leader.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        BufReader::new(leader_out).read_line(&mut line).unwrap();
         let grandchild: u32 = line.trim().parse().unwrap();
+        reap.pids.push(grandchild);
         // The control is another group made by this test.
-        let mut other = Command::new("sleep")
+        let other = Command::new("sleep")
             .arg("300")
             .process_group(0)
             .spawn()
             .unwrap();
-        assert!(alive(grandchild) && alive(other.id()));
+        let other_pid = other.id();
+        reap.children.push(other);
+        assert!(alive(grandchild) && alive(other_pid));
 
-        let sent = signal_group(leader.id(), KILL);
+        let sent = signal_group(leader_pid, KILL);
         // Bounded: the leader must be gone soon, whatever the implementation does.
         let end = Instant::now() + Duration::from_secs(5);
         let mut leader_stopped = false;
         while Instant::now() < end {
-            if leader.try_wait().unwrap().is_some() {
+            if reap.children[0].try_wait().unwrap().is_some() {
                 leader_stopped = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let grandchild_stopped = leader_stopped && gone_within(grandchild, Duration::from_secs(5));
-        let other_alive = alive(other.id());
-        // Clean up only what this test started.
-        let _ = leader.kill();
-        let _ = leader.wait();
-        let _ = Command::new("kill")
-            .args(["-KILL", &grandchild.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = other.kill();
-        let _ = other.wait();
+        let other_alive = alive(other_pid);
 
         assert_eq!(sent, Ok(()));
         assert!(leader_stopped, "the leader of the group must stop");
