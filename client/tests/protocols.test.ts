@@ -352,3 +352,37 @@ describe("the request screen's protocol select (tasks 6.3)", () => {
     expect(util).not.toMatch(/\bform\./);
   });
 });
+
+describe("a new client against a server without `protocols` (tasks 7.4)", () => {
+  let restore: () => void = () => {};
+  afterEach(() => restore());
+
+  it("shows `unsupported` as the failure of the list, keeps the saved protocol, and still saves and submits", async () => {
+    const sample = createSampleServer();
+    // An older server: only `protocols` is unknown to it (the sample answers the rest).
+    restore = setNativeCall(async (command, args) => {
+      if (command === "api_call" && (args as { op?: string } | undefined)?.op === "protocols") {
+        throw { kind: "unsupported", detail: "Unknown field \"protocols\" on type \"Query\"." };
+      }
+      return sample(command, args);
+    });
+    const api = useApi();
+
+    const states: ProtocolOptionsState[] = [];
+    const options = createProtocolOptions((c) => api.protocols(c.requestId ? { requestId: c.requestId } : { project: c.project ?? null }), (s) => states.push({ ...s }));
+    await options.load({ project: "binone" });
+    expect(states.at(-1)).toMatchObject({ status: "failed", candidates: [], error: { kind: "unsupported" } });
+
+    // The saved protocol stays in the items, marked as not among the candidates; nothing is chosen for the user.
+    const items = protocolItems(states.at(-1)?.candidates ?? [], "spec-driven");
+    expect(items.map((i) => i.value)).toEqual(["", "spec-driven"]);
+    expect(items.at(-1)).toMatchObject({ missing: true });
+
+    // Saving and moving to todo work while the list is unavailable.
+    const saved = (await api.saveDraft({ title: "t", body: "b", project: "binone", kind: "task", tags: [], protocol: "spec-driven" })) as { id: string; version: number; protocol: string | null };
+    expect(saved.protocol).toBe("spec-driven");
+    const moved = (await api.submitRequest(saved.id, saved.version)) as { lane: string; protocol: string | null };
+    expect(moved.lane).toBe("todo");
+    expect(moved.protocol).toBe("spec-driven");
+  });
+});
