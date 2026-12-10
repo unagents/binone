@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { useApi } from "../app/composables/useApi";
 import { MUTATIONS, OPERATION_NAMES } from "../app/utils/api/operations";
@@ -263,5 +264,91 @@ describe("protocolItems (tasks 6.1)", () => {
     expect(protocolFromSelect("a")).toBe("a");
     expect(protocolFromSelect(undefined)).toBe("");
     expect(protocolFromSelect(null)).toBe("");
+  });
+});
+
+// No test here mounts a page, so the wiring of the screen is read from its source (as deleteScreens.test.ts does).
+const screen = readFileSync(new URL("../app/pages/requests/new.vue", import.meta.url), "utf8");
+const fnBody = (name: string) => {
+  const start = screen.indexOf(`async function ${name}(`);
+  expect(start, name).toBeGreaterThan(-1);
+  return screen.slice(start, screen.indexOf("\n}\n", start));
+};
+
+describe("the request screen's protocol select (tasks 6.3)", () => {
+  const field = screen.slice(screen.indexOf('<UFormField label="protocol"'), screen.indexOf('<UFormField label="タグ"'));
+
+  it("is a select that keeps the testid and writes the chosen name to form.protocol", () => {
+    expect(field).toContain("<USelect");
+    expect(field).not.toContain("<UInput");
+    expect(field).toContain('data-testid="protocol"');
+    expect(field).toContain(':items="protocolChoices"');
+    expect(screen).toMatch(/protocolChoices = computed\(\(\) => protocolSelectItems\(protocolItems\(protocolState\.value\.candidates, form\.protocol\)\)\)/);
+    // A select item cannot have an empty value, so the "未設定" item goes through protocolToSelect / protocolFromSelect.
+    expect(field).toMatch(/:model-value="protocolToSelect\(form\.protocol\)"/);
+    expect(field).toMatch(/form\.protocol = protocolFromSelect\(/);
+    expect(field).toContain('class="w-full"');
+    expect(field).toContain("placeholder=");
+  });
+
+  it("no longer says that the names are typed in", () => {
+    expect(screen).not.toContain("選択肢をサーバーが返さないため、名前を直接入れます");
+    expect(screen).not.toContain("例: protocol-a");
+  });
+
+  it("shows loading, empty and failed (with the reason and a reload button)", () => {
+    for (const id of ["protocol-loading", "protocol-empty", "protocol-error", "protocol-reload"]) expect(field).toContain(`data-testid="${id}"`);
+    expect(field).toContain("利用可能な protocol がありません");
+    expect(field).toMatch(/<ApiErrorAlert[^>]*protocolState\.error/);
+    expect(field).toMatch(/@click="[^"]*protocolOptions\.reload\(\)/);
+  });
+
+  it("asks once the request is read, not in loadOptions", () => {
+    const all = fnBody("loadAll");
+    const after = all.slice(all.indexOf("await Promise.all"));
+    expect(after).toContain("loadProtocols()");
+    expect(after.indexOf("loadProtocols()")).toBeGreaterThan(after.indexOf("loading.value"));
+    expect(all.slice(0, all.indexOf("await Promise.all"))).not.toContain("loadProtocols");
+    expect(fnBody("loadOptions")).not.toContain("rotocols");
+    expect(fnBody("loadRequest")).not.toContain("rotocols");
+  });
+
+  it("asks again for a new project of a new request, and for another request (the id of the url)", () => {
+    expect(screen).toMatch(/watch\(\(\) => form\.project, [^]*?\)/);
+    const watcher = screen.slice(screen.indexOf("watch(() => form.project"));
+    const head = watcher.slice(0, watcher.indexOf("});") + 3);
+    expect(head).toContain("loadProtocols()");
+    expect(head).toContain("base.value");
+    expect(head).toContain("loading.value");
+    // `loadedId` changes run loadAll, which asks at its end.
+    expect(screen).toMatch(/watch\(loadedId, [^]*?loadAll\(id\)/);
+  });
+
+  it("asks with the request id and no project for a request that exists, and with the project for a new one", () => {
+    const fn = screen.slice(screen.indexOf("function loadProtocols("));
+    const body = fn.slice(0, fn.indexOf("\n}\n"));
+    expect(body).toMatch(/base\.value[^]*requestId/);
+    expect(body).toMatch(/project: form\.project/);
+    expect(body).not.toMatch(/requestId:[^}]*project:/);
+  });
+
+  it("does not ask again when a saved draft only gets its id in the url", () => {
+    const save = fnBody("save");
+    expect(save).not.toContain("rotocols");
+    // The id in the url is the one base has: loadAll is not run for it.
+    expect(screen).toContain("if (id !== (base.value?.id ?? null)) void loadAll(id);");
+  });
+
+  it("drops what is on the way when the screen is left", () => {
+    expect(screen).toMatch(/onBeforeUnmount\(\(\) => protocolOptions\.dispose\(\)\)|onBeforeUnmount\(protocolOptions\.dispose\)/);
+  });
+
+  it("never assigns form.protocol from a fetch (only the select does)", () => {
+    const assigns = [...screen.matchAll(/form\.protocol\s*=[^=]/g)];
+    expect(assigns).toHaveLength(1);
+    expect(screen.slice(assigns[0]?.index ?? 0, (assigns[0]?.index ?? 0) + 50)).toContain("protocolFromSelect");
+    expect(screen).not.toMatch(/Object\.assign\(form, \{[^}]*protocol/);
+    const util = readFileSync(new URL("../app/utils/protocols.ts", import.meta.url), "utf8");
+    expect(util).not.toMatch(/\bform\./);
   });
 });

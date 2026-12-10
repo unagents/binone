@@ -21,6 +21,7 @@ import { callNative } from "~/utils/api/transport";
 import { applyHeld, newChat, resetChat, sendMessage } from "~/utils/assist";
 import { requestRoute } from "~/utils/routes";
 import { validateProjectName } from "~/utils/settings";
+import { createProtocolOptions, protocolFromSelect, protocolItems, protocolSelectItems, protocolToSelect, type ProtocolOptionsState } from "~/utils/protocols";
 
 // One screen for a new request and for a draft being edited (`/requests/new?id=<id>`). The version
 // read is kept and sent back on every save; a request that moved on is a conflict the user settles.
@@ -129,6 +130,21 @@ async function loadRequest(id: string) {
   }
 }
 
+// The protocol choices are the schemas of the store the request is kept in. They only fill the select:
+// a fetch (ready, empty or failed) never changes `form.protocol`, so a protocol already on the request stays.
+const protocolState = ref<ProtocolOptionsState>({ status: "idle", candidates: [], error: null });
+const protocolOptions = createProtocolOptions((context) => api.protocols(context), (state) => (protocolState.value = state));
+onBeforeUnmount(() => protocolOptions.dispose());
+/** A request that exists is asked by its id (the server finds its store); a new one by its project. */
+function loadProtocols() {
+  void protocolOptions.load(base.value ? { requestId: base.value.id } : { project: form.project });
+}
+// Another project for a new request. (A request that exists keeps its store, and while a screen is being
+// read the project is only being set.)
+watch(() => form.project, () => {
+  if (!loading.value && !base.value) loadProtocols();
+});
+
 async function loadAll(id: string | null) {
   loading.value = true;
   // A new conversation for the request now shown.
@@ -145,6 +161,7 @@ async function loadAll(id: string | null) {
   problems.value = [];
   await Promise.all([loadOptions(), id ? loadRequest(id) : Promise.resolve()]);
   loading.value = false;
+  loadProtocols();
 }
 
 onMounted(() => void loadAll(loadedId.value));
@@ -157,6 +174,7 @@ watch(loadedId, (id) => {
 
 const projectItems = computed(() => withCurrent(projects.value, form.project));
 const kindItems = computed(() => withCurrent(kinds.value, form.kind));
+const protocolChoices = computed(() => protocolSelectItems(protocolItems(protocolState.value.candidates, form.protocol)));
 function withCurrent(list: string[], current: string) {
   return (current !== "" && !list.includes(current) ? [...list, current] : list).map((v) => ({ label: v, value: v }));
 }
@@ -350,8 +368,14 @@ async function createProject() {
               <UFormField label="種別">
                 <USelect v-model="form.kind" :items="kindItems" placeholder="選んでください" class="w-full" data-testid="kind" />
               </UFormField>
-              <UFormField label="protocol" help="選択肢をサーバーが返さないため、名前を直接入れます">
-                <UInput v-model="form.protocol" class="w-full" placeholder="例: protocol-a" autocomplete="off" data-testid="protocol" />
+              <UFormField label="protocol">
+                <USelect :model-value="protocolToSelect(form.protocol)" :items="protocolChoices" placeholder="選んでください" class="w-full" data-testid="protocol" @update:model-value="(v: string) => (form.protocol = protocolFromSelect(v))" />
+                <p v-if="protocolState.status === 'loading'" class="mt-1 text-xs text-muted" data-testid="protocol-loading">protocol の一覧を読み込んでいます…</p>
+                <p v-else-if="protocolState.status === 'empty'" class="mt-1 text-xs text-muted" data-testid="protocol-empty">利用可能な protocol がありません</p>
+                <div v-else-if="protocolState.status === 'failed' && protocolState.error" class="mt-1" data-testid="protocol-error">
+                  <ApiErrorAlert :error="protocolState.error" />
+                  <UButton type="button" size="xs" color="neutral" variant="outline" class="mt-1" data-testid="protocol-reload" @click="protocolOptions.reload()">再取得</UButton>
+                </div>
               </UFormField>
               <UFormField label="タグ">
                 <div class="flex min-h-8 flex-wrap items-center gap-1 rounded-md border border-default px-2 py-1">
