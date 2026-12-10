@@ -16,6 +16,8 @@ pub enum GroupError {
 }
 
 // The same numbers on macOS and Linux.
+/// Signal 0: only asks whether the group exists. Only the tests use it.
+#[cfg(test)]
 pub const CHECK: i32 = 0;
 pub const TERM: i32 = 15;
 pub const KILL: i32 = 9;
@@ -55,7 +57,13 @@ mod tests {
 
     /// Signal 0 to a positive pid: only asks whether it exists.
     fn alive(pid: u32) -> bool {
-        Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 
     fn gone_within(pid: u32, limit: Duration) -> bool {
@@ -75,13 +83,20 @@ mod tests {
         assert_eq!(group_target(1), Err(GroupError::Refused(1)));
         assert_eq!(group_target(2), Ok(2));
         assert_eq!(group_target(i32::MAX as u32), Ok(i32::MAX));
-        assert_eq!(group_target(i32::MAX as u32 + 1), Err(GroupError::Refused(i32::MAX as u32 + 1)));
+        assert_eq!(
+            group_target(i32::MAX as u32 + 1),
+            Err(GroupError::Refused(i32::MAX as u32 + 1))
+        );
         assert_eq!(group_target(u32::MAX), Err(GroupError::Refused(u32::MAX)));
     }
 
     #[test]
     fn a_group_that_is_gone_is_a_failure() {
-        let mut child = Command::new("sh").args(["-c", "true"]).process_group(0).spawn().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "true"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let pid = child.id();
         child.wait().unwrap();
         // Signal 0 only: nothing is delivered even if the pid were reused.
@@ -90,12 +105,23 @@ mod tests {
 
     #[test]
     fn a_signal_reaches_only_the_group_of_the_child() {
-        let mut leader: Child = Command::new("sh").args(["-c", "sleep 300 & echo $!; wait"]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut leader: Child = Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut line = String::new();
-        BufReader::new(leader.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         let grandchild: u32 = line.trim().parse().unwrap();
         // The control is another group made by this test.
-        let mut other = Command::new("sleep").arg("300").process_group(0).spawn().unwrap();
+        let mut other = Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         assert!(alive(grandchild) && alive(other.id()));
 
         let sent = signal_group(leader.id(), KILL);
@@ -114,7 +140,11 @@ mod tests {
         // Clean up only what this test started.
         let _ = leader.kill();
         let _ = leader.wait();
-        let _ = Command::new("kill").args(["-KILL", &grandchild.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &grandchild.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = other.kill();
         let _ = other.wait();
 
