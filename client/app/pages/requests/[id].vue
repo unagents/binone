@@ -155,7 +155,7 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
 
           <section v-if="present" class="rounded-lg border border-default p-4" data-testid="artifact-steps">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">openspec の成果物</h2>
-            <RequestsArtifactStep :name="present.name" :approval="present.approval" @open="openPreview" />
+            <RequestsArtifactStep :name="present.name" :capability="present.capability" :approval="present.approval" @open="openPreview" />
           </section>
 
           <section class="rounded-lg border border-default p-4" data-testid="history">
@@ -184,11 +184,11 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
           <section class="rounded-lg border border-default p-4" data-testid="artifacts">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">成果物</h2>
             <div class="flex gap-3 overflow-x-auto">
-              <RequestsArtifactCard v-if="present" :name="present.name" :approval="present.approval" @open="openPreview" />
+              <RequestsArtifactCard v-if="present" :name="present.name" :capability="present.capability" :approval="present.approval" @open="openPreview" />
               <p v-else-if="areaText" class="text-sm" :class="areaText.warn ? 'text-warning' : 'text-muted'" :data-testid="areaText.warn ? 'artifacts-missing' : 'artifacts-empty'">{{ areaText.text }}</p>
             </div>
           </section>
-          <RequestsArtifactPreview v-if="present" v-model:open="previewOpen" :request-id="id" :name="present.name" />
+          <RequestsArtifactPreview v-if="present" v-model:open="previewOpen" :request-id="id" :name="present.name" :capability="present.capability" />
         </template>
       </ScreenFrame>
     </div>
