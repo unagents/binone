@@ -248,7 +248,7 @@ async function save() {
         </dl>
       </UCard>
 
-      <UnsupportedNotice what="タグと protocol の一覧" missing="タグ・protocol を登録・取得するサーバーの操作（今は依頼ごとの文字列としてだけ持つ）" />
+      <UnsupportedNotice what="タグの一覧" missing="タグを登録・取得するサーバーの操作（今は依頼ごとの文字列としてだけ持つ）" />
     </template>
   </ScreenFrame>
 </template>
