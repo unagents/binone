@@ -9,6 +9,7 @@ import type {
   Decision,
   DraftInput,
   Notification,
+  ProtocolSchema,
   DeleteRequestResult,
   Request,
   RequestDetail,
@@ -47,6 +48,7 @@ export const OPERATION_NAMES = [
   "registerConversation",
   "deleteRequest",
   "requestOperations",
+  "protocols",
 ] as const;
 
 export type OperationName = (typeof OPERATION_NAMES)[number];
@@ -98,6 +100,8 @@ export interface OperationTable {
   deleteRequest: { args: { id: string }; result: DeleteRequestResult };
   /** The operations the server allows, per request. Without `ids`: every request. A server older than this change does not know it (`unsupported`). */
   requestOperations: { args: { ids?: string[] | null } | undefined; result: RequestOperations[] };
+  /** The schemas (protocols) of the store of a request (`requestId`, which wins) or of a project; neither means the default store. */
+  protocols: { args: { project?: string | null; requestId?: string | null } | undefined; result: ProtocolSchema[] };
 }
 
 export type ArgsOf<K extends OperationName> = OperationTable[K]["args"];

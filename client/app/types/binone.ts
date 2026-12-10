@@ -229,6 +229,14 @@ export interface DeleteRequestResult {
   localRowsCleared: boolean;
 }
 
+/** One schema (protocol) `protocols` returns, as openspec-mcp's `schemas` lists it. `name` is the value of a request's protocol. */
+export interface ProtocolSchema {
+  name: string;
+  description: string | null;
+  artifacts: string[];
+  source: string | null;
+}
+
 /** One row of `requestOperations`: the operations the server allows on a request. */
 export interface RequestOperations {
   id: string;

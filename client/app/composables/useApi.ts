@@ -42,5 +42,6 @@ export function useApi() {
       callApi("registerConversation", { requestId, conversationId }),
     deleteRequest: (id: string) => callApi("deleteRequest", { id }),
     requestOperations: (ids?: string[]) => callApi("requestOperations", { ids: ids ?? null }),
+    protocols: (args: ArgsOf<"protocols"> = {}) => callApi("protocols", { project: args?.project ?? null, requestId: args?.requestId ?? null }),
   };
 }

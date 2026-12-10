@@ -17,6 +17,7 @@ import type {
   RequestSummary,
   SettingsView,
   SubmitCheck,
+  ProtocolSchema,
 } from "~/types/binone";
 import type { NativeCall } from "~/utils/api/transport";
 import { MANUAL_COMMAND, type UpdateCheck, type UpdateOutcome } from "~/utils/update";
@@ -89,6 +90,26 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     { ...sample("req_16", "一部の文書を取り出せなかった依頼", "binone", "feature", [], "plan", now - 120 * MINUTE), change: "one-document-unreadable" },
     { ...sample("req_17", "中身の取得が失敗する文書がある依頼", "binone", "feature", [], "doing", now - 130 * MINUTE), change: "content-fails" },
   ];
+  // The schemas of each store, and the requests kept in a store other than the one their project shows.
+  const schema = (name: string, description: string | null, artifacts: string[], source: string | null): ProtocolSchema => ({ name, description, artifacts, source });
+  const schemasOf: Record<string, ProtocolSchema[]> = {
+    binone: [
+      schema("spec-driven", "proposal・specs・design・tasks の順に仕様を書く", ["proposal", "specs", "design", "tasks"], "package"),
+      schema("minimal", "proposal と tasks だけの軽い流れ", ["proposal", "tasks"], "project"),
+    ],
+    bantou: [
+      schema("spec-driven", "proposal・specs・design・tasks の順に仕様を書く", ["proposal", "specs", "design", "tasks"], "package"),
+      schema("review-first", null, ["review", "proposal"], null),
+      schema("report-only", "報告だけを書く", ["report"], "user"),
+    ],
+    memory: [
+      schema("spec-driven", "proposal・specs・design・tasks の順に仕様を書く", ["proposal", "specs", "design", "tasks"], "package"),
+      schema("index-rebuild", "索引の作り直し用の流れ", ["proposal", "design"], "project"),
+    ],
+  };
+  const DEFAULT_STORE = "binone";
+  /** Shown under project bantou, kept in the store of memory (the project in the frontmatter does not move the store). */
+  const storeOf: Record<string, string> = { req_10: "memory" };
   // The version is the update time; a change moves it on, even within one millisecond.
   let lastTick = 0;
   const touch = (r: Request) => {
@@ -291,6 +312,13 @@ export function createSampleServer(options: SampleOptions = {}): NativeCall {
     requestOperations: (a) => {
       const ids = Array.isArray(a.ids) ? (a.ids as string[]) : null;
       return requests.filter((r) => !ids || ids.includes(r.id)).map((r) => ({ id: r.id, allowedOperations: deletableLane(r.lane) ? ["delete_request"] : [] }));
+    },
+    // Like the server: the request id decides the store (it wins over the project); no project is the default store.
+    protocols: (a) => {
+      const id = typeof a.requestId === "string" ? a.requestId : null;
+      const project = typeof a.project === "string" ? a.project.trim() : "";
+      const store = id !== null ? (storeOf[find(id).id] ?? find(id).project) : project;
+      return (schemasOf[store] ?? schemasOf[DEFAULT_STORE] ?? []).map((s) => structuredClone(s));
     },
     deleteRequest: (a) => {
       const r = find(String(a.id));
