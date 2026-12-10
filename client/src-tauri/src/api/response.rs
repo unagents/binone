@@ -264,6 +264,27 @@ mod tests {
     }
 
     #[test]
+    fn the_protocols_answer_must_be_a_list() {
+        let list = json!([{"name": "spec-driven", "description": null, "artifacts": ["proposal"], "source": "package"}]);
+        let ok = interpret(Operation::Protocols, 200, &body(json!({"data": {"protocols": list.clone()}})));
+        assert_eq!(ok.unwrap(), list);
+        let ok = interpret(Operation::Protocols, 200, &body(json!({"data": {"protocols": []}})));
+        assert_eq!(ok.unwrap(), json!([]));
+        for other in [json!({"name": "x"}), Value::Null] {
+            let error = failed(Operation::Protocols, json!({"data": {"protocols": other}}));
+            assert_eq!(error.kind, ApiErrorKind::BadResponse);
+        }
+    }
+
+    #[test]
+    fn a_server_without_protocols_is_unsupported_and_a_bad_key_is_unauthorized() {
+        let error = failed(Operation::Protocols, json!({"errors": [{"message": r#"Unknown field "protocols" on type "Query""#}]}));
+        assert_eq!(error.kind, ApiErrorKind::Unsupported);
+        let error = interpret(Operation::Protocols, 401, b"").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Unauthorized);
+    }
+
+    #[test]
     fn a_schema_error_without_a_code_means_the_server_lacks_the_field() {
         for message in [
             r#"Unknown field "notifications" on type "Query""#,

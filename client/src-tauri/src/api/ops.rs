@@ -42,6 +42,7 @@ pub enum Operation {
     RegisterConversation,
     DeleteRequest,
     RequestOperations,
+    Protocols,
 }
 
 /// What a successful answer looks like, checked before it goes to the screen.
@@ -83,7 +84,7 @@ impl Prepared {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 22] = [
+    pub const ALL: [Operation; 23] = [
         Operation::ServerInfo,
         Operation::Requests,
         Operation::RequestLanes,
@@ -106,6 +107,7 @@ impl Operation {
         Operation::RegisterConversation,
         Operation::DeleteRequest,
         Operation::RequestOperations,
+        Operation::Protocols,
     ];
 
     /// The name the webview uses, which is also the GraphQL field.
@@ -133,6 +135,7 @@ impl Operation {
             Operation::RegisterConversation => "registerConversation",
             Operation::DeleteRequest => "deleteRequest",
             Operation::RequestOperations => "requestOperations",
+            Operation::Protocols => "protocols",
         }
     }
 
@@ -178,7 +181,8 @@ impl Operation {
             | Operation::Notifications
             | Operation::Projects
             | Operation::DecideApproval
-            | Operation::RequestOperations => {
+            | Operation::RequestOperations
+            | Operation::Protocols => {
                 Shape::Array
             }
             Operation::CreateProject => Shape::String,
@@ -212,6 +216,7 @@ impl Operation {
             Operation::RegisterConversation => "mutation($requestId: String!, $conversationId: String!) { registerConversation(requestId: $requestId, conversationId: $conversationId) }".to_owned(),
             Operation::DeleteRequest => "mutation($id: String!) { deleteRequest(id: $id) { id title change localRowsCleared } }".to_owned(),
             Operation::RequestOperations => "query($ids: [String!]) { requestOperations(ids: $ids) { id allowedOperations } }".to_owned(),
+            Operation::Protocols => "query($project: String, $requestId: String) { protocols(project: $project, requestId: $requestId) { name description artifacts source } }".to_owned(),
         }
     }
 
@@ -251,6 +256,10 @@ impl Operation {
             Operation::RequestOperations => {
                 let RequestOperationsArgs { ids } = parse(self, args)?;
                 Ok(json!({ "ids": ids }))
+            }
+            Operation::Protocols => {
+                let ProtocolsArgs { project, request_id } = parse(self, args)?;
+                Ok(json!({ "project": project, "requestId": request_id }))
             }
             Operation::Notifications => {
                 let NotificationsArgs { limit } = parse(self, args)?;
@@ -343,6 +352,14 @@ struct ArtifactArgs {
 #[serde(deny_unknown_fields)]
 struct RequestOperationsArgs {
     ids: Option<Vec<String>>,
+}
+
+/// The store of the list is the request's own when a request id is given, else the project's.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ProtocolsArgs {
+    project: Option<String>,
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -676,6 +693,42 @@ mod tests {
         assert_eq!(Operation::RequestOperations.shape(), Shape::Array);
         assert!(prepare("requestOperations", json!({ "ids": "a" })).is_err());
         assert!(prepare("requestOperations", json!({ "id": "a" })).is_err());
+    }
+
+    #[test]
+    fn protocols_is_a_read_that_takes_a_project_or_a_request_id_and_nothing_else() {
+        assert_eq!(Operation::parse("protocols").unwrap(), Operation::Protocols);
+        assert!(!Operation::Protocols.is_mutation());
+        assert_eq!(Operation::Protocols.shape(), Shape::Array);
+        let by_project = prepare("protocols", json!({ "project": "p" })).unwrap();
+        assert_eq!(by_project.variables, json!({ "project": "p", "requestId": null }));
+        let by_request = prepare("protocols", json!({ "requestId": "r" })).unwrap();
+        assert_eq!(by_request.variables, json!({ "project": null, "requestId": "r" }));
+        let none = Operation::prepare("protocols", None).unwrap();
+        assert_eq!(none.variables, json!({ "project": null, "requestId": null }));
+        let null = prepare("protocols", Value::Null).unwrap();
+        assert_eq!(null.variables, json!({ "project": null, "requestId": null }));
+        for bad in [json!({ "store": "x" }), json!({ "project": 1 }), json!({ "requestId": ["r"] }), json!({ "project": "p", "url": "x" })] {
+            let error = prepare("protocols", bad.clone()).unwrap_err();
+            assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_protocols_document_is_the_fixed_one_of_the_contract() {
+        let p = prepare("protocols", json!({ "project": "p" })).unwrap();
+        assert_eq!(
+            p.document,
+            "query($project: String, $requestId: String) { protocols(project: $project, requestId: $requestId) { name description artifacts source } }"
+        );
+        // A document or an address from the webview is refused, and the text of an argument never reaches the document.
+        for extra in ["query", "document", "url", "headers"] {
+            assert!(prepare("protocols", json!({ extra: "x" })).is_err(), "{extra}");
+        }
+        let hostile = "x\") { name } } mutation { createProject(name: \"y";
+        let p = prepare("protocols", json!({ "project": hostile })).unwrap();
+        assert!(!p.document.contains("createProject"));
+        assert_eq!(p.variables["project"], hostile);
     }
 
     #[test]
