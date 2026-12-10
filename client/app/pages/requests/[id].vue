@@ -12,6 +12,7 @@ import {
   laneShown,
   managedView,
   newestFirst,
+  statusList,
   stepStatusText,
   titleState,
   visibleHistory,
@@ -52,28 +53,38 @@ const steps = computed(() => [...(detail.value?.steps ?? [])].sort((a, b) => a.p
 const current = computed(() => currentStep(detail.value?.steps ?? []));
 const missing = computed(() => (detail.value?.missing_sources ?? []).map(describeMissingSource));
 const area = computed(() => (detail.value ? artifactArea(detail.value) : null));
-// Until the screen shows every document (the next step), the first document is the one frame and card.
-const present = computed(() => area.value?.documents[0] ?? null);
-// The artifact area's sentence when there is no frame: not there yet (with the status word as it is), no
-// change, or could not be read (with the cause).
-const areaText = computed(() => {
+const documents = computed(() => area.value?.documents ?? []);
+// The list of the artifacts' states: one item per entry of the answer, the word as it is.
+const statusItems = computed(() => (detail.value ? statusList(detail.value) : []));
+const itemKey = (item: { name: string; capability?: string }) => `${item.name}|${item.capability ?? ""}`;
+const itemLabel = (item: { name: string; capability?: string }) => (item.capability ? `${item.name}（${item.capability}）` : item.name);
+// The artifact area's sentences besides the documents: could not be read (with the cause, a warning), not there
+// yet (with the status word as it is), no change, or no artifact yet.
+const areaNotes = computed(() => {
   const a = area.value;
-  if (!a || present.value) return null;
-  if (a.noField) return { warn: true, text: describeArtifactUnreadable(null) };
-  if (a.unreadable.length) return { warn: true, text: a.unreadable.map(describeArtifactUnreadable).join(" / ") };
-  if (a.unset) return { warn: false, text: "change が未記入のため、成果物はありません。" };
-  const first = a.absent[0];
-  if (first) return { warn: false, text: `${first.name} はまだありません（状態: ${first.status}）。` };
-  return { warn: false, text: "成果物はまだありません。" };
+  if (!a) return [];
+  if (a.noField) return [{ key: "no-field", warn: true, text: describeArtifactUnreadable(null) }];
+  const notes = a.unreadable.map((row, i) => ({ key: `unreadable-${i}`, warn: true, text: describeArtifactUnreadable(row) }));
+  for (const item of a.absent) notes.push({ key: `absent-${itemKey(item)}`, warn: false, text: `${itemLabel(item)} はまだありません（状態: ${item.status}）。` });
+  if (a.unset) notes.push({ key: "unset", warn: false, text: "change が未記入のため、成果物はありません。" });
+  if (a.empty) notes.push({ key: "empty", warn: false, text: "成果物はまだありません。" });
+  return notes;
 });
-// One preview for the frame and the card; the screen holds whether it is open.
-const previewOpen = ref(false);
-function openPreview() {
-  previewOpen.value = true;
+// One preview for every frame and card; the screen holds the one document that is open (none: closed).
+const openDocument = ref<{ name: string; capability?: string } | null>(null);
+const previewOpen = computed({
+  get: () => openDocument.value !== null,
+  set: (v: boolean) => {
+    if (!v) openDocument.value = null;
+  },
+});
+function openPreview(item: { name: string; capability?: string }) {
+  openDocument.value = { name: item.name, capability: item.capability };
 }
-// When the frame goes away, close the preview so it does not open by itself when the frame comes back.
-watch(present, (p) => {
-  if (!p) previewOpen.value = false;
+// When the open document is no longer there, close the preview so it does not open by itself when it comes back.
+watch(documents, (list) => {
+  const open = openDocument.value;
+  if (open && !list.some((d) => itemKey(d) === itemKey(open))) openDocument.value = null;
 });
 const bodyUnreadable = computed(() => (detail.value ? isDetailBodyUnreadable(detail.value) : false));
 const bodyUnreadableText = computed(() => describeBodyUnreadable(detail.value?.missing_sources));
@@ -153,9 +164,22 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
             </p>
           </section>
 
-          <section v-if="present" class="rounded-lg border border-default p-4" data-testid="artifact-steps">
+          <section v-if="statusItems.length" class="rounded-lg border border-default p-4" data-testid="artifact-statuses">
+            <h2 class="mb-2 text-sm font-semibold text-highlighted">成果物の状態の一覧</h2>
+            <ul class="space-y-1 text-sm">
+              <li v-for="item in statusItems" :key="itemKey(item)" class="flex flex-wrap items-center gap-2" data-testid="artifact-status">
+                <span class="font-mono text-default">{{ item.name }}</span>
+                <span v-if="item.capability" class="font-mono text-xs text-muted">{{ item.capability }}</span>
+                <UBadge variant="outline" size="sm" color="neutral" data-testid="artifact-status-word">{{ item.status }}</UBadge>
+              </li>
+            </ul>
+          </section>
+
+          <section v-if="documents.length" class="rounded-lg border border-default p-4" data-testid="artifact-steps">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">openspec の成果物</h2>
-            <RequestsArtifactStep :name="present.name" :capability="present.capability" :approval="present.approval" @open="openPreview" />
+            <div class="space-y-2">
+              <RequestsArtifactStep v-for="d in documents" :key="itemKey(d)" :name="d.name" :capability="d.capability" :approval="d.approval" @open="openPreview(d)" />
+            </div>
           </section>
 
           <section class="rounded-lg border border-default p-4" data-testid="history">
@@ -183,12 +207,12 @@ const editable = computed(() => (detail.value ? canEditDraft(detail.value) : fal
 
           <section class="rounded-lg border border-default p-4" data-testid="artifacts">
             <h2 class="mb-2 text-sm font-semibold text-highlighted">成果物</h2>
-            <div class="flex gap-3 overflow-x-auto">
-              <RequestsArtifactCard v-if="present" :name="present.name" :capability="present.capability" :approval="present.approval" @open="openPreview" />
-              <p v-else-if="areaText" class="text-sm" :class="areaText.warn ? 'text-warning' : 'text-muted'" :data-testid="areaText.warn ? 'artifacts-missing' : 'artifacts-empty'">{{ areaText.text }}</p>
+            <div v-if="documents.length" class="flex gap-3 overflow-x-auto">
+              <RequestsArtifactCard v-for="d in documents" :key="itemKey(d)" :name="d.name" :capability="d.capability" :approval="d.approval" @open="openPreview(d)" />
             </div>
+            <p v-for="note in areaNotes" :key="note.key" class="mt-2 text-sm" :class="note.warn ? 'text-warning' : 'text-muted'" :data-testid="note.warn ? 'artifacts-missing' : 'artifacts-empty'">{{ note.text }}</p>
           </section>
-          <RequestsArtifactPreview v-if="present" v-model:open="previewOpen" :request-id="id" :name="present.name" :capability="present.capability" />
+          <RequestsArtifactPreview v-if="openDocument" v-model:open="previewOpen" :request-id="id" :name="openDocument.name" :capability="openDocument.capability" />
         </template>
       </ScreenFrame>
     </div>
