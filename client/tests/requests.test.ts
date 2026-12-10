@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   addTag,
   approvalShown,
   artifactArea,
+  canEditDraft,
+  isDetailBodyUnreadable,
   describeArtifactUnreadable,
   previewView,
   currentStep,
@@ -523,5 +526,38 @@ describe("laneText for the plan lane", () => {
   });
   it("shows plan when the lane has no label", () => {
     expect(laneText("plan", [{ name: "plan", label: null }])).toBe("plan");
+  });
+});
+
+describe("a request with every list empty and no current step", () => {
+  const empty = {
+    request: { id: "req_e", version: 1, title: "t", body: "b", body_missing: false, project: "p", kind: null, tags: [], protocol: null, change_ref: null, updated_ms: 1 },
+    lane: "draft",
+    steps: [],
+    waits: [],
+    intakes: [],
+    allowed_operations: [],
+    history: [],
+    missing_sources: [],
+    external_notes: [],
+  } as unknown as RequestDetail;
+
+  it("gives no current step and no history rows", () => {
+    expect(currentStep(empty.steps)).toBeNull();
+    expect(newestFirst(visibleHistory(empty.history))).toEqual([]);
+    expect(empty.missing_sources.map(describeMissingSource)).toEqual([]);
+  });
+  it("still reads the managed items, the lane, the editing right and the artifact area", () => {
+    expect(managedView(empty)).toBeDefined();
+    expect(laneShown(empty)).toBe("draft");
+    expect(canEditDraft(empty)).toBe(false);
+    expect(artifactArea(empty).kind).toBe("unreadable");
+    expect(isDetailBodyUnreadable(empty)).toBe(false);
+  });
+  it("has the screen say there is no step and no history instead of drawing an empty list", () => {
+    const page = readFileSync(new URL("../app/pages/requests/[id].vue", import.meta.url), "utf8");
+    expect(page).toContain('data-testid="steps-empty"');
+    expect(page).toContain('data-testid="history-empty"');
+    expect(page).toMatch(/\?\? \[\]/);
   });
 });

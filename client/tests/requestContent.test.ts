@@ -211,8 +211,8 @@ describe("where a save goes", () => {
   it("says requirement for openspec-mcp", () => {
     expect(describeSaveTarget(info)).toBe("保存先: requirement（openspec-mcp）");
   });
-  it("shows the name an older server gives (sqlite) without claiming more", () => {
-    expect(describeSaveTarget({ ...info, contentBackend: "sqlite" })).toBe("保存先: sqlite");
+  it("shows an unknown name the server gives without claiming more", () => {
+    expect(describeSaveTarget({ ...info, contentBackend: "other-store" })).toBe("保存先: other-store");
   });
   it("shows the server's reason when it is unsupported and no tool is lacking (no connection)", () => {
     const text = describeSaveTarget({ ...info, contentSupported: false, contentDetail: "openspec-mcp の接続先が設定されていません" });

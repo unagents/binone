@@ -504,7 +504,7 @@ export function describeSaveTarget(info: Partial<ServerInfo> | null): string | n
     }
     return "保存先: requirement（openspec-mcp）";
   }
-  // A server older than this change may still say `sqlite`: show the name it gives, nothing more is claimed.
+  // An unknown name: show the name the server gives, nothing more is claimed.
   return `保存先: ${info.contentBackend}`;
 }
 

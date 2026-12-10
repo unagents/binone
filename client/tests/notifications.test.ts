@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bandText, newNotifications, withoutBand } from "../app/utils/notifications";
 import type { Notification } from "../app/types/binone";
 
@@ -41,5 +42,42 @@ describe("bandText", () => {
 describe("withoutBand", () => {
   it("drops only the dismissed one", () => {
     expect(withoutBand([n(1, 1), n(2, 2)], 1).map((x) => x.id)).toEqual([2]);
+  });
+});
+
+describe("an empty notification list", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it("finds nothing new and leaves nothing on the band", () => {
+    expect(newNotifications(null, [])).toEqual([]);
+    expect(newNotifications([n(1, 10)], [])).toEqual([]);
+    expect(withoutBand([], 1)).toEqual([]);
+  });
+
+  it("is shown as empty, not as a failure, and raises no band", async () => {
+    const store = new Map<string, { value: unknown }>();
+    vi.stubGlobal("useState", (key: string, init: () => unknown) => {
+      if (!store.has(key)) store.set(key, { value: init() });
+      return store.get(key);
+    });
+    vi.stubGlobal("useApi", () => ({ notifications: async () => [] }));
+    vi.resetModules();
+    const { useNotificationFeed } = await import("../app/composables/useNotificationFeed");
+    const feed = useNotificationFeed();
+    await feed.refresh();
+    await feed.refresh();
+    expect(feed.list.value).toEqual([]);
+    expect(feed.bands.value).toEqual([]);
+    expect(feed.error.value).toBeNull();
+  });
+
+  it("makes the screen say there is none, and the band draws one strip per notification only", () => {
+    const page = readFileSync(new URL("../app/pages/notifications.vue", import.meta.url), "utf8");
+    expect(page).toMatch(/v-else-if="list && !error"[^>]*data-testid="notifications-empty"[^>]*>通知はまだありません。/);
+    const band = readFileSync(new URL("../app/components/NotificationBand.vue", import.meta.url), "utf8");
+    expect(band).toMatch(/v-for="n in bands"/);
   });
 });
