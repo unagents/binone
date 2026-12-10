@@ -195,7 +195,7 @@ impl Operation {
             Operation::RequestLanes => "query { requestLanes { id version title project lane updatedMs change } }".to_owned(),
             Operation::Request => format!("query($id: String!) {{ request(id: $id) {{ {f} }} }}"),
             Operation::RequestDetail => "query($id: String!) { requestDetail(id: $id) }".to_owned(),
-            Operation::Artifact => "query($requestId: String!, $artifactRef: String!) { artifact(requestId: $requestId, artifactRef: $artifactRef) }".to_owned(),
+            Operation::Artifact => "query($requestId: String!, $artifactRef: String!, $capability: String) { artifact(requestId: $requestId, artifactRef: $artifactRef, capability: $capability) }".to_owned(),
             Operation::Conversation => "query($requestId: String!) { conversation(requestId: $requestId) }".to_owned(),
             Operation::Notifications => "query($limit: Int) { notifications(limit: $limit) }".to_owned(),
             Operation::Projects => "query { projects }".to_owned(),
@@ -241,8 +241,8 @@ impl Operation {
                 Ok(json!({ "id": id }))
             }
             Operation::Artifact => {
-                let ArtifactArgs { request_id, artifact_ref } = parse(self, args)?;
-                Ok(json!({ "requestId": request_id, "artifactRef": artifact_ref }))
+                let ArtifactArgs { request_id, artifact_ref, capability } = parse(self, args)?;
+                Ok(json!({ "requestId": request_id, "artifactRef": artifact_ref, "capability": capability }))
             }
             Operation::Conversation => {
                 let RequestIdArgs { request_id } = parse(self, args)?;
@@ -336,6 +336,7 @@ struct RequestIdArgs {
 struct ArtifactArgs {
     request_id: String,
     artifact_ref: String,
+    capability: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -711,5 +712,27 @@ mod tests {
         }
         assert!(Operation::prepare("requests", None).is_ok());
         assert!(Operation::prepare("notifications", None).is_ok());
+    }
+
+    #[test]
+    fn the_document_read_passes_an_optional_capability_as_a_variable() {
+        let with = prepare("artifact", json!({"requestId":"r1","artifactRef":"specs","capability":"ui/page/x"})).unwrap();
+        assert_eq!(with.variables["capability"], "ui/page/x");
+        assert_eq!(with.variables["artifactRef"], "specs");
+        assert!(with.document.contains("$capability: String"));
+        assert!(with.document.contains("capability: $capability"));
+        let without = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal"})).unwrap();
+        assert!(without.variables["capability"].is_null());
+        assert!(without.variables.as_object().unwrap().contains_key("capability"));
+        let explicit_null = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal","capability":null})).unwrap();
+        assert!(explicit_null.variables["capability"].is_null());
+    }
+
+    #[test]
+    fn the_document_read_still_refuses_other_extra_fields() {
+        for extra in ["url", "headers", "capabilities", "query"] {
+            let error = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal","capability":"c", extra: "x"})).unwrap_err();
+            assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{extra}");
+        }
     }
 }
