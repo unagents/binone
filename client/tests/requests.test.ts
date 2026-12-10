@@ -551,7 +551,7 @@ describe("a request with every list empty and no current step", () => {
     expect(managedView(empty)).toBeDefined();
     expect(laneShown(empty)).toBe("draft");
     expect(canEditDraft(empty)).toBe(false);
-    expect(artifactArea(empty).kind).toBe("unreadable");
+    expect(artifactArea(empty).noField).toBe(true);
     expect(isDetailBodyUnreadable(empty)).toBe(false);
   });
   it("has the screen say there is no step and no history instead of drawing an empty list", () => {
