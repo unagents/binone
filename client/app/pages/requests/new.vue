@@ -161,7 +161,8 @@ async function loadAll(id: string | null) {
   problems.value = [];
   await Promise.all([loadOptions(), id ? loadRequest(id) : Promise.resolve()]);
   loading.value = false;
-  loadProtocols();
+  // A request that exists but could not be read has no base: asking by the (empty) project could list the default store.
+  if (!(id && loadError.value)) loadProtocols();
 }
 
 onMounted(() => void loadAll(loadedId.value));

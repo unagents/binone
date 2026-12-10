@@ -324,6 +324,14 @@ describe("the request screen's protocol select (tasks 6.3)", () => {
     expect(screen).toMatch(/watch\(loadedId, [^]*?loadAll\(id\)/);
   });
 
+  it("does not ask for the candidates when a request that exists could not be read (tasks 6.3)", () => {
+    const all = fnBody("loadAll");
+    const after = all.slice(all.indexOf("await Promise.all"));
+    // base stays null after a failed read: asking by form.project (empty) could list the default store.
+    expect(after).toMatch(/if \([^)]*loadError\.value[^)]*\)[^;\n]*loadProtocols\(\)|loadError\.value[^]*return[^]*loadProtocols\(\)/);
+    expect(after).not.toMatch(/^\s*loadProtocols\(\);/m);
+  });
+
   it("asks with the request id and no project for a request that exists, and with the project for a new one", () => {
     const fn = screen.slice(screen.indexOf("function loadProtocols("));
     const body = fn.slice(0, fn.indexOf("\n}\n"));
