@@ -302,31 +302,14 @@ fn drain(readers: Vec<std::thread::JoinHandle<()>>, limit: Duration) {
     }
 }
 
-#[cfg(unix)]
-mod group {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    pub const SIGTERM: i32 = 15;
-    pub const SIGKILL: i32 = 9;
-
-    /// Signals every process of the group led by `leader` (the program was started as the leader of its own group).
-    pub fn signal(leader: u32, sig: i32) {
-        if let Ok(pid) = i32::try_from(leader) {
-            // SAFETY: kill(2) only sends a signal; a negative pid names the process group.
-            unsafe { kill(-pid, sig) };
-        }
-    }
-}
-
 /// Stops the program and its children (git, curl, installers...) and reaps it: TERM to the group,
 /// a short grace, then KILL to the group. The leader is not reaped until then, so the group id is not reused.
 fn stop_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        group::signal(child.id(), group::SIGTERM);
+        let _ = crate::procgroup::signal_group(child.id(), crate::procgroup::TERM);
         std::thread::sleep(TERM_GRACE);
-        group::signal(child.id(), group::SIGKILL);
+        let _ = crate::procgroup::signal_group(child.id(), crate::procgroup::KILL);
     }
     let _ = child.kill();
     let _ = child.wait();

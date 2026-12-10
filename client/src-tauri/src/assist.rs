@@ -217,7 +217,7 @@ fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // The group was made at the start (process_group), so one signal reaches what it started too.
-        let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = crate::procgroup::signal_group(child.id(), crate::procgroup::KILL);
     }
     let _ = child.kill();
 }

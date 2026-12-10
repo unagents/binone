@@ -1,23 +1,48 @@
 //! Signals to the process group of a child the client started. The target is named to kill(2)
 //! directly, never to an external `kill` command, so the target does not depend on the OS.
 
-// Placeholder: the real implementation comes with the next commit.
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GroupError {
+    /// The pid is below 2 or does not fit in an i32. Nothing was sent.
     Refused(u32),
+    /// There is no such group (ESRCH).
     NoSuchGroup,
+    /// Any other failure, with its errno.
     Failed(i32),
 }
+
+// The same numbers on macOS and Linux.
 pub const CHECK: i32 = 0;
 pub const TERM: i32 = 15;
 pub const KILL: i32 = 9;
 
+const ESRCH: i32 = 3;
+
+/// Pure check; sends nothing. Returns the pid before it is negated. 0 would be kill(0) (our own
+/// group) and 1 would be kill(-1) (every process of the user), so both are refused.
 pub fn group_target(leader: u32) -> Result<i32, GroupError> {
-    Ok(leader as i32)
+    match i32::try_from(leader) {
+        Ok(pid) if pid >= 2 => Ok(pid),
+        _ => Err(GroupError::Refused(leader)),
+    }
 }
 
-pub fn signal_group(_leader: u32, _sig: i32) -> Result<(), GroupError> {
-    Ok(())
+/// Signals every process of the group led by `leader` (the child was started as the leader of its
+/// own group). kill(2) is called directly, only after `group_target` accepted the pid.
+pub fn signal_group(leader: u32, sig: i32) -> Result<(), GroupError> {
+    let pid = group_target(leader)?;
+    // SAFETY: kill(2) only sends a signal; pid >= 2, so -pid names exactly one process group.
+    if unsafe { kill(-pid, sig) } == 0 {
+        return Ok(());
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(ESRCH) => Err(GroupError::NoSuchGroup),
+        errno => Err(GroupError::Failed(errno.unwrap_or(-1))),
+    }
 }
 
 #[cfg(test)]
