@@ -36,8 +36,13 @@ pub fn load(path: &Path) -> Result<Option<(Endpoint, Option<String>)>, ConnectEr
     let Ok(Value::Object(mut saved)) = serde_json::from_str::<Value>(&text) else {
         return Ok(None);
     };
-    let endpoint = saved.remove(ENDPOINT_KEY).and_then(|v| serde_json::from_value::<Endpoint>(v).ok());
-    let key = saved.get(KEY_KEY).and_then(Value::as_str).map(str::to_owned);
+    let endpoint = saved
+        .remove(ENDPOINT_KEY)
+        .and_then(|v| serde_json::from_value::<Endpoint>(v).ok());
+    let key = saved
+        .get(KEY_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(endpoint.map(|endpoint| (endpoint, key)))
 }
 
@@ -75,8 +80,10 @@ pub fn save(path: &Path, endpoint: &Endpoint, key: &str) -> Result<(), ConnectEr
         // `mode` only applies to a new file; a leftover one keeps its old permissions.
         file.set_permissions(Permissions::from_mode(MODE))
             .map_err(|e| storage_error("restricting the settings file to the user", e))?;
-        file.write_all(text.as_bytes()).map_err(|e| storage_error("writing the settings file", e))?;
-        file.sync_all().map_err(|e| storage_error("writing the settings file", e))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| storage_error("writing the settings file", e))?;
+        file.sync_all()
+            .map_err(|e| storage_error("writing the settings file", e))?;
         fs::rename(partial, path).map_err(|e| storage_error("replacing the settings file", e))
     })();
     if written.is_err() {
@@ -114,7 +121,11 @@ pub(crate) mod testing {
         pub fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let exe = std::env::current_exe().unwrap();
-            let name = format!("test-tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let name = format!(
+                "test-tmp-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
             let dir = exe.parent().unwrap().join(name);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -143,7 +154,10 @@ mod tests {
     }
 
     fn endpoint() -> Endpoint {
-        Endpoint { host: Ipv4Addr::new(10, 0, 0, 1), port: Some(4000) }
+        Endpoint {
+            host: Ipv4Addr::new(10, 0, 0, 1),
+            port: Some(4000),
+        }
     }
 
     #[test]
@@ -161,7 +175,10 @@ mod tests {
         assert_eq!(load(&path), Ok(Some((endpoint(), Some("k1".to_owned())))));
 
         // A later save replaces both values; the default port is saved as "no port".
-        let other = Endpoint { host: Ipv4Addr::new(10, 0, 0, 2), port: None };
+        let other = Endpoint {
+            host: Ipv4Addr::new(10, 0, 0, 2),
+            port: None,
+        };
         save(&path, &other, "k2").unwrap();
         assert_eq!(load(&path), Ok(Some((other, Some("k2".to_owned())))));
         // Nothing is left beside the file.
@@ -196,7 +213,13 @@ mod tests {
     fn a_file_that_does_not_parse_counts_as_nothing_saved() {
         let dir = TestDir::new();
         let path = dir.path().join(FILE_NAME);
-        for text in ["", "not json", "[]", r#"{"key":"k1"}"#, r#"{"endpoint":{"host":"example"},"key":"k1"}"#] {
+        for text in [
+            "",
+            "not json",
+            "[]",
+            r#"{"key":"k1"}"#,
+            r#"{"endpoint":{"host":"example"},"key":"k1"}"#,
+        ] {
             fs::write(&path, text).unwrap();
             assert_eq!(load(&path), Ok(None), "{text}");
         }
@@ -216,11 +239,18 @@ mod tests {
         // The directory can no longer be written to, so the new contents cannot be put beside
         // the file.
         fs::set_permissions(&data, Permissions::from_mode(0o500)).unwrap();
-        let other = Endpoint { host: Ipv4Addr::new(10, 0, 0, 2), port: None };
+        let other = Endpoint {
+            host: Ipv4Addr::new(10, 0, 0, 2),
+            port: None,
+        };
         let error = save(&path, &other, "k2").unwrap_err();
         fs::set_permissions(&data, Permissions::from_mode(0o700)).unwrap();
         assert_eq!(error.kind, ErrorKind::Storage);
-        assert!(error.detail.starts_with("creating the settings file: "), "{}", error.detail);
+        assert!(
+            error.detail.starts_with("creating the settings file: "),
+            "{}",
+            error.detail
+        );
 
         // The earlier address and key are still there, byte for byte, and nothing is left beside them.
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -234,7 +264,11 @@ mod tests {
         fs::create_dir_all(taken.join(FILE_NAME).join("kept")).unwrap();
         let error = save(&taken.join(FILE_NAME), &other, "k2").unwrap_err();
         assert_eq!(error.kind, ErrorKind::Storage);
-        assert!(error.detail.starts_with("replacing the settings file: "), "{}", error.detail);
+        assert!(
+            error.detail.starts_with("replacing the settings file: "),
+            "{}",
+            error.detail
+        );
         assert!(taken.join(FILE_NAME).join("kept").is_dir());
         assert_eq!(fs::read_dir(&taken).unwrap().count(), 1);
     }
@@ -247,7 +281,13 @@ mod tests {
         fs::write(&blocker, "").unwrap();
         let error = save(&blocker.join(FILE_NAME), &endpoint(), "secret-key-value").unwrap_err();
         assert_eq!(error.kind, ErrorKind::Storage);
-        assert!(error.detail.starts_with("creating the settings directory: "), "{}", error.detail);
+        assert!(
+            error
+                .detail
+                .starts_with("creating the settings directory: "),
+            "{}",
+            error.detail
+        );
         assert!(!error.detail.contains("secret-key-value"));
 
         // The directory cannot be written to: the reason is reported and no file appears.
@@ -257,7 +297,11 @@ mod tests {
         let error = save(&locked.join(FILE_NAME), &endpoint(), "secret-key-value").unwrap_err();
         fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
         assert_eq!(error.kind, ErrorKind::Storage);
-        assert!(error.detail.starts_with("creating the settings file: "), "{}", error.detail);
+        assert!(
+            error.detail.starts_with("creating the settings file: "),
+            "{}",
+            error.detail
+        );
         assert!(!error.detail.contains("secret-key-value"));
         assert_eq!(fs::read_dir(&locked).unwrap().count(), 0);
     }

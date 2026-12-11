@@ -77,7 +77,10 @@ pub enum ErrorKind {
 
 impl ConnectError {
     pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: detail.into() }
+        Self {
+            kind,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -104,9 +107,15 @@ fn send_error(what: &str, e: &reqwest::Error) -> ConnectError {
     } else if e.is_builder() {
         // The request could not be put together (e.g. a header value with a forbidden character),
         // so nothing left this machine: this says nothing about whether the server is reachable.
-        ConnectError::new(ErrorKind::Internal, format!("{what}: the request could not be built"))
+        ConnectError::new(
+            ErrorKind::Internal,
+            format!("{what}: the request could not be built"),
+        )
     } else if e.is_body() || e.is_decode() {
-        ConnectError::new(ErrorKind::BadResponse, format!("{what}: the answer could not be read"))
+        ConnectError::new(
+            ErrorKind::BadResponse,
+            format!("{what}: the answer could not be read"),
+        )
     } else {
         ConnectError::new(ErrorKind::Unreachable, format!("{what}: request failed"))
     }
@@ -149,12 +158,17 @@ pub async fn acquire_key(endpoint: &Endpoint) -> Result<String, ConnectError> {
         other => return Err(unexpected_status("POST /key", other)),
     }
     // The body is not echoed into the error: it may hold the key in an unexpected shape.
-    let body: KeyBody = response
-        .json()
-        .await
-        .map_err(|_| ConnectError::new(ErrorKind::BadResponse, "POST /key: the body is not {\"key\": \"...\"}"))?;
+    let body: KeyBody = response.json().await.map_err(|_| {
+        ConnectError::new(
+            ErrorKind::BadResponse,
+            "POST /key: the body is not {\"key\": \"...\"}",
+        )
+    })?;
     if body.key.is_empty() {
-        return Err(ConnectError::new(ErrorKind::BadResponse, "POST /key: the key is empty"));
+        return Err(ConnectError::new(
+            ErrorKind::BadResponse,
+            "POST /key: the key is empty",
+        ));
     }
     if bearer(&body.key).is_none() {
         return Err(ConnectError::new(
@@ -185,7 +199,10 @@ struct ServerInfo {
 pub async fn server_version(endpoint: &Endpoint, key: &str) -> Result<String, ConnectError> {
     // Checked before anything is sent: a key that cannot be sent is reported like a rejected one.
     let authorization = bearer(key).ok_or_else(|| {
-        ConnectError::new(ErrorKind::Unauthorized, "POST /graphql: the key cannot be sent in a header")
+        ConnectError::new(
+            ErrorKind::Unauthorized,
+            "POST /graphql: the key cannot be sent in a header",
+        )
     })?;
     let response = client()?
         .post(endpoint.url("/graphql"))
@@ -196,17 +213,29 @@ pub async fn server_version(endpoint: &Endpoint, key: &str) -> Result<String, Co
         .map_err(|e| send_error("POST /graphql", &e))?;
     match response.status().as_u16() {
         200 => {}
-        401 => return Err(ConnectError::new(ErrorKind::Unauthorized, "POST /graphql: 401")),
+        401 => {
+            return Err(ConnectError::new(
+                ErrorKind::Unauthorized,
+                "POST /graphql: 401",
+            ))
+        }
         other => return Err(unexpected_status("POST /graphql", other)),
     }
-    let body: GraphqlBody = response
-        .json()
-        .await
-        .map_err(|_| ConnectError::new(ErrorKind::BadResponse, "POST /graphql: the body is not a GraphQL response"))?;
+    let body: GraphqlBody = response.json().await.map_err(|_| {
+        ConnectError::new(
+            ErrorKind::BadResponse,
+            "POST /graphql: the body is not a GraphQL response",
+        )
+    })?;
     body.data
         .and_then(|data| data.server_info)
         .map(|info| info.version)
-        .ok_or_else(|| ConnectError::new(ErrorKind::BadResponse, "POST /graphql: no data.serverInfo.version"))
+        .ok_or_else(|| {
+            ConnectError::new(
+                ErrorKind::BadResponse,
+                "POST /graphql: no data.serverInfo.version",
+            )
+        })
 }
 
 /// Stand-ins for the server, shared by the tests of this crate.
@@ -229,7 +258,11 @@ pub(crate) mod testing {
 
     impl From<(u16, String)> for Answer {
         fn from((status, body): (u16, String)) -> Self {
-            Self { status, body, location: None }
+            Self {
+                status,
+                body,
+                location: None,
+            }
         }
     }
 
@@ -254,7 +287,11 @@ pub(crate) mod testing {
         let head = String::from_utf8_lossy(&request[..head_end]).to_string();
         let length: usize = head
             .lines()
-            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap())
+            })
             .unwrap_or(0);
         while request.len() < head_end + length {
             let n = stream.read(&mut buffer).ok()?;
@@ -268,8 +305,11 @@ pub(crate) mod testing {
     }
 
     /// A one-thread HTTP stub. `answer` maps (path, authorization header) to the answer.
-    pub fn stub<A: Into<Answer>>(answer: impl Fn(&str, Option<&str>) -> A + Send + 'static) -> (Endpoint, Seen) {
-        let (endpoint, seen, _) = stub_with_bodies(move |path, authorization, _| answer(path, authorization));
+    pub fn stub<A: Into<Answer>>(
+        answer: impl Fn(&str, Option<&str>) -> A + Send + 'static,
+    ) -> (Endpoint, Seen) {
+        let (endpoint, seen, _) =
+            stub_with_bodies(move |path, authorization, _| answer(path, authorization));
         (endpoint, seen)
     }
 
@@ -286,7 +326,9 @@ pub(crate) mod testing {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let Some((head, body)) = read_request(&mut stream) else { continue };
+                let Some((head, body)) = read_request(&mut stream) else {
+                    continue;
+                };
                 let mut first = head.lines().next().unwrap_or("").split(' ');
                 let method = first.next().unwrap_or("").to_owned();
                 let path = first.next().unwrap_or("").to_owned();
@@ -294,10 +336,19 @@ pub(crate) mod testing {
                     .lines()
                     .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
                     .map(|l| l["authorization:".len()..].trim().to_owned());
-                log.lock().unwrap().push(format!("{method} {path} {}", authorization.as_deref().unwrap_or("-")));
+                log.lock().unwrap().push(format!(
+                    "{method} {path} {}",
+                    authorization.as_deref().unwrap_or("-")
+                ));
                 body_log.lock().unwrap().push(body.clone());
-                let Answer { status, body, location } = answer(&path, authorization.as_deref(), &body).into();
-                let location = location.map(|l| format!("Location: {l}\r\n")).unwrap_or_default();
+                let Answer {
+                    status,
+                    body,
+                    location,
+                } = answer(&path, authorization.as_deref(), &body).into();
+                let location = location
+                    .map(|l| format!("Location: {l}\r\n"))
+                    .unwrap_or_default();
                 let response = format!(
                     "HTTP/1.1 {status} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -305,25 +356,42 @@ pub(crate) mod testing {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        (Endpoint { host: Ipv4Addr::LOCALHOST, port: Some(port) }, seen, bodies)
+        (
+            Endpoint {
+                host: Ipv4Addr::LOCALHOST,
+                port: Some(port),
+            },
+            seen,
+            bodies,
+        )
     }
 
     /// A server that follows the contract and accepts only `valid_key`.
-    pub fn good_server(valid_key: &'static str) -> impl Fn(&str, Option<&str>) -> (u16, String) + Send + 'static {
+    pub fn good_server(
+        valid_key: &'static str,
+    ) -> impl Fn(&str, Option<&str>) -> (u16, String) + Send + 'static {
         move |path, authorization| match path {
             "/key" => (200, format!(r#"{{"key":"{valid_key}"}}"#)),
-            "/graphql" if authorization == Some(format!("Bearer {valid_key}").as_str()) => {
-                (200, r#"{"data":{"serverInfo":{"version":"9.9.9"}}}"#.to_owned())
-            }
+            "/graphql" if authorization == Some(format!("Bearer {valid_key}").as_str()) => (
+                200,
+                r#"{"data":{"serverInfo":{"version":"9.9.9"}}}"#.to_owned(),
+            ),
             "/graphql" => (401, String::new()),
             _ => (404, String::new()),
         }
     }
 
     /// A server that answers every request with a redirect to the same path on `target`.
-    pub fn redirect_to(status: u16, target: &Endpoint) -> impl Fn(&str, Option<&str>) -> Answer + Send + 'static {
+    pub fn redirect_to(
+        status: u16,
+        target: &Endpoint,
+    ) -> impl Fn(&str, Option<&str>) -> Answer + Send + 'static {
         let target = target.clone();
-        move |path, _| Answer { status, body: String::new(), location: Some(target.url(path)) }
+        move |path, _| Answer {
+            status,
+            body: String::new(),
+            location: Some(target.url(path)),
+        }
     }
 
     /// A server that accepts connections and never answers. The count is of the connections.
@@ -340,7 +408,13 @@ pub(crate) mod testing {
                 open.push(stream);
             }
         });
-        (Endpoint { host: Ipv4Addr::LOCALHOST, port: Some(port) }, connections)
+        (
+            Endpoint {
+                host: Ipv4Addr::LOCALHOST,
+                port: Some(port),
+            },
+            connections,
+        )
     }
 
     pub fn run<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -360,34 +434,55 @@ mod tests {
         let key = run(acquire_key(&endpoint)).unwrap();
         assert_eq!(key, "k1");
         assert_eq!(run(server_version(&endpoint, &key)), Ok("9.9.9".to_owned()));
-        assert_eq!(*seen.lock().unwrap(), ["POST /key -", "POST /graphql Bearer k1"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["POST /key -", "POST /graphql Bearer k1"]
+        );
     }
 
     #[test]
     fn a_rejected_key_is_unauthorized_and_no_key_is_asked_for() {
         let (endpoint, seen) = stub(good_server("k2"));
-        assert_eq!(run(server_version(&endpoint, "old")).unwrap_err().kind, ErrorKind::Unauthorized);
+        assert_eq!(
+            run(server_version(&endpoint, "old")).unwrap_err().kind,
+            ErrorKind::Unauthorized
+        );
         assert_eq!(*seen.lock().unwrap(), ["POST /graphql Bearer old"]);
     }
 
     #[test]
     fn forbidden_when_outside_the_allowed_range() {
         let (endpoint, _) = stub(|_: &str, _: Option<&str>| (403, String::new()));
-        assert_eq!(run(acquire_key(&endpoint)).unwrap_err().kind, ErrorKind::Forbidden);
+        assert_eq!(
+            run(acquire_key(&endpoint)).unwrap_err().kind,
+            ErrorKind::Forbidden
+        );
     }
 
     #[test]
     fn bad_response_when_the_shape_differs() {
-        let (endpoint, _) = stub(|_: &str, _: Option<&str>| (200, r#"{"token":"secret-value"}"#.to_owned()));
+        let (endpoint, _) =
+            stub(|_: &str, _: Option<&str>| (200, r#"{"token":"secret-value"}"#.to_owned()));
         let error = run(acquire_key(&endpoint)).unwrap_err();
         assert_eq!(error.kind, ErrorKind::BadResponse);
         assert!(!error.detail.contains("secret-value"));
 
-        let (endpoint, _) = stub(|_: &str, _: Option<&str>| (200, r#"{"errors":[{"message":"unknown field"}]}"#.to_owned()));
-        assert_eq!(run(server_version(&endpoint, "k")).unwrap_err().kind, ErrorKind::BadResponse);
+        let (endpoint, _) = stub(|_: &str, _: Option<&str>| {
+            (
+                200,
+                r#"{"errors":[{"message":"unknown field"}]}"#.to_owned(),
+            )
+        });
+        assert_eq!(
+            run(server_version(&endpoint, "k")).unwrap_err().kind,
+            ErrorKind::BadResponse
+        );
 
         let (endpoint, _) = stub(|_: &str, _: Option<&str>| (500, "oops".to_owned()));
-        assert_eq!(run(acquire_key(&endpoint)).unwrap_err().kind, ErrorKind::BadResponse);
+        assert_eq!(
+            run(acquire_key(&endpoint)).unwrap_err().kind,
+            ErrorKind::BadResponse
+        );
     }
 
     #[test]
@@ -398,7 +493,10 @@ mod tests {
             let (endpoint, seen) = stub(redirect_to(status, &target));
             let error = run(acquire_key(&endpoint)).unwrap_err();
             assert_eq!(error.kind, ErrorKind::BadResponse, "{status}");
-            assert_eq!(error.detail, format!("POST /key: HTTP {status} (a redirect; it is not followed)"));
+            assert_eq!(
+                error.detail,
+                format!("POST /key: HTTP {status} (a redirect; it is not followed)")
+            );
             assert_eq!(*seen.lock().unwrap(), ["POST /key -"]);
 
             // A request with the key is redirected: the key does not go to the other address,
@@ -414,11 +512,24 @@ mod tests {
     #[test]
     fn unreachable_when_nothing_listens() {
         // Bind and drop to get a port that is closed.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let endpoint = Endpoint { host: Ipv4Addr::LOCALHOST, port: Some(port) };
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = Endpoint {
+            host: Ipv4Addr::LOCALHOST,
+            port: Some(port),
+        };
         let error = run(acquire_key(&endpoint)).unwrap_err();
-        assert_eq!(error, ConnectError::new(ErrorKind::Unreachable, "POST /key: could not connect"));
-        assert_eq!(run(server_version(&endpoint, "k")).unwrap_err().kind, ErrorKind::Unreachable);
+        assert_eq!(
+            error,
+            ConnectError::new(ErrorKind::Unreachable, "POST /key: could not connect")
+        );
+        assert_eq!(
+            run(server_version(&endpoint, "k")).unwrap_err().kind,
+            ErrorKind::Unreachable
+        );
     }
 
     #[test]
@@ -426,27 +537,41 @@ mod tests {
         let (endpoint, connections) = silent();
         let started = std::time::Instant::now();
         let error = run(acquire_key(&endpoint)).unwrap_err();
-        assert_eq!(error, ConnectError::new(ErrorKind::Unreachable, "POST /key: timed out"));
+        assert_eq!(
+            error,
+            ConnectError::new(ErrorKind::Unreachable, "POST /key: timed out")
+        );
         assert!(started.elapsed() >= REQUEST_TIMEOUT);
         assert!(started.elapsed() < REQUEST_TIMEOUT * 5);
         assert_eq!(*connections.lock().unwrap(), 1);
 
         let error = run(server_version(&endpoint, "k")).unwrap_err();
-        assert_eq!(error, ConnectError::new(ErrorKind::Unreachable, "POST /graphql: timed out"));
+        assert_eq!(
+            error,
+            ConnectError::new(ErrorKind::Unreachable, "POST /graphql: timed out")
+        );
     }
 
     #[test]
     fn a_key_that_cannot_be_sent_is_not_reported_as_unreachable() {
         // From the server: refused as an answer of the wrong shape, before it is used or saved.
-        let (endpoint, seen) = stub(|_: &str, _: Option<&str>| (200, r#"{"key":"line1\nline2"}"#.to_owned()));
+        let (endpoint, seen) =
+            stub(|_: &str, _: Option<&str>| (200, r#"{"key":"line1\nline2"}"#.to_owned()));
         let error = run(acquire_key(&endpoint)).unwrap_err();
         assert_eq!(error.kind, ErrorKind::BadResponse);
         assert!(!error.detail.contains("line1"));
         assert_eq!(*seen.lock().unwrap(), ["POST /key -"]);
 
         // Given directly: nothing is sent, even when nothing listens at the address.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let closed = Endpoint { host: Ipv4Addr::LOCALHOST, port: Some(port) };
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let closed = Endpoint {
+            host: Ipv4Addr::LOCALHOST,
+            port: Some(port),
+        };
         for key in ["line1\nline2", "nul\0", "del\x7f"] {
             let error = run(server_version(&closed, key)).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Unauthorized, "{key:?}");
@@ -455,7 +580,12 @@ mod tests {
 
         // Saved: reported as a key the server does not accept, without sending it or asking for another.
         let (endpoint, seen) = stub(good_server("k2"));
-        assert_eq!(run(server_version(&endpoint, "line1\nline2")).unwrap_err().kind, ErrorKind::Unauthorized);
+        assert_eq!(
+            run(server_version(&endpoint, "line1\nline2"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unauthorized
+        );
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -468,16 +598,28 @@ mod tests {
         assert!(error.is_builder(), "{error:?}");
         assert_eq!(
             send_error("POST /key", &error),
-            ConnectError::new(ErrorKind::Internal, "POST /key: the request could not be built")
+            ConnectError::new(
+                ErrorKind::Internal,
+                "POST /key: the request could not be built"
+            )
         );
         // The screen tells the kinds apart by this name.
         let text = serde_json::to_string(&send_error("POST /graphql", &error)).unwrap();
-        assert_eq!(text, r#"{"kind":"internal","detail":"POST /graphql: the request could not be built"}"#);
+        assert_eq!(
+            text,
+            r#"{"kind":"internal","detail":"POST /graphql: the request could not be built"}"#
+        );
     }
 
     #[test]
     fn the_default_port_is_used_when_none_is_given() {
-        let endpoint = Endpoint { host: Ipv4Addr::new(10, 0, 0, 1), port: None };
-        assert_eq!(endpoint.url("/key"), format!("http://10.0.0.1:{DEFAULT_SERVER_PORT}/key"));
+        let endpoint = Endpoint {
+            host: Ipv4Addr::new(10, 0, 0, 1),
+            port: None,
+        };
+        assert_eq!(
+            endpoint.url("/key"),
+            format!("http://10.0.0.1:{DEFAULT_SERVER_PORT}/key")
+        );
     }
 }

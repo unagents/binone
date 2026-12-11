@@ -10,7 +10,12 @@ use super::ops::Operation;
 pub fn interpret(operation: Operation, status: u16, body: &[u8]) -> Result<Value, ApiError> {
     match status {
         200 => {}
-        401 => return Err(ApiError::new(ApiErrorKind::Unauthorized, "POST /graphql: 401")),
+        401 => {
+            return Err(ApiError::new(
+                ApiErrorKind::Unauthorized,
+                "POST /graphql: 401",
+            ))
+        }
         403 => return Err(ApiError::new(ApiErrorKind::Forbidden, "POST /graphql: 403")),
         300..=399 => {
             return Err(ApiError::new(
@@ -18,11 +23,24 @@ pub fn interpret(operation: Operation, status: u16, body: &[u8]) -> Result<Value
                 format!("POST /graphql: HTTP {status} (a redirect; it is not followed)"),
             ))
         }
-        other => return Err(ApiError::new(ApiErrorKind::BadResponse, format!("POST /graphql: HTTP {other}"))),
+        other => {
+            return Err(ApiError::new(
+                ApiErrorKind::BadResponse,
+                format!("POST /graphql: HTTP {other}"),
+            ))
+        }
     }
-    let mut answer: Value = serde_json::from_slice(body)
-        .map_err(|_| ApiError::new(ApiErrorKind::BadResponse, "POST /graphql: the body is not a GraphQL response"))?;
-    if let Some(errors) = answer.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+    let mut answer: Value = serde_json::from_slice(body).map_err(|_| {
+        ApiError::new(
+            ApiErrorKind::BadResponse,
+            "POST /graphql: the body is not a GraphQL response",
+        )
+    })?;
+    if let Some(errors) = answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .filter(|e| !e.is_empty())
+    {
         return Err(graphql_error(&errors[0]));
     }
     let name = operation.name();
@@ -30,7 +48,12 @@ pub fn interpret(operation: Operation, status: u16, body: &[u8]) -> Result<Value
         .get_mut("data")
         .and_then(|data| data.get_mut(name))
         .map(Value::take)
-        .ok_or_else(|| ApiError::new(ApiErrorKind::BadResponse, format!("POST /graphql: no data.{name}")))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                ApiErrorKind::BadResponse,
+                format!("POST /graphql: no data.{name}"),
+            )
+        })?;
     if !operation.shape().accepts(&value) {
         return Err(ApiError::new(
             ApiErrorKind::BadResponse,
@@ -58,19 +81,32 @@ fn graphql_error(error: &Value) -> ApiError {
         None => ApiErrorKind::BadResponse,
     };
     let detail = match (kind, code) {
-        (ApiErrorKind::BadResponse, Some(code)) => format!("POST /graphql: unknown error code {code}"),
-        (ApiErrorKind::BadResponse, None) => "POST /graphql: a GraphQL error without a code".to_owned(),
+        (ApiErrorKind::BadResponse, Some(code)) => {
+            format!("POST /graphql: unknown error code {code}")
+        }
+        (ApiErrorKind::BadResponse, None) => {
+            "POST /graphql: a GraphQL error without a code".to_owned()
+        }
         _ => message.to_owned(),
     };
     let error = ApiError::new(kind, detail);
     match kind {
-        ApiErrorKind::Conflict => error.with_extras(error_extra_reason(kind, extensions), Vec::new()),
+        ApiErrorKind::Conflict => {
+            error.with_extras(error_extra_reason(kind, extensions), Vec::new())
+        }
         ApiErrorKind::ExternalUnavailable | ApiErrorKind::OutcomeUnknown => {
             let reason = error_extra_reason(kind, extensions);
             let missing = extensions
                 .and_then(|e| e.get("missing"))
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).take(20).map(truncate_item).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(20)
+                        .map(truncate_item)
+                        .collect()
+                })
                 .unwrap_or_default();
             error.with_extras(reason, missing)
         }
@@ -83,8 +119,13 @@ fn graphql_error(error: &Value) -> ApiError {
 fn error_extra_reason(kind: ApiErrorKind, extensions: Option<&Value>) -> Option<String> {
     let reason = extensions?.get("reason")?.as_str()?;
     let known = match kind {
-        ApiErrorKind::Conflict => matches!(reason, "not_deletable" | "multiple_stores" | "change_shared"),
-        ApiErrorKind::ExternalUnavailable => matches!(reason, "unsupported_by_openspec_mcp" | "delete_failed"),
+        ApiErrorKind::Conflict => matches!(
+            reason,
+            "not_deletable" | "multiple_stores" | "change_shared"
+        ),
+        ApiErrorKind::ExternalUnavailable => {
+            matches!(reason, "unsupported_by_openspec_mcp" | "delete_failed")
+        }
         ApiErrorKind::OutcomeUnknown => reason == "outcome_unknown",
         _ => false,
     };
@@ -97,9 +138,14 @@ fn truncate_item(item: &str) -> String {
 
 /// async-graphql's wording for a document that names something the schema lacks.
 fn is_unknown_schema_item(message: &str) -> bool {
-    ["Unknown field", "Unknown argument", "Unknown type", "Unknown directive"]
-        .iter()
-        .any(|prefix| message.starts_with(prefix))
+    [
+        "Unknown field",
+        "Unknown argument",
+        "Unknown type",
+        "Unknown directive",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
         || message.contains("Cannot query field")
 }
 
@@ -118,18 +164,34 @@ mod tests {
 
     #[test]
     fn the_operations_value_is_returned_as_it_is() {
-        let ok = interpret(Operation::ServerInfo, 200, &body(json!({"data": {"serverInfo": {"version": "1.2.3"}}})));
+        let ok = interpret(
+            Operation::ServerInfo,
+            200,
+            &body(json!({"data": {"serverInfo": {"version": "1.2.3"}}})),
+        );
         assert_eq!(ok.unwrap(), json!({"version": "1.2.3"}));
-        let ok = interpret(Operation::Projects, 200, &body(json!({"data": {"projects": ["a", "b"]}})));
+        let ok = interpret(
+            Operation::Projects,
+            200,
+            &body(json!({"data": {"projects": ["a", "b"]}})),
+        );
         assert_eq!(ok.unwrap(), json!(["a", "b"]));
         // A conversation that was never registered is `null`, not a failure.
-        let ok = interpret(Operation::Conversation, 200, &body(json!({"data": {"conversation": null}})));
+        let ok = interpret(
+            Operation::Conversation,
+            200,
+            &body(json!({"data": {"conversation": null}})),
+        );
         assert_eq!(ok.unwrap(), Value::Null);
     }
 
     #[test]
     fn http_statuses_are_told_apart() {
-        let kind = |status| interpret(Operation::Projects, status, b"").unwrap_err().kind;
+        let kind = |status| {
+            interpret(Operation::Projects, status, b"")
+                .unwrap_err()
+                .kind
+        };
         assert_eq!(kind(401), ApiErrorKind::Unauthorized);
         assert_eq!(kind(403), ApiErrorKind::Forbidden);
         for status in [301, 302, 307, 308] {
@@ -143,16 +205,30 @@ mod tests {
     #[test]
     fn a_refusal_of_the_check_or_the_batch_is_data_not_an_error() {
         let check = json!({"id": "r1", "ok": false, "code": "incomplete", "missing": ["protocol"], "message": "m"});
-        let ok = interpret(Operation::CheckSubmitRequest, 200, &body(json!({"data": {"checkSubmitRequest": check.clone()}})));
+        let ok = interpret(
+            Operation::CheckSubmitRequest,
+            200,
+            &body(json!({"data": {"checkSubmitRequest": check.clone()}})),
+        );
         assert_eq!(ok.unwrap(), check);
         let batch = json!({"ok": false, "results": [check], "requests": []});
-        let ok = interpret(Operation::SubmitRequests, 200, &body(json!({"data": {"submitRequests": batch.clone()}})));
+        let ok = interpret(
+            Operation::SubmitRequests,
+            200,
+            &body(json!({"data": {"submitRequests": batch.clone()}})),
+        );
         assert_eq!(ok.unwrap(), batch);
         // An answer that is not an object is not taken for one.
-        let error = failed(Operation::SubmitRequests, json!({"data": {"submitRequests": true}}));
+        let error = failed(
+            Operation::SubmitRequests,
+            json!({"data": {"submitRequests": true}}),
+        );
         assert_eq!(error.kind, ApiErrorKind::BadResponse);
         // A server without the operation is told apart from a broken one.
-        let error = failed(Operation::CheckSubmitRequest, json!({"errors": [{"message": r#"Unknown field "checkSubmitRequest" on type "Query""#}]}));
+        let error = failed(
+            Operation::CheckSubmitRequest,
+            json!({"errors": [{"message": r#"Unknown field "checkSubmitRequest" on type "Query""#}]}),
+        );
         assert_eq!(error.kind, ApiErrorKind::Unsupported);
     }
 
@@ -206,7 +282,9 @@ mod tests {
         );
         assert_eq!(error.kind, ApiErrorKind::OutcomeUnknown);
         assert_eq!(error.reason.as_deref(), Some("outcome_unknown"));
-        assert!(!serde_json::to_string(&error).unwrap().contains("secret text"));
+        assert!(!serde_json::to_string(&error)
+            .unwrap()
+            .contains("secret text"));
     }
 
     #[test]
@@ -228,7 +306,10 @@ mod tests {
             json!({"errors": [{"message": "m", "extensions": {"code": "CONFLICT", "reason": "unsupported_by_openspec_mcp", "missing": ["x"]}}]}),
         );
         assert_eq!((error.reason, error.missing.len()), (None, 0));
-        assert_eq!(serde_json::to_value(ApiError::new(ApiErrorKind::Conflict, "d")).unwrap(), json!({"kind": "conflict", "detail": "d"}));
+        assert_eq!(
+            serde_json::to_value(ApiError::new(ApiErrorKind::Conflict, "d")).unwrap(),
+            json!({"kind": "conflict", "detail": "d"})
+        );
     }
 
     #[test]
@@ -246,7 +327,11 @@ mod tests {
             assert_eq!(error.reason.as_deref(), Some(reason), "{code} {reason}");
         }
         // A reason that belongs to another code is not passed on.
-        for (code, reason) in [("CONFLICT", "delete_failed"), ("CONFLICT", "outcome_unknown"), ("EXTERNAL_UNAVAILABLE", "not_deletable")] {
+        for (code, reason) in [
+            ("CONFLICT", "delete_failed"),
+            ("CONFLICT", "outcome_unknown"),
+            ("EXTERNAL_UNAVAILABLE", "not_deletable"),
+        ] {
             let error = failed(
                 Operation::DeleteRequest,
                 json!({"errors": [{"message": "m", "extensions": {"code": code, "reason": reason}}]}),
@@ -257,18 +342,32 @@ mod tests {
 
     #[test]
     fn a_server_without_deletion_or_the_operations_query_is_unsupported() {
-        let error = failed(Operation::DeleteRequest, json!({"errors": [{"message": r#"Unknown field "deleteRequest" on type "Mutation""#}]}));
+        let error = failed(
+            Operation::DeleteRequest,
+            json!({"errors": [{"message": r#"Unknown field "deleteRequest" on type "Mutation""#}]}),
+        );
         assert_eq!(error.kind, ApiErrorKind::Unsupported);
-        let error = failed(Operation::RequestOperations, json!({"errors": [{"message": r#"Unknown field "requestOperations" on type "Query""#}]}));
+        let error = failed(
+            Operation::RequestOperations,
+            json!({"errors": [{"message": r#"Unknown field "requestOperations" on type "Query""#}]}),
+        );
         assert_eq!(error.kind, ApiErrorKind::Unsupported);
     }
 
     #[test]
     fn the_protocols_answer_must_be_a_list() {
         let list = json!([{"name": "spec-driven", "description": null, "artifacts": ["proposal"], "source": "package"}]);
-        let ok = interpret(Operation::Protocols, 200, &body(json!({"data": {"protocols": list.clone()}})));
+        let ok = interpret(
+            Operation::Protocols,
+            200,
+            &body(json!({"data": {"protocols": list.clone()}})),
+        );
         assert_eq!(ok.unwrap(), list);
-        let ok = interpret(Operation::Protocols, 200, &body(json!({"data": {"protocols": []}})));
+        let ok = interpret(
+            Operation::Protocols,
+            200,
+            &body(json!({"data": {"protocols": []}})),
+        );
         assert_eq!(ok.unwrap(), json!([]));
         for other in [json!({"name": "x"}), Value::Null] {
             let error = failed(Operation::Protocols, json!({"data": {"protocols": other}}));
@@ -278,7 +377,10 @@ mod tests {
 
     #[test]
     fn a_server_without_protocols_is_unsupported_and_a_bad_key_is_unauthorized() {
-        let error = failed(Operation::Protocols, json!({"errors": [{"message": r#"Unknown field "protocols" on type "Query""#}]}));
+        let error = failed(
+            Operation::Protocols,
+            json!({"errors": [{"message": r#"Unknown field "protocols" on type "Query""#}]}),
+        );
         assert_eq!(error.kind, ApiErrorKind::Unsupported);
         let error = interpret(Operation::Protocols, 401, b"").unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::Unauthorized);
@@ -291,13 +393,22 @@ mod tests {
             r#"Unknown argument "limit" on field "Query.notifications""#,
             r#"Unknown type "SaveDraftInput""#,
         ] {
-            let error = failed(Operation::Notifications, json!({"errors": [{"message": message}]}));
+            let error = failed(
+                Operation::Notifications,
+                json!({"errors": [{"message": message}]}),
+            );
             assert_eq!(error.kind, ApiErrorKind::Unsupported, "{message}");
         }
-        let error = failed(Operation::Notifications, json!({"errors": [{"message": "Syntax Error: Expected Name"}]}));
+        let error = failed(
+            Operation::Notifications,
+            json!({"errors": [{"message": "Syntax Error: Expected Name"}]}),
+        );
         assert_eq!(error.kind, ApiErrorKind::BadResponse);
         // An uncoded message is not repeated: it could quote anything.
-        assert_eq!(error.detail, "POST /graphql: a GraphQL error without a code");
+        assert_eq!(
+            error.detail,
+            "POST /graphql: a GraphQL error without a code"
+        );
     }
 
     #[test]
@@ -306,14 +417,28 @@ mod tests {
             (Operation::Projects, b"not json".to_vec()),
             (Operation::Projects, body(json!({"data": null}))),
             (Operation::Projects, body(json!({"data": {"other": []}}))),
-            (Operation::Projects, body(json!({"data": {"projects": "a"}}))),
-            (Operation::Settings, body(json!({"data": {"settings": null}}))),
-            (Operation::AnswerQuestion, body(json!({"data": {"answerQuestion": "yes"}}))),
+            (
+                Operation::Projects,
+                body(json!({"data": {"projects": "a"}})),
+            ),
+            (
+                Operation::Settings,
+                body(json!({"data": {"settings": null}})),
+            ),
+            (
+                Operation::AnswerQuestion,
+                body(json!({"data": {"answerQuestion": "yes"}})),
+            ),
             (Operation::Projects, body(json!([]))),
         ];
         for (operation, bytes) in cases {
             let error = interpret(operation, 200, &bytes).unwrap_err();
-            assert_eq!(error.kind, ApiErrorKind::BadResponse, "{}", String::from_utf8_lossy(&bytes));
+            assert_eq!(
+                error.kind,
+                ApiErrorKind::BadResponse,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
         }
     }
 }

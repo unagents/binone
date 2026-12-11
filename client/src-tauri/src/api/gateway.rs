@@ -24,13 +24,19 @@ pub struct Gateway;
 impl Gateway {
     /// Runs one operation. `name` and `args` come from the webview and are checked first; nothing is
     /// sent when they are not accepted. The key is removed from whatever is returned.
-    pub async fn call(&self, settings: &Path, name: &str, args: Option<Value>) -> Result<Value, ApiError> {
+    pub async fn call(
+        &self,
+        settings: &Path,
+        name: &str,
+        args: Option<Value>,
+    ) -> Result<Value, ApiError> {
         let prepared = Operation::prepare(name, args)?;
         let (endpoint, saved_key) = storage::load(settings)?.ok_or_else(|| {
             ApiError::new(ApiErrorKind::NotConnected, "no server address is saved yet")
         })?;
         // An address without a key counts as not connected: the key is fetched on the first-connection screen.
-        let key = saved_key.ok_or_else(|| ApiError::new(ApiErrorKind::NotConnected, "no key is saved yet"))?;
+        let key = saved_key
+            .ok_or_else(|| ApiError::new(ApiErrorKind::NotConnected, "no key is saved yet"))?;
         // Whatever key was used, it is not in the result.
         match send(&endpoint, &key, &prepared).await {
             Ok(value) => Ok(redact_value(value, &key)),
@@ -42,8 +48,12 @@ impl Gateway {
 /// One `POST /graphql` with the key.
 async fn send(endpoint: &Endpoint, key: &str, prepared: &Prepared) -> Result<Value, ApiError> {
     // Checked before anything is sent: a saved key that cannot go into a header is replaced.
-    let authorization = server::bearer(key)
-        .ok_or_else(|| ApiError::new(ApiErrorKind::Unauthorized, "POST /graphql: the key cannot be sent in a header"))?;
+    let authorization = server::bearer(key).ok_or_else(|| {
+        ApiError::new(
+            ApiErrorKind::Unauthorized,
+            "POST /graphql: the key cannot be sent in a header",
+        )
+    })?;
     let mutation = prepared.operation.is_mutation();
     let response = server::client()?
         .post(endpoint.url("/graphql"))
@@ -53,7 +63,10 @@ async fn send(endpoint: &Endpoint, key: &str, prepared: &Prepared) -> Result<Val
         .await
         .map_err(|e| send_failure(&e, mutation))?;
     let status = response.status().as_u16();
-    let bytes = response.bytes().await.map_err(|e| read_failure(&e, mutation))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| read_failure(&e, mutation))?;
     interpret(prepared.operation, status, &bytes)
 }
 
@@ -65,9 +78,15 @@ async fn send(endpoint: &Endpoint, key: &str, prepared: &Prepared) -> Result<Val
 /// accepted, so it is reported as an unknown outcome.
 fn send_failure(e: &reqwest::Error, mutation: bool) -> ApiError {
     if e.is_builder() {
-        ApiError::new(ApiErrorKind::Internal, "POST /graphql: the request could not be built")
+        ApiError::new(
+            ApiErrorKind::Internal,
+            "POST /graphql: the request could not be built",
+        )
     } else if e.is_connect() {
-        ApiError::new(ApiErrorKind::Unreachable, "POST /graphql: could not connect")
+        ApiError::new(
+            ApiErrorKind::Unreachable,
+            "POST /graphql: could not connect",
+        )
     } else if mutation {
         ApiError::new(
             ApiErrorKind::OutcomeUnknown,
@@ -88,7 +107,10 @@ fn read_failure(_: &reqwest::Error, mutation: bool) -> ApiError {
             "POST /graphql: the answer could not be read; the change may have been accepted",
         )
     } else {
-        ApiError::new(ApiErrorKind::BadResponse, "POST /graphql: the answer could not be read")
+        ApiError::new(
+            ApiErrorKind::BadResponse,
+            "POST /graphql: the answer could not be read",
+        )
     }
 }
 
@@ -123,14 +145,21 @@ mod tests {
     #[test]
     fn a_checked_operation_is_sent_with_the_saved_key() {
         let dir = TestDir::new();
-        let (endpoint, seen, bodies) = stub_with_bodies(|_, _, _| data("projects", json!(["a", "b"])));
+        let (endpoint, seen, bodies) =
+            stub_with_bodies(|_, _, _| data("projects", json!(["a", "b"])));
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
 
         let value = call(&settings(&dir), "projects", json!({})).unwrap();
         assert_eq!(value, json!(["a", "b"]));
-        assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("POST /graphql Bearer {KEY}")]
+        );
         let sent: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
-        assert_eq!(sent, json!({ "query": "query { projects }", "variables": {} }));
+        assert_eq!(
+            sent,
+            json!({ "query": "query { projects }", "variables": {} })
+        );
     }
 
     #[test]
@@ -146,7 +175,10 @@ mod tests {
             ("projects", json!({ "headers": { "Authorization": "x" } })),
             ("request", json!({ "id": "r", "query": "{ x }" })),
             ("request", json!({ "id": 1 })),
-            ("saveDraft", json!({ "title": "t", "document": "mutation { x }" })),
+            (
+                "saveDraft",
+                json!({ "title": "t", "document": "mutation { x }" }),
+            ),
         ];
         for (name, args) in attempts {
             let error = call(&settings(&dir), name, args).unwrap_err();
@@ -174,7 +206,10 @@ mod tests {
         assert_eq!(error.kind, ApiErrorKind::Unauthorized);
         // One call, no `POST /key`; the saved key stays as it was.
         assert_eq!(*seen.lock().unwrap(), ["POST /graphql Bearer old-key"]);
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((endpoint, Some("old-key".to_owned())))));
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((endpoint, Some("old-key".to_owned()))))
+        );
     }
 
     #[test]
@@ -190,7 +225,11 @@ mod tests {
     #[test]
     fn an_address_without_a_key_is_not_connected() {
         let dir = TestDir::new();
-        std::fs::write(settings(&dir), r#"{"endpoint":{"host":"127.0.0.1","port":1}}"#).unwrap();
+        std::fs::write(
+            settings(&dir),
+            r#"{"endpoint":{"host":"127.0.0.1","port":1}}"#,
+        )
+        .unwrap();
         let error = call(&settings(&dir), "projects", json!({})).unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::NotConnected);
     }
@@ -200,7 +239,12 @@ mod tests {
         let dir = TestDir::new();
         let (endpoint, seen) = stub(|_: &str, _: Option<&str>| (403, String::new()));
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
-        assert_eq!(call(&settings(&dir), "projects", json!({})).unwrap_err().kind, ApiErrorKind::Forbidden);
+        assert_eq!(
+            call(&settings(&dir), "projects", json!({}))
+                .unwrap_err()
+                .kind,
+            ApiErrorKind::Forbidden
+        );
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
@@ -214,7 +258,11 @@ mod tests {
             let error = call(&settings(&dir), "projects", json!({})).unwrap_err();
             assert_eq!(error.kind, ApiErrorKind::BadResponse, "{status}");
             // Not taken for a rejected key: no new key is asked for.
-            assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")], "{status}");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [format!("POST /graphql Bearer {KEY}")],
+                "{status}"
+            );
         }
         assert!(target_seen.lock().unwrap().is_empty());
     }
@@ -225,20 +273,72 @@ mod tests {
         let kind_of = |answer: (u16, String), name: &str, args: Value| {
             let answer = std::sync::Mutex::new(Some(answer));
             let (endpoint, _) = stub(move |_: &str, _: Option<&str>| {
-                answer.lock().unwrap().clone().unwrap_or((500, String::new()))
+                answer
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or((500, String::new()))
             });
             storage::save(&settings(&dir), &endpoint, KEY).unwrap();
             call(&settings(&dir), name, args).unwrap_err().kind
         };
         let req = json!({ "id": "r1" });
-        assert_eq!(kind_of(gql_errors("INVALID_INPUT", "invalid input: title"), "request", req.clone()), ApiErrorKind::InvalidInput);
-        assert_eq!(kind_of(gql_errors("NOT_FOUND", "not found: request r1"), "request", req.clone()), ApiErrorKind::NotFound);
-        assert_eq!(kind_of(gql_errors("CONFLICT", "conflict: version"), "request", req.clone()), ApiErrorKind::Conflict);
-        assert_eq!(kind_of(gql_errors("EXTERNAL_UNAVAILABLE", "bantou"), "request", req.clone()), ApiErrorKind::ExternalUnavailable);
-        assert_eq!(kind_of(gql_errors("EXTERNAL_OUTCOME_UNKNOWN", "openspec"), "request", req.clone()), ApiErrorKind::OutcomeUnknown);
-        assert_eq!(kind_of(gql_errors("INTERNAL", "internal error"), "request", req.clone()), ApiErrorKind::ServerError);
-        assert_eq!(kind_of((200, r#"{"token":"x"}"#.into()), "request", req.clone()), ApiErrorKind::BadResponse);
-        assert_eq!(kind_of((500, "oops".into()), "request", req.clone()), ApiErrorKind::BadResponse);
+        assert_eq!(
+            kind_of(
+                gql_errors("INVALID_INPUT", "invalid input: title"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind_of(
+                gql_errors("NOT_FOUND", "not found: request r1"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::NotFound
+        );
+        assert_eq!(
+            kind_of(
+                gql_errors("CONFLICT", "conflict: version"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::Conflict
+        );
+        assert_eq!(
+            kind_of(
+                gql_errors("EXTERNAL_UNAVAILABLE", "bantou"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::ExternalUnavailable
+        );
+        assert_eq!(
+            kind_of(
+                gql_errors("EXTERNAL_OUTCOME_UNKNOWN", "openspec"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::OutcomeUnknown
+        );
+        assert_eq!(
+            kind_of(
+                gql_errors("INTERNAL", "internal error"),
+                "request",
+                req.clone()
+            ),
+            ApiErrorKind::ServerError
+        );
+        assert_eq!(
+            kind_of((200, r#"{"token":"x"}"#.into()), "request", req.clone()),
+            ApiErrorKind::BadResponse
+        );
+        assert_eq!(
+            kind_of((500, "oops".into()), "request", req.clone()),
+            ApiErrorKind::BadResponse
+        );
         assert_eq!(
             kind_of((200, r#"{"errors":[{"message":"Unknown field \"agentMcpConfig\" on type \"Query\""}]}"#.into()), "agentMcpConfig", json!({})),
             ApiErrorKind::Unsupported
@@ -248,10 +348,22 @@ mod tests {
     #[test]
     fn nothing_listening_is_unreachable_for_a_query_and_for_a_change() {
         let dir = TestDir::new();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let endpoint = Endpoint { host: std::net::Ipv4Addr::LOCALHOST, port: Some(port) };
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = Endpoint {
+            host: std::net::Ipv4Addr::LOCALHOST,
+            port: Some(port),
+        };
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
-        assert_eq!(call(&settings(&dir), "projects", json!({})).unwrap_err().kind, ApiErrorKind::Unreachable);
+        assert_eq!(
+            call(&settings(&dir), "projects", json!({}))
+                .unwrap_err()
+                .kind,
+            ApiErrorKind::Unreachable
+        );
         // Nothing was sent, so even a change is plainly "not reached", not "unknown".
         let error = call(&settings(&dir), "createProject", json!({ "name": "p" })).unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::Unreachable);
@@ -263,7 +375,12 @@ mod tests {
         let (endpoint, connections) = silent();
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
 
-        let error = call(&settings(&dir), "submitRequest", json!({ "id": "r1", "version": 1 })).unwrap_err();
+        let error = call(
+            &settings(&dir),
+            "submitRequest",
+            json!({ "id": "r1", "version": 1 }),
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::OutcomeUnknown);
         assert_eq!(*connections.lock().unwrap(), 1);
 
@@ -274,9 +391,19 @@ mod tests {
 
         // The batch is a change too: no answer is "unknown" and it is sent once. The check is a query.
         let batch = json!({ "items": [{ "id": "r1", "version": 1 }] });
-        assert_eq!(call(&settings(&dir), "submitRequests", batch).unwrap_err().kind, ApiErrorKind::OutcomeUnknown);
+        assert_eq!(
+            call(&settings(&dir), "submitRequests", batch)
+                .unwrap_err()
+                .kind,
+            ApiErrorKind::OutcomeUnknown
+        );
         assert_eq!(*connections.lock().unwrap(), 3);
-        let error = call(&settings(&dir), "checkSubmitRequest", json!({ "id": "r1", "version": 1 })).unwrap_err();
+        let error = call(
+            &settings(&dir),
+            "checkSubmitRequest",
+            json!({ "id": "r1", "version": 1 }),
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::Unreachable);
     }
 
@@ -286,15 +413,47 @@ mod tests {
         type Answer = Box<dyn Fn(&str, Option<&str>) -> (u16, String) + Send>;
         let answers: Vec<(&str, Value, Answer)> = vec![
             // A result that echoes the header it was sent.
-            ("request", json!({ "id": "r" }), Box::new(|_, auth| data("request", json!({ "id": auth.unwrap_or("") })))),
-            ("projects", json!({}), Box::new(|_, auth| data("projects", json!([auth.unwrap_or("")])))),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, auth| data("request", json!({ "id": auth.unwrap_or("") }))),
+            ),
+            (
+                "projects",
+                json!({}),
+                Box::new(|_, auth| data("projects", json!([auth.unwrap_or("")]))),
+            ),
             // An error that quotes it, in each place the server could.
-            ("request", json!({ "id": "r" }), Box::new(|_, _| gql_errors("CONFLICT", &format!("conflict: {KEY}")))),
-            ("request", json!({ "id": "r" }), Box::new(|_, _| (200, format!(r#"{{"errors":[{{"message":"{KEY}"}}]}}"#)))),
-            ("request", json!({ "id": "r" }), Box::new(|_, _| (500, KEY.to_owned()))),
-            ("request", json!({ "id": "r" }), Box::new(|_, auth| (401, auth.unwrap_or("").to_owned()))),
-            ("request", json!({ "id": "r" }), Box::new(|_, _| (200, format!(r#"{{"data":{{"request":"{KEY}"}}}}"#)))),
-            ("createProject", json!({ "name": "p" }), Box::new(|_, _| gql_errors("INVALID_INPUT", KEY))),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, _| gql_errors("CONFLICT", &format!("conflict: {KEY}"))),
+            ),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, _| (200, format!(r#"{{"errors":[{{"message":"{KEY}"}}]}}"#))),
+            ),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, _| (500, KEY.to_owned())),
+            ),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, auth| (401, auth.unwrap_or("").to_owned())),
+            ),
+            (
+                "request",
+                json!({ "id": "r" }),
+                Box::new(|_, _| (200, format!(r#"{{"data":{{"request":"{KEY}"}}}}"#))),
+            ),
+            (
+                "createProject",
+                json!({ "name": "p" }),
+                Box::new(|_, _| gql_errors("INVALID_INPUT", KEY)),
+            ),
         ];
         for (i, (name, args, answer)) in answers.into_iter().enumerate() {
             let (endpoint, _) = stub(answer);

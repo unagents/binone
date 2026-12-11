@@ -61,7 +61,12 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(kind: ApiErrorKind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: truncate(detail.into()), reason: None, missing: Vec::new() }
+        Self {
+            kind,
+            detail: truncate(detail.into()),
+            reason: None,
+            missing: Vec::new(),
+        }
     }
 
     pub fn with_extras(mut self, reason: Option<String>, missing: Vec<String>) -> Self {
@@ -113,10 +118,14 @@ pub fn redact_value(value: Value, key: &str) -> Value {
     }
     match value {
         Value::String(s) => Value::String(redact(&s, key)),
-        Value::Array(items) => Value::Array(items.into_iter().map(|v| redact_value(v, key)).collect()),
-        Value::Object(map) => {
-            Value::Object(map.into_iter().map(|(k, v)| (redact(&k, key), redact_value(v, key))).collect())
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|v| redact_value(v, key)).collect())
         }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (redact(&k, key), redact_value(v, key)))
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -140,7 +149,10 @@ mod tests {
         assert_eq!(name(ApiErrorKind::InvalidInput), r#""invalid_input""#);
         assert_eq!(name(ApiErrorKind::BadResponse), r#""bad_response""#);
         assert_eq!(name(ApiErrorKind::NotConnected), r#""not_connected""#);
-        assert_eq!(name(ApiErrorKind::ExternalUnavailable), r#""external_unavailable""#);
+        assert_eq!(
+            name(ApiErrorKind::ExternalUnavailable),
+            r#""external_unavailable""#
+        );
         assert_eq!(name(ApiErrorKind::OutcomeUnknown), r#""outcome_unknown""#);
         assert_eq!(name(ApiErrorKind::ServerError), r#""server_error""#);
     }

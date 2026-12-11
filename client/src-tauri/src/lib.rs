@@ -34,7 +34,11 @@ enum Restored {
     None,
     Connected(Connected),
     /// A connection is saved but did not work; the screen goes back to the form with the reason.
-    Failed { host: String, port: Option<u16>, error: ConnectError },
+    Failed {
+        host: String,
+        port: Option<u16>,
+        error: ConnectError,
+    },
 }
 
 /// The settings file in the app's data directory. It holds the endpoint and the key and is not
@@ -43,21 +47,35 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, ConnectError> {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join(storage::FILE_NAME))
-        .map_err(|e| ConnectError::new(ErrorKind::Storage, format!("locating the settings directory: {e}")))
+        .map_err(|e| {
+            ConnectError::new(
+                ErrorKind::Storage,
+                format!("locating the settings directory: {e}"),
+            )
+        })
 }
 
 fn connected(endpoint: &Endpoint, version: String) -> Connected {
-    Connected { host: endpoint.host.to_string(), port: endpoint.port, version }
+    Connected {
+        host: endpoint.host.to_string(),
+        port: endpoint.port,
+        version,
+    }
 }
 
 /// The address as typed on the screen.
 fn parse_endpoint(host: &str, port: Option<u16>) -> Result<Endpoint, ConnectError> {
-    let host: Ipv4Addr = host
-        .trim()
-        .parse()
-        .map_err(|_| ConnectError::new(ErrorKind::InvalidInput, "the address is not an IPv4 address"))?;
+    let host: Ipv4Addr = host.trim().parse().map_err(|_| {
+        ConnectError::new(
+            ErrorKind::InvalidInput,
+            "the address is not an IPv4 address",
+        )
+    })?;
     if port == Some(0) {
-        return Err(ConnectError::new(ErrorKind::InvalidInput, "the port must be 1 to 65535"));
+        return Err(ConnectError::new(
+            ErrorKind::InvalidInput,
+            "the port must be 1 to 65535",
+        ));
     }
     Ok(Endpoint { host, port })
 }
@@ -65,7 +83,11 @@ fn parse_endpoint(host: &str, port: Option<u16>) -> Result<Endpoint, ConnectErro
 /// The key-acquisition connection: the first connection, or "get the key again". Gets a key from
 /// the address, saves the address and the key (replacing any key held), then checks the connection.
 /// The address and the key are saved as soon as the key is acquired, before the check.
-async fn connect_and_save(settings: &Path, host: &str, port: Option<u16>) -> Result<Connected, ConnectError> {
+async fn connect_and_save(
+    settings: &Path,
+    host: &str,
+    port: Option<u16>,
+) -> Result<Connected, ConnectError> {
     let endpoint = parse_endpoint(host, port)?;
     let key = server::acquire_key(&endpoint).await?;
     storage::save(settings, &endpoint, &key)?;
@@ -76,10 +98,17 @@ async fn connect_and_save(settings: &Path, host: &str, port: Option<u16>) -> Res
 /// The usual connection: another address, the same key. Nothing is saved unless the server there
 /// accepts the key, so a failed change leaves the saved connection as it was. A 401 is reported
 /// as it is; no key is acquired here.
-async fn change_address_and_save(settings: &Path, host: &str, port: Option<u16>) -> Result<Connected, ConnectError> {
+async fn change_address_and_save(
+    settings: &Path,
+    host: &str,
+    port: Option<u16>,
+) -> Result<Connected, ConnectError> {
     let endpoint = parse_endpoint(host, port)?;
     let Some((_, Some(key))) = storage::load(settings)? else {
-        return Err(ConnectError::new(ErrorKind::Unauthorized, "no key is saved"));
+        return Err(ConnectError::new(
+            ErrorKind::Unauthorized,
+            "no key is saved",
+        ));
     };
     let version = server::server_version(&endpoint, &key).await?;
     storage::save(settings, &endpoint, &key)?;
@@ -93,11 +122,21 @@ async fn restore_saved(settings: &Path) -> Restored {
         // An address without a key counts as nothing saved.
         Ok(Some((endpoint, Some(key)))) => (endpoint, key),
         Ok(_) => return Restored::None,
-        Err(error) => return Restored::Failed { host: String::new(), port: None, error },
+        Err(error) => {
+            return Restored::Failed {
+                host: String::new(),
+                port: None,
+                error,
+            }
+        }
     };
     match server::server_version(&endpoint, &key).await {
         Ok(version) => Restored::Connected(connected(&endpoint, version)),
-        Err(error) => Restored::Failed { host: endpoint.host.to_string(), port: endpoint.port, error },
+        Err(error) => Restored::Failed {
+            host: endpoint.host.to_string(),
+            port: endpoint.port,
+            error,
+        },
     }
 }
 
@@ -107,12 +146,20 @@ fn default_port() -> u16 {
 }
 
 #[tauri::command]
-async fn connect(app: AppHandle, host: String, port: Option<u16>) -> Result<Connected, ConnectError> {
+async fn connect(
+    app: AppHandle,
+    host: String,
+    port: Option<u16>,
+) -> Result<Connected, ConnectError> {
     connect_and_save(&settings_path(&app)?, &host, port).await
 }
 
 #[tauri::command]
-async fn change_address(app: AppHandle, host: String, port: Option<u16>) -> Result<Connected, ConnectError> {
+async fn change_address(
+    app: AppHandle,
+    host: String,
+    port: Option<u16>,
+) -> Result<Connected, ConnectError> {
     change_address_and_save(&settings_path(&app)?, &host, port).await
 }
 
@@ -126,7 +173,11 @@ fn forget_connection(app: AppHandle) -> Result<(), ConnectError> {
 async fn restore(app: AppHandle) -> Restored {
     match settings_path(&app) {
         Ok(settings) => restore_saved(&settings).await,
-        Err(error) => Restored::Failed { host: String::new(), port: None, error },
+        Err(error) => Restored::Failed {
+            host: String::new(),
+            port: None,
+            error,
+        },
     }
 }
 
@@ -145,7 +196,9 @@ async fn api_call(
 
 /// The `.app` bundle this program runs from, if it does.
 fn app_bundle() -> Option<std::path::PathBuf> {
-    std::env::current_exe().ok().and_then(|exe| update::app_bundle(&exe))
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| update::app_bundle(&exe))
 }
 
 /// The version check. For an app the cask installed (judged every time) it refreshes the tap
@@ -154,7 +207,10 @@ fn app_bundle() -> Option<std::path::PathBuf> {
 /// It never fails as a command; a failure is an `unknown` answer with its reason. It shares the
 /// gate with the update: while either runs, the other is answered `busy` and nothing is touched.
 #[tauri::command]
-async fn check_update(app: AppHandle, gate: State<'_, update::UpdateGate>) -> Result<update::UpdateCheck, String> {
+async fn check_update(
+    app: AppHandle,
+    gate: State<'_, update::UpdateGate>,
+) -> Result<update::UpdateCheck, String> {
     let current = app.package_info().version.to_string();
     let judged = current.clone();
     let fallback = current.clone();
@@ -171,7 +227,9 @@ async fn check_update(app: AppHandle, gate: State<'_, update::UpdateGate>) -> Re
                 update::CHECK_TIME_LIMIT,
             )
         },
-        |method| async move { update::check(&fallback, update::fetch_latest, || async move { method }).await },
+        |method| async move {
+            update::check(&fallback, update::fetch_latest, || async move { method }).await
+        },
     )
     .await)
 }
@@ -181,9 +239,18 @@ async fn check_update(app: AppHandle, gate: State<'_, update::UpdateGate>) -> Re
 /// counts as done only when that version is the one installed afterwards. One at a time, and
 /// within a time limit.
 #[tauri::command]
-async fn run_update(gate: State<'_, update::UpdateGate>, latest: String) -> Result<update::UpdateOutcome, String> {
+async fn run_update(
+    gate: State<'_, update::UpdateGate>,
+    latest: String,
+) -> Result<update::UpdateOutcome, String> {
     update::run_exclusive(&gate, move || {
-        update::detect_and_update(app_bundle().as_deref(), &latest, &|path| path.is_file(), &update::SystemRunner, update::UPDATE_TIME_LIMIT)
+        update::detect_and_update(
+            app_bundle().as_deref(),
+            &latest,
+            &|path| path.is_file(),
+            &update::SystemRunner,
+            update::UPDATE_TIME_LIMIT,
+        )
     })
     .await
 }
@@ -198,7 +265,11 @@ fn restart_app(app: AppHandle) {
 /// cannot choose it.
 #[tauri::command]
 fn open_release_page() -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     std::process::Command::new(opener)
         .arg(update::RELEASES_PAGE_URL)
         .spawn()
@@ -210,22 +281,47 @@ fn open_release_page() -> Result<(), String> {
 /// request as it stands now (see `assist`). It never fails as a command; a problem is a `notice`.
 /// `session_id` is the one the previous answer gave (none for the first).
 #[tauri::command]
-async fn assist_send(app: AppHandle, message: String, draft: assist::Draft, session_id: Option<String>) -> assist::Outcome {
+async fn assist_send(
+    app: AppHandle,
+    message: String,
+    draft: assist::Draft,
+    session_id: Option<String>,
+) -> assist::Outcome {
     // The directory the CLI starts in: this app's own and empty, so no CLAUDE.md or project settings of the user's is met.
     let cwd = app.path().app_data_dir().map(|dir| dir.join("assist-cwd"));
     let result = tauri::async_runtime::spawn_blocking(move || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let env = |name: &str| std::env::var(name).ok();
-        let Some(claude) = assist::find_claude(&env, home.as_deref(), &|p| p.is_file(), &assist::login_shell_lookup) else {
+        let Some(claude) = assist::find_claude(
+            &env,
+            home.as_deref(),
+            &|p| p.is_file(),
+            &assist::login_shell_lookup,
+        ) else {
             return assist::not_found();
         };
         match cwd {
-            Ok(cwd) => assist::ask(&claude, &cwd, &draft, &message, session_id.as_deref(), assist::ANSWER_LIMIT),
-            Err(e) => assist::Outcome::Notice { kind: assist::NoticeKind::Failed, message: "会話用の作業場所を決められませんでした。".into(), detail: Some(e.to_string()) },
+            Ok(cwd) => assist::ask(
+                &claude,
+                &cwd,
+                &draft,
+                &message,
+                session_id.as_deref(),
+                assist::ANSWER_LIMIT,
+            ),
+            Err(e) => assist::Outcome::Notice {
+                kind: assist::NoticeKind::Failed,
+                message: "会話用の作業場所を決められませんでした。".into(),
+                detail: Some(e.to_string()),
+            },
         }
     })
     .await;
-    result.unwrap_or(assist::Outcome::Notice { kind: assist::NoticeKind::Failed, message: "会話を実行できませんでした。".into(), detail: None })
+    result.unwrap_or(assist::Outcome::Notice {
+        kind: assist::NoticeKind::Failed,
+        message: "会話を実行できませんでした。".into(),
+        detail: None,
+    })
 }
 
 pub fn run() {
@@ -275,10 +371,22 @@ mod tests {
     fn connect_saves_the_address_and_the_key() {
         let dir = TestDir::new();
         let (endpoint, _) = stub(good_server(KEY));
-        let result = run(connect_and_save(&settings(&dir), " 127.0.0.1 ", port_of(&endpoint))).unwrap();
+        let result = run(connect_and_save(
+            &settings(&dir),
+            " 127.0.0.1 ",
+            port_of(&endpoint),
+        ))
+        .unwrap();
         assert_eq!(result, connected(&endpoint, "9.9.9".to_owned()));
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((endpoint, Some(KEY.to_owned())))));
-        let mode = std::fs::metadata(settings(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((endpoint, Some(KEY.to_owned()))))
+        );
+        let mode = std::fs::metadata(settings(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -286,13 +394,24 @@ mod tests {
     fn restore_uses_what_connect_saved() {
         let dir = TestDir::new();
         let (endpoint, seen) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&endpoint),
+        ))
+        .unwrap();
         seen.lock().unwrap().clear();
 
         let restored = run(restore_saved(&settings(&dir)));
-        assert_eq!(restored, Restored::Connected(connected(&endpoint, "9.9.9".to_owned())));
+        assert_eq!(
+            restored,
+            Restored::Connected(connected(&endpoint, "9.9.9".to_owned()))
+        );
         // The saved key was used as it is: no new key was asked for.
-        assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("POST /graphql Bearer {KEY}")]
+        );
     }
 
     #[test]
@@ -308,11 +427,16 @@ mod tests {
         let (endpoint, seen) = stub(good_server(KEY));
         storage::save(&settings(&dir), &endpoint, "old-key").unwrap();
         let restored = run(restore_saved(&settings(&dir)));
-        let Restored::Failed { error, .. } = &restored else { panic!("{restored:?}") };
+        let Restored::Failed { error, .. } = &restored else {
+            panic!("{restored:?}")
+        };
         assert_eq!(error.kind, ErrorKind::Unauthorized);
         assert_eq!(*seen.lock().unwrap(), ["POST /graphql Bearer old-key"]);
         // The key is still the one the user holds.
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((endpoint, Some("old-key".to_owned())))));
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((endpoint, Some("old-key".to_owned()))))
+        );
     }
 
     #[test]
@@ -321,7 +445,9 @@ mod tests {
         let (endpoint, seen) = stub(good_server(KEY));
         storage::save(&settings(&dir), &endpoint, "broken\nkey").unwrap();
         let restored = run(restore_saved(&settings(&dir)));
-        let Restored::Failed { error, .. } = &restored else { panic!("{restored:?}") };
+        let Restored::Failed { error, .. } = &restored else {
+            panic!("{restored:?}")
+        };
         assert_eq!(error.kind, ErrorKind::Unauthorized);
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -329,7 +455,11 @@ mod tests {
     #[test]
     fn an_address_without_a_key_is_the_first_connection() {
         let dir = TestDir::new();
-        std::fs::write(settings(&dir), r#"{"endpoint":{"host":"127.0.0.1","port":1}}"#).unwrap();
+        std::fs::write(
+            settings(&dir),
+            r#"{"endpoint":{"host":"127.0.0.1","port":1}}"#,
+        )
+        .unwrap();
         assert_eq!(run(restore_saved(&settings(&dir))), Restored::None);
     }
 
@@ -337,56 +467,119 @@ mod tests {
     fn changing_the_address_keeps_the_key() {
         let dir = TestDir::new();
         let (first, _) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&first))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&first),
+        ))
+        .unwrap();
 
         let (second, seen) = stub(good_server(KEY));
-        let result = run(change_address_and_save(&settings(&dir), "127.0.0.1", port_of(&second))).unwrap();
+        let result = run(change_address_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&second),
+        ))
+        .unwrap();
         assert_eq!(result, connected(&second, "9.9.9".to_owned()));
         // The same key went to the new address; no key was asked for there.
-        assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")]);
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((second, Some(KEY.to_owned())))));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("POST /graphql Bearer {KEY}")]
+        );
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((second, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
     fn a_change_the_server_refuses_is_not_saved_and_asks_for_no_key() {
         let dir = TestDir::new();
         let (first, _) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&first))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&first),
+        ))
+        .unwrap();
 
         // Another server that does not know this key (it would hand out a key at `/key`).
         let (other, seen) = stub(good_server("another-key"));
-        let error = run(change_address_and_save(&settings(&dir), "127.0.0.1", port_of(&other))).unwrap_err();
+        let error = run(change_address_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&other),
+        ))
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unauthorized);
-        assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")]);
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((first, Some(KEY.to_owned())))));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("POST /graphql Bearer {KEY}")]
+        );
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((first, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
     fn getting_the_key_again_replaces_it() {
         let dir = TestDir::new();
         let (first, _) = stub(good_server("old-key"));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&first))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&first),
+        ))
+        .unwrap();
         let (other, _) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&other))).unwrap();
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((other, Some(KEY.to_owned())))));
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&other),
+        ))
+        .unwrap();
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((other, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
     fn a_key_refused_by_range_is_forbidden_and_the_held_key_stays() {
         let dir = TestDir::new();
         let (first, _) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&first))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&first),
+        ))
+        .unwrap();
         let (outside, _) = stub(|_: &str, _: Option<&str>| (403, String::new()));
-        let error = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&outside))).unwrap_err();
+        let error = run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&outside),
+        ))
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Forbidden);
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((first, Some(KEY.to_owned())))));
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((first, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
     fn forgetting_the_connection_goes_back_to_the_first_connection() {
         let dir = TestDir::new();
         let (endpoint, _) = stub(good_server(KEY));
-        run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap();
+        run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&endpoint),
+        ))
+        .unwrap();
         assert_eq!(storage::forget(&settings(&dir)), Ok(()));
         assert_eq!(run(restore_saved(&settings(&dir))), Restored::None);
         // Nothing saved is not an error either.
@@ -398,13 +591,27 @@ mod tests {
         let dir = TestDir::new();
         let (endpoint, _) = stub(good_server(KEY));
 
-        let result = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap();
+        let result = run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&endpoint),
+        ))
+        .unwrap();
         let text = json(&result);
-        assert_eq!(text, format!(r#"{{"host":"127.0.0.1","port":{},"version":"9.9.9"}}"#, endpoint.port()));
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"host":"127.0.0.1","port":{},"version":"9.9.9"}}"#,
+                endpoint.port()
+            )
+        );
         assert!(!text.contains(KEY));
 
         let text = json(&run(restore_saved(&settings(&dir))));
-        assert!(text.starts_with(r#"{"state":"connected","host":"127.0.0.1","#), "{text}");
+        assert!(
+            text.starts_with(r#"{"state":"connected","host":"127.0.0.1","#),
+            "{text}"
+        );
         assert!(!text.contains(KEY));
 
         // A failed restore: the saved key is rejected and so is the new one.
@@ -414,7 +621,10 @@ mod tests {
         });
         storage::save(&settings(&dir), &rejecting, KEY).unwrap();
         let text = json(&run(restore_saved(&settings(&dir))));
-        assert!(text.starts_with(r#"{"state":"failed","host":"127.0.0.1","#), "{text}");
+        assert!(
+            text.starts_with(r#"{"state":"failed","host":"127.0.0.1","#),
+            "{text}"
+        );
         assert!(text.contains(r#""kind":"unauthorized""#), "{text}");
         assert!(!text.contains(KEY));
     }
@@ -426,9 +636,18 @@ mod tests {
         let (target, target_seen) = stub(good_server(KEY));
         for status in [301, 302, 303, 307, 308] {
             let (endpoint, seen) = stub(redirect_to(status, &target));
-            let error = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap_err();
+            let error = run(connect_and_save(
+                &settings(&dir),
+                "127.0.0.1",
+                port_of(&endpoint),
+            ))
+            .unwrap_err();
             assert_eq!(error.kind, ErrorKind::BadResponse, "{status}");
-            assert!(error.detail.contains(&format!("HTTP {status}")), "{}", error.detail);
+            assert!(
+                error.detail.contains(&format!("HTTP {status}")),
+                "{}",
+                error.detail
+            );
             assert_eq!(*seen.lock().unwrap(), ["POST /key -"], "{status}");
         }
         assert!(target_seen.lock().unwrap().is_empty());
@@ -443,28 +662,49 @@ mod tests {
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
 
         let restored = run(restore_saved(&settings(&dir)));
-        let Restored::Failed { error, .. } = &restored else { panic!("{restored:?}") };
+        let Restored::Failed { error, .. } = &restored else {
+            panic!("{restored:?}")
+        };
         assert_eq!(error.kind, ErrorKind::BadResponse);
         assert!(!json(&restored).contains(KEY));
-        assert_eq!(*seen.lock().unwrap(), [format!("POST /graphql Bearer {KEY}")]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("POST /graphql Bearer {KEY}")]
+        );
         assert!(target_seen.lock().unwrap().is_empty());
         // The saved connection is left as it was.
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((endpoint, Some(KEY.to_owned())))));
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((endpoint, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
     fn a_server_that_does_not_answer_times_out() {
         let dir = TestDir::new();
         let (endpoint, connections) = silent();
-        let error = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap_err();
-        assert_eq!(error, ConnectError::new(ErrorKind::Unreachable, "POST /key: timed out"));
+        let error = run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&endpoint),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ConnectError::new(ErrorKind::Unreachable, "POST /key: timed out")
+        );
         assert_eq!(*connections.lock().unwrap(), 1);
         assert!(!settings(&dir).exists());
 
         storage::save(&settings(&dir), &endpoint, KEY).unwrap();
         let restored = run(restore_saved(&settings(&dir)));
-        let Restored::Failed { error, .. } = &restored else { panic!("{restored:?}") };
-        assert_eq!(*error, ConnectError::new(ErrorKind::Unreachable, "POST /graphql: timed out"));
+        let Restored::Failed { error, .. } = &restored else {
+            panic!("{restored:?}")
+        };
+        assert_eq!(
+            *error,
+            ConnectError::new(ErrorKind::Unreachable, "POST /graphql: timed out")
+        );
         assert!(!json(&restored).contains(KEY));
     }
 
@@ -477,10 +717,18 @@ mod tests {
             "/key" => (200, format!(r#"{{"key":"{KEY}"}}"#)),
             _ => (500, String::new()),
         });
-        let error = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap_err();
+        let error = run(connect_and_save(
+            &settings(&dir),
+            "127.0.0.1",
+            port_of(&endpoint),
+        ))
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::BadResponse);
         assert!(!json(&error).contains(KEY));
-        assert_eq!(storage::load(&settings(&dir)), Ok(Some((endpoint, Some(KEY.to_owned())))));
+        assert_eq!(
+            storage::load(&settings(&dir)),
+            Ok(Some((endpoint, Some(KEY.to_owned()))))
+        );
     }
 
     #[test]
@@ -507,13 +755,21 @@ mod tests {
         ];
         for (i, answer) in answers.into_iter().enumerate() {
             let (endpoint, _) = stub(answer);
-            let error = run(connect_and_save(&settings(&dir), "127.0.0.1", port_of(&endpoint))).unwrap_err();
+            let error = run(connect_and_save(
+                &settings(&dir),
+                "127.0.0.1",
+                port_of(&endpoint),
+            ))
+            .unwrap_err();
             assert!(!json(&error).contains(KEY), "case {i}: {error:?}");
             assert!(!format!("{error:?}").contains(KEY), "case {i}");
 
             storage::save(&settings(&dir), &endpoint, KEY).unwrap();
             let restored = run(restore_saved(&settings(&dir)));
-            assert!(matches!(restored, Restored::Failed { .. }), "case {i}: {restored:?}");
+            assert!(
+                matches!(restored, Restored::Failed { .. }),
+                "case {i}: {restored:?}"
+            );
             assert!(!json(&restored).contains(KEY), "case {i}: {restored:?}");
             assert!(!format!("{restored:?}").contains(KEY), "case {i}");
         }
@@ -522,7 +778,12 @@ mod tests {
     #[test]
     fn input_that_is_not_an_address_is_refused_before_anything_is_sent() {
         let dir = TestDir::new();
-        for (host, port) in [("example.local", None), ("", None), ("10.0.0.256", None), ("127.0.0.1", Some(0))] {
+        for (host, port) in [
+            ("example.local", None),
+            ("", None),
+            ("10.0.0.256", None),
+            ("127.0.0.1", Some(0)),
+        ] {
             let error = run(connect_and_save(&settings(&dir), host, port)).unwrap_err();
             assert_eq!(error.kind, ErrorKind::InvalidInput, "{host}");
         }

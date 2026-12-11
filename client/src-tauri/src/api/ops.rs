@@ -14,7 +14,8 @@ use super::error::{ApiError, ApiErrorKind};
 const MAX_ARGS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fields of a request, as the server's `GqlRequest` has them.
-const REQUEST_FIELDS: &str = "id version title body bodyMissing project kind tags protocol change lane updatedMs";
+const REQUEST_FIELDS: &str =
+    "id version title body bodyMissing project kind tags protocol change lane updatedMs";
 
 /// The allowlist. The names are the server's GraphQL field names. `ALL` and `name` must agree
 /// with `OPERATION_NAMES` in `app/utils/api/operations.ts` (a test in the client checks it).
@@ -182,9 +183,7 @@ impl Operation {
             | Operation::Projects
             | Operation::DecideApproval
             | Operation::RequestOperations
-            | Operation::Protocols => {
-                Shape::Array
-            }
+            | Operation::Protocols => Shape::Array,
             Operation::CreateProject => Shape::String,
             Operation::Conversation => Shape::OptionalString,
             Operation::AnswerQuestion | Operation::RegisterConversation => Shape::Bool,
@@ -225,15 +224,26 @@ impl Operation {
         let operation = Operation::parse(name)?;
         let args = args.unwrap_or(Value::Null);
         if args.to_string().len() > MAX_ARGS_BYTES {
-            return Err(ApiError::new(ApiErrorKind::InvalidInput, "the arguments are too large"));
+            return Err(ApiError::new(
+                ApiErrorKind::InvalidInput,
+                "the arguments are too large",
+            ));
         }
         let variables = operation.variables(args)?;
-        Ok(Prepared { operation, document: operation.document(), variables })
+        Ok(Prepared {
+            operation,
+            document: operation.document(),
+            variables,
+        })
     }
 
     fn variables(self, args: Value) -> Result<Value, ApiError> {
         match self {
-            Operation::ServerInfo | Operation::RequestLanes | Operation::Projects | Operation::Settings | Operation::AgentMcpConfig => {
+            Operation::ServerInfo
+            | Operation::RequestLanes
+            | Operation::Projects
+            | Operation::Settings
+            | Operation::AgentMcpConfig => {
                 let Empty {} = parse(self, args)?;
                 Ok(json!({}))
             }
@@ -246,8 +256,14 @@ impl Operation {
                 Ok(json!({ "id": id }))
             }
             Operation::Artifact => {
-                let ArtifactArgs { request_id, artifact_ref, capability } = parse(self, args)?;
-                Ok(json!({ "requestId": request_id, "artifactRef": artifact_ref, "capability": capability }))
+                let ArtifactArgs {
+                    request_id,
+                    artifact_ref,
+                    capability,
+                } = parse(self, args)?;
+                Ok(
+                    json!({ "requestId": request_id, "artifactRef": artifact_ref, "capability": capability }),
+                )
             }
             Operation::Conversation => {
                 let RequestIdArgs { request_id } = parse(self, args)?;
@@ -258,7 +274,10 @@ impl Operation {
                 Ok(json!({ "ids": ids }))
             }
             Operation::Protocols => {
-                let ProtocolsArgs { project, request_id } = parse(self, args)?;
+                let ProtocolsArgs {
+                    project,
+                    request_id,
+                } = parse(self, args)?;
                 Ok(json!({ "project": project, "requestId": request_id }))
             }
             Operation::Notifications => {
@@ -270,9 +289,15 @@ impl Operation {
                 Ok(json!({ "input": draft }))
             }
             Operation::SubmitRequest => {
-                let NamedSubmitArgs { id, version, change } = parse(self, args)?;
+                let NamedSubmitArgs {
+                    id,
+                    version,
+                    change,
+                } = parse(self, args)?;
                 let mut vars = json!({ "id": id, "version": version });
-                if let Some(change) = change { vars["change"] = change.into(); }
+                if let Some(change) = change {
+                    vars["change"] = change.into();
+                }
                 Ok(vars)
             }
             Operation::CheckSubmitRequest => {
@@ -282,12 +307,20 @@ impl Operation {
             Operation::SubmitRequests => {
                 let SubmitBatchArgs { items } = parse(self, args)?;
                 if items.is_empty() {
-                    return Err(ApiError::new(ApiErrorKind::InvalidInput, "submitRequests: no items"));
+                    return Err(ApiError::new(
+                        ApiErrorKind::InvalidInput,
+                        "submitRequests: no items",
+                    ));
                 }
                 Ok(json!({ "items": items }))
             }
             Operation::DecideApproval => {
-                let DecideArgs { request_id, proposal_ref, proposal_version, decision } = parse(self, args)?;
+                let DecideArgs {
+                    request_id,
+                    proposal_ref,
+                    proposal_version,
+                    decision,
+                } = parse(self, args)?;
                 Ok(json!({
                     "requestId": request_id,
                     "proposalRef": proposal_ref,
@@ -296,7 +329,11 @@ impl Operation {
                 }))
             }
             Operation::AnswerQuestion => {
-                let AnswerArgs { request_id, question_id, choice } = parse(self, args)?;
+                let AnswerArgs {
+                    request_id,
+                    question_id,
+                    choice,
+                } = parse(self, args)?;
                 Ok(json!({ "requestId": request_id, "questionId": question_id, "choice": choice }))
             }
             Operation::CreateProject => {
@@ -308,7 +345,10 @@ impl Operation {
                 Ok(json!({ "settings": settings }))
             }
             Operation::RegisterConversation => {
-                let RegisterConversationArgs { request_id, conversation_id } = parse(self, args)?;
+                let RegisterConversationArgs {
+                    request_id,
+                    conversation_id,
+                } = parse(self, args)?;
                 Ok(json!({ "requestId": request_id, "conversationId": conversation_id }))
             }
         }
@@ -320,8 +360,12 @@ impl Operation {
 fn parse<T: for<'de> Deserialize<'de>>(operation: Operation, args: Value) -> Result<T, ApiError> {
     // `null` and "no arguments" both mean an empty set.
     let args = if args.is_null() { json!({}) } else { args };
-    serde_json::from_value(args)
-        .map_err(|e| ApiError::new(ApiErrorKind::InvalidInput, format!("{}: {e}", operation.name())))
+    serde_json::from_value(args).map_err(|e| {
+        ApiError::new(
+            ApiErrorKind::InvalidInput,
+            format!("{}: {e}", operation.name()),
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -417,7 +461,6 @@ struct SubmitArgs {
     version: i64,
 }
 
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamedSubmitArgs {
@@ -447,7 +490,9 @@ struct SubmitBatchArgs {
 enum DecisionArg {
     /// An empty struct variant, so that serde also refuses extra fields next to `type`.
     Approve {},
-    Revise { instruction: String },
+    Revise {
+        instruction: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -508,13 +553,20 @@ struct RegisterConversationArgs {
 mod tests {
     #[test]
     fn todo_names_pass_through_single_and_batch_variables() {
-        let one = Operation::prepare("submitRequest", Some(json!({"id":"a", "version":1, "change":"add-a"}))).unwrap();
+        let one = Operation::prepare(
+            "submitRequest",
+            Some(json!({"id":"a", "version":1, "change":"add-a"})),
+        )
+        .unwrap();
         assert_eq!(one.variables["change"], "add-a");
         assert!(one.document.contains("change: $change"));
-        let batch = Operation::prepare("submitRequests", Some(json!({"items":[{"id":"a", "version":1, "change":"add-a"}]}))).unwrap();
+        let batch = Operation::prepare(
+            "submitRequests",
+            Some(json!({"items":[{"id":"a", "version":1, "change":"add-a"}]})),
+        )
+        .unwrap();
         assert_eq!(batch.variables["items"][0]["change"], "add-a");
     }
-
 
     use super::*;
 
@@ -535,7 +587,16 @@ mod tests {
 
     #[test]
     fn a_name_outside_the_list_is_refused() {
-        for name in ["", "Requests", "requests ", "__schema", "query", "http://x", "requests { id }", "REQUESTS"] {
+        for name in [
+            "",
+            "Requests",
+            "requests ",
+            "__schema",
+            "query",
+            "http://x",
+            "requests { id }",
+            "REQUESTS",
+        ] {
             let error = Operation::prepare(name, None).unwrap_err();
             assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{name:?}");
         }
@@ -543,7 +604,15 @@ mod tests {
 
     #[test]
     fn fields_that_would_steer_the_request_are_refused() {
-        for extra in ["url", "headers", "query", "document", "variables", "method", "authorization"] {
+        for extra in [
+            "url",
+            "headers",
+            "query",
+            "document",
+            "variables",
+            "method",
+            "authorization",
+        ] {
             for op in ["serverInfo", "projects", "settings"] {
                 let error = prepare(op, json!({ extra: "x" })).unwrap_err();
                 assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{op} {extra}");
@@ -554,11 +623,19 @@ mod tests {
             assert_eq!(error.kind, ApiErrorKind::InvalidInput, "saveDraft {extra}");
         }
         // Nested objects are checked too.
-        assert!(prepare("requests", json!({ "filter": { "project": "p", "url": "x" } })).is_err());
-        assert!(prepare("decideApproval", json!({
-            "requestId": "r", "proposalRef": "p", "proposalVersion": 1,
-            "decision": { "type": "approve", "extra": 1 }
-        })).is_err());
+        assert!(prepare(
+            "requests",
+            json!({ "filter": { "project": "p", "url": "x" } })
+        )
+        .is_err());
+        assert!(prepare(
+            "decideApproval",
+            json!({
+                "requestId": "r", "proposalRef": "p", "proposalVersion": 1,
+                "decision": { "type": "approve", "extra": 1 }
+            })
+        )
+        .is_err());
         assert!(prepare("updateSettings", json!({ "settings": {
             "lanes": [{ "name": "draft", "url": "x" }], "kinds": [], "scheduler_interval_secs": 5,
             "bantou_endpoint": null, "memory_endpoint": null
@@ -582,9 +659,18 @@ mod tests {
 
     #[test]
     fn the_document_is_fixed_and_the_arguments_become_variables() {
-        let p = prepare("requests", json!({ "filter": { "project": "p1", "kinds": ["a"], "orderBy": "UPDATED_ASC" } })).unwrap();
-        assert!(p.document.starts_with("query($filter: RequestFilter) { requests(filter: $filter)"));
-        assert_eq!(p.variables, json!({ "filter": { "project": "p1", "kinds": ["a"], "tags": null, "orderBy": "UPDATED_ASC" } }));
+        let p = prepare(
+            "requests",
+            json!({ "filter": { "project": "p1", "kinds": ["a"], "orderBy": "UPDATED_ASC" } }),
+        )
+        .unwrap();
+        assert!(p
+            .document
+            .starts_with("query($filter: RequestFilter) { requests(filter: $filter)"));
+        assert_eq!(
+            p.variables,
+            json!({ "filter": { "project": "p1", "kinds": ["a"], "tags": null, "orderBy": "UPDATED_ASC" } })
+        );
         assert_eq!(p.body()["query"], p.document);
 
         // The text of an argument never reaches the document, whatever it contains.
@@ -602,7 +688,11 @@ mod tests {
             p.variables,
             json!({ "input": { "id": null, "version": null } })
         );
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "title": "t", "tags": ["a"] })).unwrap();
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "title": "t", "tags": ["a"] }),
+        )
+        .unwrap();
         assert_eq!(p.variables["input"]["id"], "r1");
         assert_eq!(p.variables["input"]["version"], 3);
     }
@@ -610,18 +700,36 @@ mod tests {
     #[test]
     fn a_body_that_is_left_out_is_not_sent_and_one_that_is_given_is_sent_as_it_is() {
         // The saved body cannot be read, so an update that did not touch it must not carry one.
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "title": "t", "project": "p" })).unwrap();
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "title": "t", "project": "p" }),
+        )
+        .unwrap();
         let input = p.variables["input"].as_object().unwrap();
         assert!(!input.contains_key("body"), "{input:?}");
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "body": "text" })).unwrap();
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "body": "text" }),
+        )
+        .unwrap();
         assert_eq!(p.variables["input"]["body"], "text");
-        assert!(!p.variables["input"].as_object().unwrap().contains_key("title"));
+        assert!(!p.variables["input"]
+            .as_object()
+            .unwrap()
+            .contains_key("title"));
         // An empty body that the user wrote on purpose is a body: it is sent, not dropped.
         let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "body": "" })).unwrap();
         assert_eq!(p.variables["input"]["body"], "");
         // `null` is "not given" too (never a value that reaches the server as an empty text).
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "body": null })).unwrap();
-        assert!(!p.variables["input"].as_object().unwrap().contains_key("body"));
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "body": null }),
+        )
+        .unwrap();
+        assert!(!p.variables["input"]
+            .as_object()
+            .unwrap()
+            .contains_key("body"));
     }
 
     #[test]
@@ -631,10 +739,21 @@ mod tests {
             p.variables["input"],
             json!({ "id": "r1", "version": 3, "project": "", "kind": "", "tags": [], "protocol": "", "change": "" })
         );
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "kind": "bug" })).unwrap();
-        assert_eq!(p.variables["input"], json!({ "id": "r1", "version": 3, "kind": "bug" }));
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "kind": "bug" }),
+        )
+        .unwrap();
+        assert_eq!(
+            p.variables["input"],
+            json!({ "id": "r1", "version": 3, "kind": "bug" })
+        );
         // `null` is "not changed", as the server reads it: it is not turned into an empty value.
-        let p = prepare("saveDraft", json!({ "id": "r1", "version": 3, "protocol": null, "tags": null })).unwrap();
+        let p = prepare(
+            "saveDraft",
+            json!({ "id": "r1", "version": 3, "protocol": null, "tags": null }),
+        )
+        .unwrap();
         assert_eq!(p.variables["input"], json!({ "id": "r1", "version": 3 }));
     }
 
@@ -645,7 +764,12 @@ mod tests {
         let save = prepare("saveDraft", json!({})).unwrap();
         assert!(save.document.contains("bodyMissing"));
         let info = prepare("serverInfo", json!({})).unwrap();
-        for field in ["contentBackend", "contentSupported", "contentMissingTools", "contentDetail"] {
+        for field in [
+            "contentBackend",
+            "contentSupported",
+            "contentMissingTools",
+            "contentDetail",
+        ] {
             assert!(info.document.contains(field), "{field}");
         }
     }
@@ -655,7 +779,10 @@ mod tests {
         let ok = prepare("decideApproval", json!({
             "requestId": "r", "proposalRef": "p", "proposalVersion": 2, "decision": { "type": "revise", "instruction": "again" }
         })).unwrap();
-        assert_eq!(ok.variables["decision"], json!({ "type": "revise", "instruction": "again" }));
+        assert_eq!(
+            ok.variables["decision"],
+            json!({ "type": "revise", "instruction": "again" })
+        );
         assert!(ok.document.contains("decision: $decision"));
         let ok = prepare("decideApproval", json!({
             "requestId": "r", "proposalRef": "p", "proposalVersion": 2, "decision": { "type": "approve" }
@@ -665,13 +792,32 @@ mod tests {
 
     #[test]
     fn mutations_are_the_ones_that_change_the_server() {
-        let mutations: Vec<_> = Operation::ALL.into_iter().filter(|op| op.is_mutation()).map(|op| op.name()).collect();
+        let mutations: Vec<_> = Operation::ALL
+            .into_iter()
+            .filter(|op| op.is_mutation())
+            .map(|op| op.name())
+            .collect();
         assert_eq!(
             mutations,
-            ["saveDraft", "submitRequest", "submitRequests", "decideApproval", "answerQuestion", "createProject", "updateSettings", "registerConversation", "deleteRequest"]
+            [
+                "saveDraft",
+                "submitRequest",
+                "submitRequests",
+                "decideApproval",
+                "answerQuestion",
+                "createProject",
+                "updateSettings",
+                "registerConversation",
+                "deleteRequest"
+            ]
         );
         for op in Operation::ALL {
-            assert_eq!(op.document().starts_with("mutation"), op.is_mutation(), "{}", op.name());
+            assert_eq!(
+                op.document().starts_with("mutation"),
+                op.is_mutation(),
+                "{}",
+                op.name()
+            );
         }
     }
 
@@ -682,7 +828,12 @@ mod tests {
         assert_eq!(delete.variables, json!({ "id": "r1" }));
         assert!(Operation::DeleteRequest.is_mutation());
         assert_eq!(Operation::DeleteRequest.shape(), Shape::Object);
-        for bad in [json!({}), json!({ "id": "r1", "force": true }), json!({ "ids": ["r1"] }), json!({ "id": 1 })] {
+        for bad in [
+            json!({}),
+            json!({ "id": "r1", "force": true }),
+            json!({ "ids": ["r1"] }),
+            json!({ "id": 1 }),
+        ] {
             assert!(prepare("deleteRequest", bad.clone()).is_err(), "{bad}");
         }
         let all = prepare("requestOperations", Value::Null).unwrap();
@@ -701,14 +852,31 @@ mod tests {
         assert!(!Operation::Protocols.is_mutation());
         assert_eq!(Operation::Protocols.shape(), Shape::Array);
         let by_project = prepare("protocols", json!({ "project": "p" })).unwrap();
-        assert_eq!(by_project.variables, json!({ "project": "p", "requestId": null }));
+        assert_eq!(
+            by_project.variables,
+            json!({ "project": "p", "requestId": null })
+        );
         let by_request = prepare("protocols", json!({ "requestId": "r" })).unwrap();
-        assert_eq!(by_request.variables, json!({ "project": null, "requestId": "r" }));
+        assert_eq!(
+            by_request.variables,
+            json!({ "project": null, "requestId": "r" })
+        );
         let none = Operation::prepare("protocols", None).unwrap();
-        assert_eq!(none.variables, json!({ "project": null, "requestId": null }));
+        assert_eq!(
+            none.variables,
+            json!({ "project": null, "requestId": null })
+        );
         let null = prepare("protocols", Value::Null).unwrap();
-        assert_eq!(null.variables, json!({ "project": null, "requestId": null }));
-        for bad in [json!({ "store": "x" }), json!({ "project": 1 }), json!({ "requestId": ["r"] }), json!({ "project": "p", "url": "x" })] {
+        assert_eq!(
+            null.variables,
+            json!({ "project": null, "requestId": null })
+        );
+        for bad in [
+            json!({ "store": "x" }),
+            json!({ "project": 1 }),
+            json!({ "requestId": ["r"] }),
+            json!({ "project": "p", "url": "x" }),
+        ] {
             let error = prepare("protocols", bad.clone()).unwrap_err();
             assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{bad}");
         }
@@ -723,7 +891,10 @@ mod tests {
         );
         // A document or an address from the webview is refused, and the text of an argument never reaches the document.
         for extra in ["query", "document", "url", "headers"] {
-            assert!(prepare("protocols", json!({ extra: "x" })).is_err(), "{extra}");
+            assert!(
+                prepare("protocols", json!({ extra: "x" })).is_err(),
+                "{extra}"
+            );
         }
         let hostile = "x\") { name } } mutation { createProject(name: \"y";
         let p = prepare("protocols", json!({ "project": hostile })).unwrap();
@@ -737,17 +908,40 @@ mod tests {
         assert!(check.document.starts_with("query("));
         assert_eq!(check.variables, json!({ "id": "r1", "version": 3 }));
         assert!(prepare("checkSubmitRequest", json!({ "id": "r1" })).is_err());
-        assert!(prepare("checkSubmitRequest", json!({ "id": "r1", "version": 3, "url": "x" })).is_err());
+        assert!(prepare(
+            "checkSubmitRequest",
+            json!({ "id": "r1", "version": 3, "url": "x" })
+        )
+        .is_err());
 
-        let batch = prepare("submitRequests", json!({ "items": [{ "id": "a", "version": 1 }, { "id": "b", "version": 2 }] })).unwrap();
+        let batch = prepare(
+            "submitRequests",
+            json!({ "items": [{ "id": "a", "version": 1 }, { "id": "b", "version": 2 }] }),
+        )
+        .unwrap();
         assert!(batch.document.starts_with("mutation("));
-        assert_eq!(batch.variables, json!({ "items": [{ "id": "a", "version": 1 }, { "id": "b", "version": 2 }] }));
+        assert_eq!(
+            batch.variables,
+            json!({ "items": [{ "id": "a", "version": 1 }, { "id": "b", "version": 2 }] })
+        );
         // Nothing to submit, a field that is not an id and a version, or a stray argument.
         assert!(prepare("submitRequests", json!({ "items": [] })).is_err());
         assert!(prepare("submitRequests", json!({})).is_err());
-        assert!(prepare("submitRequests", json!({ "items": [{ "id": "a", "version": 1, "url": "x" }] })).is_err());
-        assert!(prepare("submitRequests", json!({ "items": [{ "id": "a", "version": "1" }] })).is_err());
-        assert!(prepare("submitRequests", json!({ "items": [{ "id": "a", "version": 1 }], "headers": {} })).is_err());
+        assert!(prepare(
+            "submitRequests",
+            json!({ "items": [{ "id": "a", "version": 1, "url": "x" }] })
+        )
+        .is_err());
+        assert!(prepare(
+            "submitRequests",
+            json!({ "items": [{ "id": "a", "version": "1" }] })
+        )
+        .is_err());
+        assert!(prepare(
+            "submitRequests",
+            json!({ "items": [{ "id": "a", "version": 1 }], "headers": {} })
+        )
+        .is_err());
     }
 
     #[test]
@@ -769,22 +963,42 @@ mod tests {
 
     #[test]
     fn the_document_read_passes_an_optional_capability_as_a_variable() {
-        let with = prepare("artifact", json!({"requestId":"r1","artifactRef":"specs","capability":"ui/page/x"})).unwrap();
+        let with = prepare(
+            "artifact",
+            json!({"requestId":"r1","artifactRef":"specs","capability":"ui/page/x"}),
+        )
+        .unwrap();
         assert_eq!(with.variables["capability"], "ui/page/x");
         assert_eq!(with.variables["artifactRef"], "specs");
         assert!(with.document.contains("$capability: String"));
         assert!(with.document.contains("capability: $capability"));
-        let without = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal"})).unwrap();
+        let without = prepare(
+            "artifact",
+            json!({"requestId":"r1","artifactRef":"proposal"}),
+        )
+        .unwrap();
         assert!(without.variables["capability"].is_null());
-        assert!(without.variables.as_object().unwrap().contains_key("capability"));
-        let explicit_null = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal","capability":null})).unwrap();
+        assert!(without
+            .variables
+            .as_object()
+            .unwrap()
+            .contains_key("capability"));
+        let explicit_null = prepare(
+            "artifact",
+            json!({"requestId":"r1","artifactRef":"proposal","capability":null}),
+        )
+        .unwrap();
         assert!(explicit_null.variables["capability"].is_null());
     }
 
     #[test]
     fn the_document_read_still_refuses_other_extra_fields() {
         for extra in ["url", "headers", "capabilities", "query"] {
-            let error = prepare("artifact", json!({"requestId":"r1","artifactRef":"proposal","capability":"c", extra: "x"})).unwrap_err();
+            let error = prepare(
+                "artifact",
+                json!({"requestId":"r1","artifactRef":"proposal","capability":"c", extra: "x"}),
+            )
+            .unwrap_err();
             assert_eq!(error.kind, ApiErrorKind::InvalidInput, "{extra}");
         }
     }
