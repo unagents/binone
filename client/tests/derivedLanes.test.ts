@@ -9,7 +9,7 @@ import { EMPTY_FILTER, applyFilter, buildBoard, groupItems } from "../app/utils/
 
 // There is no tool here that mounts a page, so the pages are checked through the functions they
 // call (readLaneRows, buildBoard, requestRoute), the sample server's operations, and their source.
-const LANES = ["draft", "todo", "plan", "doing", "done"];
+const LANES = ["draft", "todo", "plan", "doing", "done", "archived"];
 const defs: LaneDef[] = LANES.map((name) => ({ name, label: null }));
 const pageSource = (path: string) => readFileSync(new URL(`../app/pages/${path}`, import.meta.url), "utf8");
 

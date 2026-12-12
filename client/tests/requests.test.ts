@@ -242,6 +242,20 @@ describe("artifactArea", () => {
     expect(both.empty).toBe(false);
   });
 
+  it("an archived request shows proposal, design and tasks as documents, and specs as an unreadable row with its cause", () => {
+    const archived = { change_ref: "c-1", lane: "archived" } as unknown as RequestDetail["request"];
+    const specsRow = { item: "artifact", artifact: "specs", service: "open_spec", kind: "external_unavailable", detail: "the list of capabilities cannot be had", reason: "unreadable" } as const;
+    const area = artifactArea({
+      request: archived,
+      missing_sources: [specsRow],
+      artifacts: [entry(), entry({ name: "design" }), entry({ name: "tasks" })],
+    });
+    expect(area.noField).toBe(false);
+    expect(area.documents.map((d) => d.name)).toEqual(["proposal", "design", "tasks"]);
+    expect(area.unreadable).toEqual([specsRow]);
+    expect(describeArtifactUnreadable(specsRow)).toContain("specs");
+  });
+
   it("rows of the body or of other items are not a warning of the area", () => {
     const body = { ...row, item: "body", artifact: undefined };
     const plain = { service: "bantou", kind: "internal", detail: "x" };
