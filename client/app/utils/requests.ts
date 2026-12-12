@@ -296,7 +296,7 @@ export function laneText(lane: string, lanes: readonly LaneDef[] | null | undefi
   return def?.label && def.label !== "" ? def.label : lane;
 }
 
-const LANE_COLORS: Record<string, "neutral" | "info" | "warning" | "primary" | "success"> = {
+export const LANE_COLORS: Record<string, "neutral" | "info" | "warning" | "primary" | "success"> = {
   draft: "neutral",
   todo: "info",
   plan: "warning",

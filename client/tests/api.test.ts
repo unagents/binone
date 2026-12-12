@@ -298,6 +298,13 @@ describe("the rows of the request list", () => {
     await expect(readLaneRows(api)).rejects.toBe(failure);
     expect(asked).toBe(0);
   });
+  it("has the sample server's lane list hold archived and not the old archive name", async () => {
+    const server = createSampleServer({ now: 1_000_000_000 });
+    const view = (await server("api_call", { op: "settings", args: null })) as { settings: { lanes: { name: string }[] } };
+    const names = view.settings.lanes.map((l) => l.name);
+    expect(names).toContain("archived");
+    expect(names).not.toContain("archive");
+  });
   it("are answered by the sample server without a managed item, and are the lanes of requests", async () => {
     const server = createSampleServer({ now: 1_000_000_000 });
     const lanes = (await server("api_call", { op: "requestLanes", args: null })) as Record<string, unknown>[];

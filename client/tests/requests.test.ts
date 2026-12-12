@@ -30,6 +30,7 @@ import {
   sameForm,
   submitProblems,
   toDraftInput,
+  LANE_COLORS,
   laneColor,
 } from "../app/utils/requests";
 import type { ArtifactEntry, Request, RequestDetail, Step } from "../app/types/binone";
@@ -579,6 +580,8 @@ describe("a request with every list empty and no current step", () => {
 
 describe("laneColor", () => {
   it("colours the archived lane neutral, and the old archive name no longer has its own entry", () => {
+    expect(Object.keys(LANE_COLORS)).toContain("archived");
+    expect(Object.keys(LANE_COLORS)).not.toContain("archive");
     expect(laneColor("archived")).toBe("neutral");
     expect(laneColor("done")).toBe("success");
     expect(laneColor("nowhere")).toBe("neutral");
