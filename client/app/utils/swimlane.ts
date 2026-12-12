@@ -20,18 +20,26 @@ export type SwimlaneGroupBy = "none" | "project" | "kind";
 
 export const EMPTY_FILTER: SwimlaneFilter = { project: null, kinds: [], tags: [] };
 
+/**
+ * The one rule of the project filter: an item stays when its project equals the chosen one.
+ * `null` and an empty string choose nothing, so every item stays.
+ */
+export function filterByProject<T extends { project: string }>(items: readonly T[], project: string | null): T[] {
+  return project === null || project === "" ? [...items] : items.filter((item) => item.project === project);
+}
+
 /** Project, kinds and tags are ANDed with each other; the values inside kinds and tags are ORed. */
 export function applyFilter(items: readonly RequestSummary[], filter: SwimlaneFilter): RequestSummary[] {
   return items.filter(
     (item) =>
-      (!filter.project || item.project === filter.project) &&
+      filterByProject([item], filter.project).length === 1 &&
       (filter.kinds.length === 0 || filter.kinds.includes(item.kind)) &&
       (filter.tags.length === 0 || item.tags.some((tag) => filter.tags.includes(tag))),
   );
 }
 
 export function isFiltering(filter: SwimlaneFilter): boolean {
-  return filter.project !== null && filter.project !== "" ? true : filter.kinds.length > 0 || filter.tags.length > 0;
+  return filter.kinds.length > 0 || filter.tags.length > 0;
 }
 
 /**
@@ -167,49 +175,13 @@ export function buildBoard(items: readonly RequestSummary[], lanes: readonly Lan
 }
 
 /** The choices for the filters, from what the cards actually have (sorted, no duplicates). */
-export function filterChoices(items: readonly RequestSummary[], key: "project" | "kind" | "tags"): string[] {
+export function filterChoices(items: readonly RequestSummary[], key: "kind" | "tags"): string[] {
   const set = new Set<string>();
   for (const item of items) {
     if (key === "tags") for (const tag of item.tags) set.add(tag);
     else if (item[key] !== "") set.add(item[key]);
   }
   return [...set].sort((a, b) => a.localeCompare(b));
-}
-
-export const ALL_PROJECTS_LABEL = "すべて";
-
-/**
- * The value of the "all projects" choice in the project select. A select item cannot have an empty
- * value, so "no project chosen" needs a value of its own, and it must not be the name of a project:
- * it is lengthened until no project has it.
- */
-export function allProjectsValue(projects: readonly string[]): string {
-  let value = "__all__";
-  while (projects.includes(value)) value += "_";
-  return value;
-}
-
-export interface ProjectSelect {
-  /** The value that stands for "no project chosen". Never empty, never a project in `items`. */
-  all: string;
-  items: { label: string; value: string }[];
-}
-
-/** The project select: "all" first, then the projects (empty names are left out). */
-export function projectSelect(projects: readonly string[]): ProjectSelect {
-  const names = projects.filter((name) => name !== "");
-  const all = allProjectsValue(names);
-  return { all, items: [{ label: ALL_PROJECTS_LABEL, value: all }, ...names.map((name) => ({ label: name, value: name }))] };
-}
-
-/** What the select shows for the filter's project: the "all" value when none is chosen. */
-export function projectToSelect(project: string | null, all: string): string {
-  return project === null || project === "" ? all : project;
-}
-
-/** The filter's project for what the select gave: `null` (not chosen) for the "all" value. */
-export function projectFromSelect(value: string | null | undefined, all: string): string | null {
-  return value === null || value === undefined || value === "" || value === all ? null : value;
 }
 
 /** What to keep of the user's view between visits; anything unreadable gives the defaults. */

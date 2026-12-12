@@ -4,20 +4,17 @@ import type { LaneDef, RequestSummary } from "../app/types/binone";
 import {
   EMPTY_FILTER,
   applyFilter,
+  filterByProject,
   cardRoute,
   buildBoard,
   filterChoices,
   foldedLane,
   groupItems,
-  allProjectsValue,
   isFiltering,
   isLanePinned,
   laneLabelOf,
   normalizeHidden,
   parseView,
-  projectFromSelect,
-  projectSelect,
-  projectToSelect,
   sortItems,
   visibleLanes,
 } from "../app/utils/swimlane";
@@ -51,7 +48,35 @@ describe("applyFilter", () => {
     expect(applyFilter(items, filter).map((i) => i.id)).toEqual(["d"]);
   });
   it("gives nothing when no card matches", () => {
-    expect(applyFilter(items, { ...EMPTY_FILTER, project: "nowhere" })).toEqual([]);
+    expect(applyFilter(items, { ...EMPTY_FILTER, kinds: ["nowhere"] })).toEqual([]);
+  });
+});
+
+describe("filterByProject", () => {
+  it("keeps only the items whose project equals the chosen one", () => {
+    expect(filterByProject(items, "binone").map((i) => i.id)).toEqual(["a", "d"]);
+  });
+  it("keeps everything for null and for an empty string", () => {
+    expect(filterByProject(items, null)).toHaveLength(4);
+    expect(filterByProject(items, "")).toHaveLength(4);
+  });
+  it("gives nothing when no item matches", () => {
+    expect(filterByProject(items, "nowhere")).toEqual([]);
+  });
+  it("takes lane rows too", () => {
+    const rows = [{ id: "x", project: "a" }, { id: "y", project: "b" }];
+    expect(filterByProject(rows, "b").map((r) => r.id)).toEqual(["y"]);
+  });
+});
+
+describe("isFiltering", () => {
+  it("counts kinds and tags only", () => {
+    expect(isFiltering(EMPTY_FILTER)).toBe(false);
+    expect(isFiltering({ ...EMPTY_FILTER, kinds: ["bug"] })).toBe(true);
+    expect(isFiltering({ ...EMPTY_FILTER, tags: ["ui"] })).toBe(true);
+  });
+  it("is not true for a project", () => {
+    expect(isFiltering({ ...EMPTY_FILTER, project: "binone" })).toBe(false);
   });
 });
 
@@ -143,7 +168,6 @@ describe("groupItems", () => {
 
 describe("filterChoices and parseView", () => {
   it("lists what the cards have, once, sorted", () => {
-    expect(filterChoices(items, "project")).toEqual(["bantou", "binone", "memory"]);
     expect(filterChoices(items, "tags")).toEqual(["perf", "ui"]);
   });
   it("falls back to the defaults on a bad stored view", () => {
@@ -182,52 +206,6 @@ describe("cardRoute", () => {
   it("sends the others to the request status", () => {
     expect(cardRoute({ id: "req_2", lane: "todo" })).toBe("/requests/req_2");
     expect(cardRoute({ id: "req_3", lane: "doing" })).toBe("/requests/req_3");
-  });
-});
-
-describe("the project select", () => {
-  it("offers all first, under a value that is not empty", () => {
-    const select = projectSelect(["bantou", "binone"]);
-    expect(select.items.map((item) => item.label)).toEqual(["すべて", "bantou", "binone"]);
-    expect(select.items[0]?.value).toBe(select.all);
-    expect(select.items.every((item) => item.value !== "")).toBe(true);
-  });
-
-  it("never gives an item an empty value, even for a project without a name", () => {
-    const select = projectSelect(["", "binone"]);
-    expect(select.items.map((item) => item.value)).toEqual([select.all, "binone"]);
-  });
-
-  it("keeps the all value apart from the projects' names", () => {
-    expect(allProjectsValue(["binone"])).toBe("__all__");
-    const taken = ["__all__", "__all___", "binone"];
-    const select = projectSelect(taken);
-    expect(taken).not.toContain(select.all);
-    expect(select.all).not.toBe("");
-    expect(new Set(select.items.map((item) => item.value)).size).toBe(select.items.length);
-    // The project that has the usual value is still a project: choosing it filters by it.
-    expect(projectFromSelect("__all__", select.all)).toBe("__all__");
-    expect(projectFromSelect(select.all, select.all)).toBeNull();
-  });
-
-  it("turns the all value into no project, and back", () => {
-    const { all } = projectSelect(["binone"]);
-    expect(projectFromSelect("binone", all)).toBe("binone");
-    expect(projectFromSelect(all, all)).toBeNull();
-    expect(projectFromSelect("", all)).toBeNull();
-    expect(projectFromSelect(undefined, all)).toBeNull();
-    expect(projectToSelect(null, all)).toBe(all);
-    expect(projectToSelect("", all)).toBe(all);
-    expect(projectToSelect("binone", all)).toBe("binone");
-  });
-
-  it("goes back to every card when all is chosen again", () => {
-    const { all } = projectSelect(filterChoices(items, "project"));
-    const chosen = { ...EMPTY_FILTER, project: projectFromSelect("binone", all) };
-    expect(applyFilter(items, chosen).map((i) => i.id)).toEqual(["a", "d"]);
-    const cleared = { ...EMPTY_FILTER, project: projectFromSelect(all, all) };
-    expect(isFiltering(cleared)).toBe(false);
-    expect(applyFilter(items, cleared)).toHaveLength(items.length);
   });
 });
 

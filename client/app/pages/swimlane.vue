@@ -11,13 +11,11 @@ import {
   laneLabelOf,
   normalizeHidden,
   parseView,
-  projectFromSelect,
-  projectSelect,
-  projectToSelect,
   type SwimlaneFilter,
   type SwimlaneGroupBy,
   type SwimlaneOrder,
 } from "~/utils/swimlane";
+import { projectFromSelect, projectSelect, projectToSelect } from "~/utils/projectFilter";
 import { requestRoute } from "~/utils/routes";
 import { canDrop, grabbedIds, toggleSelected } from "~/utils/swimlaneSubmit";
 import type { DeleteTarget } from "~/utils/requestDelete";
@@ -65,7 +63,7 @@ const items = computed(() => data.value?.items ?? []);
 const board = computed(() => buildBoard(items.value, lanes.value, { filter, hidden: view.hidden, order: view.order, groupBy: view.groupBy }));
 const hidden = computed(() => normalizeHidden(lanes.value, view.hidden));
 // "All" is a choice of the same select, under a value that is neither empty nor a project's name.
-const projectChoices = computed(() => projectSelect(filterChoices(items.value, "project")));
+const projectChoices = computed(() => projectSelect([...new Set(items.value.map((i) => i.project))].filter((n) => n !== "").sort((a, b) => a.localeCompare(b))));
 const kindChoices = computed(() => filterChoices(items.value, "kind"));
 const tagChoices = computed(() => filterChoices(items.value, "tags"));
 const screenDrafts = computed(() => board.value.columns.filter((c) => c.lane === "draft").flatMap((c) => c.groups.flatMap((g) => g.items.map((i) => i.id))));
