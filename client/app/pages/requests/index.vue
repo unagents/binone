@@ -2,9 +2,12 @@
 import { formatDateTime, relativeTime } from "~/utils/requests";
 import { readLaneRows } from "~/utils/api/lanes";
 import { requestRoute } from "~/utils/routes";
+import { filterByProject } from "~/utils/swimlane";
 import type { RequestLaneRow } from "~/types/binone";
 
 const api = useApi();
+// The project filter of the header: it only filters what was read, so changing it reads nothing again.
+const { project } = useProjectFilter();
 
 // requestLanes uses list.status and list.store without fetching bodies.
 // Unsupported servers surface an error instead of falling back to body reads.
@@ -17,6 +20,7 @@ const { data, error, loading, reload } = useScreenData(async () => {
   return { rows, lanes };
 });
 
+const shownRows = computed(() => filterByProject(data.value?.rows ?? [], project.value));
 const now = Date.now();
 
 function open(row: RequestLaneRow) {
@@ -48,7 +52,7 @@ function open(row: RequestLaneRow) {
             </thead>
             <tbody class="divide-y divide-default">
               <tr
-                v-for="row in data.rows"
+                v-for="row in shownRows"
                 :key="row.id"
                 class="cursor-pointer hover:bg-elevated/60"
                 tabindex="0"
@@ -64,8 +68,8 @@ function open(row: RequestLaneRow) {
                 <td class="px-3 py-2.5 whitespace-nowrap text-default">{{ row.change || "—" }}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap text-xs text-muted" :title="formatDateTime(row.updatedMs)">{{ relativeTime(row.updatedMs, now) }}</td>
               </tr>
-              <tr v-if="data.rows.length === 0">
-                <td colspan="5" class="px-4 py-6 text-center text-muted" data-testid="requests-empty">依頼はまだありません。</td>
+              <tr v-if="shownRows.length === 0">
+                <td colspan="5" class="px-4 py-6 text-center text-muted" data-testid="requests-empty">{{ project ? "このプロジェクトの依頼はありません。" : "依頼はまだありません。" }}</td>
               </tr>
             </tbody>
           </table>

@@ -7,8 +7,6 @@ import { DRAFT_LANE, requestRoute } from "~/utils/routes";
 export const cardRoute = requestRoute;
 
 export interface SwimlaneFilter {
-  /** One project, or none. */
-  project: string | null;
   /** OR inside the list; an empty list does not filter. */
   kinds: string[];
   /** OR inside the list; an empty list does not filter. */
@@ -18,7 +16,7 @@ export interface SwimlaneFilter {
 export type SwimlaneOrder = "UPDATED_DESC" | "UPDATED_ASC" | "PROJECT_ASC" | "PROJECT_DESC";
 export type SwimlaneGroupBy = "none" | "project" | "kind";
 
-export const EMPTY_FILTER: SwimlaneFilter = { project: null, kinds: [], tags: [] };
+export const EMPTY_FILTER: SwimlaneFilter = { kinds: [], tags: [] };
 
 /**
  * The one rule of the project filter: an item stays when its project equals the chosen one.
@@ -28,11 +26,10 @@ export function filterByProject<T extends { project: string }>(items: readonly T
   return project === null || project === "" ? [...items] : items.filter((item) => item.project === project);
 }
 
-/** Project, kinds and tags are ANDed with each other; the values inside kinds and tags are ORed. */
+/** Kinds and tags are ANDed with each other; the values inside kinds and tags are ORed. (The project is `filterByProject`.) */
 export function applyFilter(items: readonly RequestSummary[], filter: SwimlaneFilter): RequestSummary[] {
   return items.filter(
     (item) =>
-      filterByProject([item], filter.project).length === 1 &&
       (filter.kinds.length === 0 || filter.kinds.includes(item.kind)) &&
       (filter.tags.length === 0 || item.tags.some((tag) => filter.tags.includes(tag))),
   );
@@ -147,6 +144,8 @@ export function groupItems(items: readonly RequestSummary[], by: SwimlaneGroupBy
 
 export interface BoardOptions {
   filter: SwimlaneFilter;
+  /** The project filter shared by every screen (`null`: 全対象). */
+  project: string | null;
   hidden: readonly LaneName[];
   order: SwimlaneOrder;
   groupBy: SwimlaneGroupBy;
@@ -154,7 +153,7 @@ export interface BoardOptions {
 
 /** The whole board: filter, then order, then put each card in its (folded) lane, then group. */
 export function buildBoard(items: readonly RequestSummary[], lanes: readonly LaneDef[], options: BoardOptions): SwimlaneBoard {
-  const ordered = sortItems(applyFilter(items, options.filter), options.order);
+  const ordered = sortItems(applyFilter(filterByProject(items, options.project), options.filter), options.order);
   const hidden = normalizeHidden(lanes, options.hidden);
   const shown = visibleLanes(lanes, hidden);
   const byLane = new Map<LaneName, RequestSummary[]>(shown.map((lane) => [lane.name, []]));

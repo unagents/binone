@@ -27,7 +27,7 @@ describe("every lane the server derives is shown as that lane", () => {
     expect(rows.map((r) => r.lane)).toEqual(LANES);
   });
   it.each(LANES)("swimlane: a %s card lands in that column only", (lane) => {
-    const board = buildBoard([summary(lane)], defs, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([summary(lane)], defs, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     for (const column of board.columns) {
       const ids = column.groups.flatMap((g) => g.items.map((i) => i.id));
       expect(ids).toEqual(column.lane === lane ? [`id_${lane}`] : []);
@@ -50,7 +50,7 @@ describe("a lane the settings do not have is kept as the server returned it", ()
     expect(laneText("review", defs)).toBe("review");
   });
   it("swimlane: the card is in no column and is set apart as an unconfigured lane's", () => {
-    const board = buildBoard([summary("review")], defs, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([summary("review")], defs, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.columns.map((c) => c.lane)).toEqual(LANES);
     for (const column of board.columns) expect(column.groups.flatMap((g) => g.items)).toEqual([]);
     expect(board.orphans.map((i) => i.id)).toEqual(["id_review"]);
@@ -116,7 +116,7 @@ describe("kind and tag filters and grouping are kept with derived lanes", () => 
   it("filters by kind and tag without moving cards out of their lanes", () => {
     const filter = { ...EMPTY_FILTER, kinds: ["bug"], tags: ["ui"] };
     expect(applyFilter(cards, filter).map((c) => c.id)).toEqual(["a"]);
-    const board = buildBoard(cards, defs, { filter: { ...EMPTY_FILTER, kinds: ["task"] }, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard(cards, defs, { filter: { ...EMPTY_FILTER, kinds: ["task"] }, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(Object.fromEntries(board.columns.map((c) => [c.lane, c.groups.flatMap((g) => g.items.map((i) => i.id))]))).toMatchObject({ todo: ["b"], done: ["d"], draft: [], doing: [] });
   });
   it("groups by kind inside a lane", () => {

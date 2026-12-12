@@ -36,16 +36,13 @@ describe("applyFilter", () => {
   it("does not filter when nothing is chosen", () => {
     expect(applyFilter(items, EMPTY_FILTER)).toHaveLength(4);
   });
-  it("takes one project", () => {
-    expect(applyFilter(items, { ...EMPTY_FILTER, project: "binone" }).map((i) => i.id)).toEqual(["a", "d"]);
-  });
   it("ORs values inside kinds and inside tags", () => {
     expect(applyFilter(items, { ...EMPTY_FILTER, kinds: ["feature", "bug"] }).map((i) => i.id)).toEqual(["a", "c"]);
     expect(applyFilter(items, { ...EMPTY_FILTER, tags: ["ui", "perf"] }).map((i) => i.id)).toEqual(["a", "b", "d"]);
   });
   it("ANDs the fields with each other", () => {
-    const filter = { project: "binone", kinds: ["task", "feature"], tags: ["perf"] };
-    expect(applyFilter(items, filter).map((i) => i.id)).toEqual(["d"]);
+    const filter = { kinds: ["task", "feature"], tags: ["ui"] };
+    expect(applyFilter(items, filter).map((i) => i.id)).toEqual(["a", "b"]);
   });
   it("gives nothing when no card matches", () => {
     expect(applyFilter(items, { ...EMPTY_FILTER, kinds: ["nowhere"] })).toEqual([]);
@@ -75,8 +72,8 @@ describe("isFiltering", () => {
     expect(isFiltering({ ...EMPTY_FILTER, kinds: ["bug"] })).toBe(true);
     expect(isFiltering({ ...EMPTY_FILTER, tags: ["ui"] })).toBe(true);
   });
-  it("is not true for a project", () => {
-    expect(isFiltering({ ...EMPTY_FILTER, project: "binone" })).toBe(false);
+  it("is not true for a project: the project is not part of the filter", () => {
+    expect(isFiltering({ ...EMPTY_FILTER, project: "binone" } as never)).toBe(false);
   });
 });
 
@@ -113,7 +110,7 @@ describe("hidden lanes", () => {
     expect(foldedLane(lanes, [], "ghost")).toBeNull();
   });
   it("shows plan and doing cards in todo when both are hidden", () => {
-    const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, hidden: ["plan", "doing"], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, project: null, hidden: ["plan", "doing"], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.columns.map((c) => c.lane)).toEqual(["draft", "todo", "done", "archived"]);
     expect(board.columns[1]!.groups[0]!.items.map((i) => i.id)).toEqual(["b", "c", "a"]);
     expect(board.columns[1]!.count).toBe(3);
@@ -122,32 +119,32 @@ describe("hidden lanes", () => {
 
 describe("buildBoard", () => {
   it("counts after filtering and keeps empty lanes", () => {
-    const board = buildBoard(items, lanes, { filter: { ...EMPTY_FILTER, project: "binone" }, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, project: "binone", hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.columns.map((c) => c.count)).toEqual([1, 0, 0, 1, 0, 0]);
     expect(board.columns[1]!.groups).toEqual([]);
   });
   it("sets aside cards of unknown lanes", () => {
-    const board = buildBoard([card("x", { lane: "ghost" })], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([card("x", { lane: "ghost" })], lanes, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.orphans.map((i) => i.id)).toEqual(["x"]);
     expect(board.columns.every((c) => c.count === 0)).toBe(true);
   });
   it("draws every lane with no card at all, whatever the grouping", () => {
     for (const groupBy of ["none", "project", "kind"] as const) {
-      const board = buildBoard([], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy });
+      const board = buildBoard([], lanes, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy });
       expect(board.columns).toHaveLength(lanes.length);
       expect(board.columns.every((c) => c.count === 0 && c.groups.length === 0)).toBe(true);
       expect(board.orphans).toEqual([]);
     }
   });
   it("draws a card whose currentStep is null, with no step line to show", () => {
-    const board = buildBoard([card("n", { lane: "doing", currentStep: null })], lanes, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "project" });
+    const board = buildBoard([card("n", { lane: "doing", currentStep: null })], lanes, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "project" });
     const doing = board.columns.find((c) => c.lane === "doing")!;
     expect(doing.count).toBe(1);
     expect(doing.groups[0]!.items[0]!.currentStep).toBeNull();
     expect(readFileSync(new URL("../app/pages/swimlane.vue", import.meta.url), "utf8")).toContain('v-if="item.currentStep"');
   });
   it("uses the label when the lane has one", () => {
-    const board = buildBoard([], [{ name: "draft", label: "下書き" }, { name: "todo", label: null }], { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([], [{ name: "draft", label: "下書き" }, { name: "todo", label: null }], { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.columns.map((c) => c.label)).toEqual(["下書き", "todo"]);
   });
 });
@@ -209,10 +206,22 @@ describe("cardRoute", () => {
   });
 });
 
+describe("buildBoard with the shared project choice", () => {
+  const options = { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" } as const;
+  it("keeps every card for null and only the project's cards otherwise", () => {
+    expect(buildBoard(items, lanes, { ...options, project: null }).columns.reduce((n, c) => n + c.count, 0)).toBe(4);
+    expect(buildBoard(items, lanes, { ...options, project: "memory" }).columns.reduce((n, c) => n + c.count, 0)).toBe(1);
+  });
+  it("still applies kinds and tags on top of the project", () => {
+    const board = buildBoard(items, lanes, { ...options, filter: { ...EMPTY_FILTER, kinds: ["task"] }, project: "binone" });
+    expect(board.columns.reduce((n, c) => n + c.count, 0)).toBe(1);
+  });
+});
+
 describe("archived requests", () => {
   const defs: LaneDef[] = [...lanes.slice(0, 5), { name: "archived", label: "archive" }];
   it("sit in the configured archived column, whose label is the display name", () => {
-    const board = buildBoard([card("old", { lane: "archived" }), card("new", { lane: "done" })], defs, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([card("old", { lane: "archived" }), card("new", { lane: "done" })], defs, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     const column = board.columns.find((c) => c.lane === "archived")!;
     expect(column.groups[0]!.items.map((i) => i.id)).toEqual(["old"]);
     expect(column.label).toBe("archive");
@@ -220,7 +229,7 @@ describe("archived requests", () => {
   });
   it("are orphans when the config still has the old archive lane", () => {
     const old = [...lanes.slice(0, 5), { name: "archive", label: null }];
-    const board = buildBoard([card("old", { lane: "archived" })], old, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([card("old", { lane: "archived" })], old, { filter: EMPTY_FILTER, project: null, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
     expect(board.orphans.map((i) => i.id)).toEqual(["old"]);
   });
 });
@@ -247,7 +256,7 @@ describe("laneLabelOf", () => {
   });
 
   it("names where a card folded into the lane before came from", () => {
-    const board = buildBoard([card("x", { lane: "done" })], labelled, { filter: EMPTY_FILTER, hidden: ["done"], order: "UPDATED_DESC", groupBy: "none" });
+    const board = buildBoard([card("x", { lane: "done" })], labelled, { filter: EMPTY_FILTER, project: null, hidden: ["done"], order: "UPDATED_DESC", groupBy: "none" });
     const column = board.columns.find((c) => c.lane === "doing");
     const folded = column?.groups[0]?.items[0];
     expect(folded?.lane).toBe("done");

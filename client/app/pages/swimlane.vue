@@ -15,12 +15,13 @@ import {
   type SwimlaneGroupBy,
   type SwimlaneOrder,
 } from "~/utils/swimlane";
-import { projectFromSelect, projectSelect, projectToSelect } from "~/utils/projectFilter";
 import { requestRoute } from "~/utils/routes";
 import { canDrop, grabbedIds, toggleSelected } from "~/utils/swimlaneSubmit";
 import type { DeleteTarget } from "~/utils/requestDelete";
 
 const api = useApi();
+// The project filter of the header, shared by every screen: it only filters what was read.
+const { project } = useProjectFilter();
 const router = useRouter();
 // The lanes come from the settings; the cards are read whole and filtered here (the rules live
 // in utils/swimlane.ts), so hiding a lane or changing a filter never asks the server again.
@@ -60,10 +61,8 @@ watch(view, () => {
 
 const lanes = computed(() => data.value?.lanes ?? []);
 const items = computed(() => data.value?.items ?? []);
-const board = computed(() => buildBoard(items.value, lanes.value, { filter, hidden: view.hidden, order: view.order, groupBy: view.groupBy }));
+const board = computed(() => buildBoard(items.value, lanes.value, { filter, project: project.value, hidden: view.hidden, order: view.order, groupBy: view.groupBy }));
 const hidden = computed(() => normalizeHidden(lanes.value, view.hidden));
-// "All" is a choice of the same select, under a value that is neither empty nor a project's name.
-const projectChoices = computed(() => projectSelect([...new Set(items.value.map((i) => i.project))].filter((n) => n !== "").sort((a, b) => a.localeCompare(b))));
 const kindChoices = computed(() => filterChoices(items.value, "kind"));
 const tagChoices = computed(() => filterChoices(items.value, "tags"));
 const screenDrafts = computed(() => board.value.columns.filter((c) => c.lane === "draft").flatMap((c) => c.groups.flatMap((g) => g.items.map((i) => i.id))));
@@ -90,7 +89,6 @@ function toggleIn(list: string[], value: string) {
   else list.push(value);
 }
 function clearFilter() {
-  filter.project = null;
   filter.kinds = [];
   filter.tags = [];
 }
@@ -179,10 +177,6 @@ function deleted() {
     </template>
 
     <div class="flex flex-wrap items-center gap-x-4 gap-y-3" data-testid="swimlane-toolbar">
-      <label class="flex items-center gap-2 text-sm text-muted">
-        プロジェクト
-        <USelect :model-value="projectToSelect(filter.project, projectChoices.all)" :items="projectChoices.items" size="sm" class="w-40" data-testid="filter-project" @update:model-value="(v: string) => (filter.project = projectFromSelect(v, projectChoices.all))" />
-      </label>
       <UPopover>
         <UButton color="neutral" variant="outline" size="sm" data-testid="filter-kinds-button">種別<span v-if="filter.kinds.length" class="ml-1 rounded-full bg-primary px-1.5 text-[10px] text-inverted">{{ filter.kinds.length }}</span></UButton>
         <template #content>

@@ -66,7 +66,8 @@ export const SAMPLE_KEY_REJECTED_HOST = "192.0.2.1";
 export function createSampleServer(options: SampleOptions = {}): NativeCall {
   const now = options.now ?? Date.now();
   let nextId = 100;
-  const projects = ["binone", "bantou", "memory"];
+  // "docs" has no request, so the project filter shows an empty screen for it.
+  const projects = ["binone", "bantou", "memory", "docs"];
   const requests: Request[] = [
     sample("req_1", "依頼の一覧の見た目を整える", "binone", "feature", ["ui"], "doing", now - 5 * MINUTE),
     sample("req_2", "通知の帯の表示時間を決める", "binone", "task", [], "todo", now - 60 * MINUTE),
