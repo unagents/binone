@@ -13,6 +13,7 @@ const call = (server: ReturnType<typeof createSampleServer>, op: string, args?: 
 describe("the request list", () => {
   it("filters its rows by the choice, and does not read again when the choice changes", () => {
     expect(list).toContain("filterByProject(data.value?.rows ?? [], project.value)");
+    expect(list).toContain("const { effective: project } = useProjectFilter();");
     expect(list).toContain("useProjectFilter");
     // the read (requestLanes) is the same as before: it does not mention the choice and is not watched
     const fetcher = list.slice(list.indexOf("useScreenData("), list.indexOf("const shownRows"));

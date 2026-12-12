@@ -21,7 +21,7 @@ import type { DeleteTarget } from "~/utils/requestDelete";
 
 const api = useApi();
 // The project filter of the header, shared by every screen: it only filters what was read.
-const { project } = useProjectFilter();
+const { effective: project } = useProjectFilter();
 const router = useRouter();
 // The lanes come from the settings; the cards are read whole and filtered here (the rules live
 // in utils/swimlane.ts), so hiding a lane or changing a filter never asks the server again.

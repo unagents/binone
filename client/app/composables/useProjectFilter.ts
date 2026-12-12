@@ -1,4 +1,4 @@
-import { projectFromSelect, projectSelect, projectToSelect, readProjects } from "~/utils/projectFilter";
+import { effectiveProject, projectFromSelect, projectSelect, projectToSelect, readProjects } from "~/utils/projectFilter";
 import type { ApiError } from "~/utils/api/errors";
 
 /**
@@ -13,9 +13,11 @@ export function useProjectFilter() {
   const api = useApi();
 
   const choices = computed(() => projectSelect(projects.value));
+  /** The choice in effect (see `effectiveProject`): what the select shows and what the screens filter by. */
+  const effective = computed(() => effectiveProject(project.value, projects.value));
   /** What the select shows, and the setter for what it gives. */
   const selected = computed({
-    get: () => projectToSelect(project.value, choices.value.all),
+    get: () => projectToSelect(effective.value, choices.value.all),
     set: (value: string | null | undefined) => {
       project.value = projectFromSelect(value, choices.value.all);
     },
@@ -27,5 +29,5 @@ export function useProjectFilter() {
     error.value = read.error;
   }
 
-  return { project, projects, choices, selected, error, load };
+  return { project, effective, projects, choices, selected, error, load };
 }

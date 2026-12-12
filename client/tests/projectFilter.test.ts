@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ALL_PROJECTS_LABEL, allProjectsValue, projectFromSelect, projectSelect, projectToSelect } from "../app/utils/projectFilter";
+import { ALL_PROJECTS_LABEL, allProjectsValue, effectiveProject, projectFromSelect, projectSelect, projectToSelect } from "../app/utils/projectFilter";
 import { filterByProject } from "../app/utils/swimlane";
 
 describe("the project select", () => {
@@ -48,5 +48,21 @@ describe("the project select", () => {
     const { all } = projectSelect(["binone", "bantou"]);
     expect(filterByProject(rows, projectFromSelect("binone", all))).toHaveLength(1);
     expect(filterByProject(rows, projectFromSelect(all, all))).toHaveLength(2);
+  });
+});
+
+describe("the choice in effect", () => {
+  it("is the chosen project while it is listed", () => {
+    expect(effectiveProject("binone", ["bantou", "binone"])).toBe("binone");
+  });
+  it("is null (全対象) when the project is not listed any more", () => {
+    expect(effectiveProject("ghost", ["bantou", "binone"])).toBeNull();
+  });
+  it("is null when the list is empty (could not be read)", () => {
+    expect(effectiveProject("binone", [])).toBeNull();
+  });
+  it("is null when nothing is chosen", () => {
+    expect(effectiveProject(null, ["binone"])).toBeNull();
+    expect(effectiveProject("", ["binone"])).toBeNull();
   });
 });

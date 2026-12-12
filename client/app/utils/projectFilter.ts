@@ -27,6 +27,15 @@ export function projectSelect(projects: readonly string[]): ProjectSelect {
   return { all, items: [{ label: ALL_PROJECTS_LABEL, value: all }, ...names.map((name) => ({ label: name, value: name }))] };
 }
 
+/**
+ * The choice that is in effect: the chosen project while it is among the choices, otherwise `null`
+ * (全対象) — when the projects could not be read, or the project is no longer listed. The chosen
+ * value itself is not touched, so it applies again when the list has it again.
+ */
+export function effectiveProject(project: string | null, projects: readonly string[]): string | null {
+  return project !== null && project !== "" && projects.includes(project) ? project : null;
+}
+
 /** What the select shows for the filter's project: the "all" value when none is chosen. */
 export function projectToSelect(project: string | null, all: string): string {
   return project === null || project === "" ? all : project;

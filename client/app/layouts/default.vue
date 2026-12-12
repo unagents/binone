@@ -43,19 +43,19 @@ const showPage = computed(() => connected.value !== null || route.path === "/con
           <ApiErrorAlert v-if="projectsError" :error="projectsError" class="min-w-0" />
         </div>
         <div class="flex min-w-0 items-center gap-6">
-        <span class="shrink-0 text-sm font-semibold text-highlighted">binone</span>
-        <nav v-if="connected" class="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="画面" data-testid="app-nav">
-          <NuxtLink
-            v-for="item in nav"
-            :key="item.to"
-            :to="item.to"
-            class="shrink-0 rounded-md px-3 py-1.5 text-sm whitespace-nowrap transition-colors"
-            :class="isActive(item.match) ? 'bg-elevated text-highlighted' : 'text-muted hover:bg-elevated/60 hover:text-default'"
-            :aria-current="isActive(item.match) ? 'page' : undefined"
-          >
-            {{ item.label }}
-          </NuxtLink>
-        </nav>
+          <span class="shrink-0 text-sm font-semibold text-highlighted">binone</span>
+          <nav v-if="connected" class="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="画面" data-testid="app-nav">
+            <NuxtLink
+              v-for="item in nav"
+              :key="item.to"
+              :to="item.to"
+              class="shrink-0 rounded-md px-3 py-1.5 text-sm whitespace-nowrap transition-colors"
+              :class="isActive(item.match) ? 'bg-elevated text-highlighted' : 'text-muted hover:bg-elevated/60 hover:text-default'"
+              :aria-current="isActive(item.match) ? 'page' : undefined"
+            >
+              {{ item.label }}
+            </NuxtLink>
+          </nav>
         </div>
       </div>
       <div class="flex min-w-0 shrink items-center gap-3">

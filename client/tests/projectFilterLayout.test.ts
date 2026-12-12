@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createSampleServer } from "../app/utils/api/sample";
-import { readProjects } from "../app/utils/projectFilter";
+import { effectiveProject, projectSelect, projectToSelect, readProjects } from "../app/utils/projectFilter";
 
 // No tool here mounts a page, so the wiring is read from the source (as in deleteScreens.test.ts);
 // the read of the projects is a plain function, played by the sample server.
@@ -19,6 +19,35 @@ describe("reading the projects for the select", () => {
     const state = await readProjects(fromServer(createSampleServer({ failWith: "unreachable" })));
     expect(state.projects).toEqual([]);
     expect(state.error?.kind).toBe("unreachable");
+  });
+});
+
+// `load` writes what readProjects gives into `projects`; the select and the screens read the choice
+// through effectiveProject, and `project` itself is never written by it.
+describe("a failed read after a choice was made", () => {
+  const chosen = "binone";
+  const view = (projects: string[]) => {
+    const effective = effectiveProject(chosen, projects);
+    return { effective, shown: projectToSelect(effective, projectSelect(projects).all), all: projectSelect(projects).all };
+  };
+  it("shows 全対象 and filters nothing, keeps the choice, and returns to it when a read succeeds", async () => {
+    const ok = await readProjects(fromServer(createSampleServer()));
+    expect(view(ok.projects).effective).toBe(chosen);
+    const failed = await readProjects(fromServer(createSampleServer({ failWith: "unreachable" })));
+    const down = view(failed.projects);
+    expect(failed.error).not.toBeNull();
+    expect(down.effective).toBeNull();
+    expect(down.shown).toBe(down.all);
+    const again = await readProjects(fromServer(createSampleServer()));
+    expect(view(again.projects).effective).toBe(chosen);
+  });
+  it("is wired so: load only writes projects and error, and select and screens use the effective choice", () => {
+    const load = composable.slice(composable.indexOf("async function load"));
+    expect(load).not.toContain("project.value =");
+    expect(composable).toContain("effectiveProject(project.value, projects.value)");
+    expect(composable).toContain("projectToSelect(effective.value,");
+    expect(read("../app/pages/requests/index.vue")).toContain("effective: project");
+    expect(read("../app/pages/swimlane.vue")).toContain("effective: project");
   });
 });
 
@@ -41,7 +70,8 @@ describe("the layout", () => {
     const select = layout.slice(layout.lastIndexOf("<", layout.indexOf('data-testid="project-filter"')));
     expect(select).toContain("USelect");
     // the same condition as the nav
-    expect(layout).toMatch(/v-if="connected"[^>]*data-testid="project-filter-row"|data-testid="project-filter-row"[^>]*v-if="connected"|<div v-if="connected"[\s\S]{0,200}project-filter/);
+    const row = layout.slice(layout.lastIndexOf("<", layout.indexOf('data-testid="project-filter-row"')), layout.indexOf(">", layout.indexOf('data-testid="project-filter-row"')));
+    expect(row).toContain('v-if="connected"');
   });
 });
 

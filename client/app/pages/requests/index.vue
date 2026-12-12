@@ -7,7 +7,7 @@ import type { RequestLaneRow } from "~/types/binone";
 
 const api = useApi();
 // The project filter of the header: it only filters what was read, so changing it reads nothing again.
-const { project } = useProjectFilter();
+const { effective: project } = useProjectFilter();
 
 // requestLanes uses list.status and list.store without fetching bodies.
 // Unsupported servers surface an error instead of falling back to body reads.
