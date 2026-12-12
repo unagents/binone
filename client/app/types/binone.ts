@@ -6,10 +6,10 @@
 //   use snake_case, because they are the server's own serialized structs.
 // Timestamps are milliseconds since the Unix epoch.
 
-/** A lane is named by a string. The server's standard lanes are in `STANDARD_LANES`. */
+/** A lane is named by a string. The server's standard lanes are in `STANDARD_LANES`. The last one, `archived`, is shown as "archive" by the server's default label; only the name is kept here because it is used just to tell standard lanes from added ones. */
 export type LaneName = string;
 
-export const STANDARD_LANES = ["draft", "todo", "plan", "doing", "done", "archive"] as const;
+export const STANDARD_LANES = ["draft", "todo", "plan", "doing", "done", "archived"] as const;
 
 export interface LaneDef {
   name: LaneName;

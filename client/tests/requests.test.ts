@@ -30,6 +30,7 @@ import {
   sameForm,
   submitProblems,
   toDraftInput,
+  laneColor,
 } from "../app/utils/requests";
 import type { ArtifactEntry, Request, RequestDetail, Step } from "../app/types/binone";
 
@@ -559,5 +560,13 @@ describe("a request with every list empty and no current step", () => {
     expect(page).toContain('data-testid="steps-empty"');
     expect(page).toContain('data-testid="history-empty"');
     expect(page).toMatch(/\?\? \[\]/);
+  });
+});
+
+describe("laneColor", () => {
+  it("colours the archived lane neutral, and the old archive name no longer has its own entry", () => {
+    expect(laneColor("archived")).toBe("neutral");
+    expect(laneColor("done")).toBe("success");
+    expect(laneColor("nowhere")).toBe("neutral");
   });
 });

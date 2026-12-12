@@ -302,7 +302,7 @@ const LANE_COLORS: Record<string, "neutral" | "info" | "warning" | "primary" | "
   plan: "warning",
   doing: "primary",
   done: "success",
-  archive: "neutral",
+  archived: "neutral",
 };
 
 export function laneColor(lane: string) {

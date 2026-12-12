@@ -35,7 +35,7 @@ function lanes(): LaneDef[] {
     { name: "plan", label: "準備" },
     { name: "doing", label: "作業中" },
     { name: "done", label: "完了" },
-    { name: "archive", label: "保管" },
+    { name: "archived", label: "保管" },
   ];
 }
 

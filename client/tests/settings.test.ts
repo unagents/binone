@@ -57,4 +57,8 @@ describe("plan lane in settings", () => {
     expect(isStandardLane("plan")).toBe(true);
     expect(isStandardLane("prepare")).toBe(false);
   });
+  it("treats archived as the standard last lane, and archive as not", () => {
+    expect(isStandardLane("archived")).toBe(true);
+    expect(isStandardLane("archive")).toBe(false);
+  });
 });
