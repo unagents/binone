@@ -4,6 +4,7 @@ import { toApiError } from "~/utils/api/errors";
 import { validateProjectName } from "~/utils/settings";
 
 const api = useApi();
+const { load: loadProjectChoices } = useProjectFilter();
 const { data, error, loading, reload } = useScreenData(() => api.projects());
 
 const name = ref("");
@@ -20,6 +21,7 @@ async function create() {
   try {
     await api.createProject(name.value.trim());
     name.value = "";
+    void loadProjectChoices();
     await reload();
   } catch (e) {
     createError.value = toApiError(e);

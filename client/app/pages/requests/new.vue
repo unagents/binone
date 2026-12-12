@@ -28,6 +28,7 @@ import { createProtocolOptions, protocolFromSelect, protocolItems, protocolSelec
 const route = useRoute();
 const router = useRouter();
 const api = useApi();
+const { load: loadProjectChoices } = useProjectFilter();
 
 const form = reactive<DraftForm>(emptyForm());
 const base = ref<DraftBase | null>(null);
@@ -300,6 +301,7 @@ async function createProject() {
   try {
     const name = await api.createProject(newProject.value.trim());
     projects.value = await api.projects();
+    void loadProjectChoices();
     form.project = name;
     newProject.value = "";
     projectOpen.value = false;

@@ -6,6 +6,9 @@ import { badgeText } from "~/utils/update";
 const route = useRoute();
 const { connected, address, restore } = useConnection();
 const { check, checkAtStartup } = useUpdate();
+const { choices: projectChoices, selected: selectedProject, error: projectsError, load: loadProjects } = useProjectFilter();
+// The choices are read once a connection is there (and again for another server).
+watch(connected, (now) => now && void loadProjects(), { immediate: true });
 
 onMounted(() => {
   void restore();
@@ -33,7 +36,13 @@ const showPage = computed(() => connected.value !== null || route.path === "/con
 <template>
   <div class="flex h-screen min-w-[640px] flex-col bg-default text-default">
     <header class="flex shrink-0 items-center justify-between gap-4 border-b border-default px-6 py-3" data-testid="app-header">
-      <div class="flex min-w-0 items-center gap-6">
+      <div class="flex min-w-0 flex-col gap-2">
+        <div v-if="connected" class="flex min-w-0 items-center gap-2" data-testid="project-filter-row">
+          <span class="shrink-0 text-xs text-muted">プロジェクト</span>
+          <USelect v-model="selectedProject" :items="projectChoices.items" size="sm" class="w-48" aria-label="プロジェクトで絞り込む" data-testid="project-filter" />
+          <ApiErrorAlert v-if="projectsError" :error="projectsError" class="min-w-0" />
+        </div>
+        <div class="flex min-w-0 items-center gap-6">
         <span class="shrink-0 text-sm font-semibold text-highlighted">binone</span>
         <nav v-if="connected" class="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="画面" data-testid="app-nav">
           <NuxtLink
@@ -47,6 +56,7 @@ const showPage = computed(() => connected.value !== null || route.path === "/con
             {{ item.label }}
           </NuxtLink>
         </nav>
+        </div>
       </div>
       <div class="flex min-w-0 shrink items-center gap-3">
         <NuxtLink
