@@ -22,7 +22,7 @@ import {
   visibleLanes,
 } from "../app/utils/swimlane";
 
-const lanes: LaneDef[] = ["draft", "todo", "plan", "doing", "done", "archive"].map((name) => ({ name, label: null }));
+const lanes: LaneDef[] = ["draft", "todo", "plan", "doing", "done", "archived"].map((name) => ({ name, label: null }));
 
 function card(id: string, over: Partial<RequestSummary> = {}): RequestSummary {
   return { id, version: 1, title: id, project: "binone", kind: "task", tags: [], lane: "draft", currentStep: null, updatedMs: 1000, change: null, ...over };
@@ -75,7 +75,7 @@ describe("sortItems", () => {
 
 describe("hidden lanes", () => {
   it("never hides the first lane", () => {
-    expect(visibleLanes(lanes, ["draft", "doing"]).map((l) => l.name)).toEqual(["draft", "todo", "plan", "done", "archive"]);
+    expect(visibleLanes(lanes, ["draft", "doing"]).map((l) => l.name)).toEqual(["draft", "todo", "plan", "done", "archived"]);
     expect(normalizeHidden(lanes, ["draft", "doing", "ghost"])).toEqual(["doing"]);
   });
   it("folds a hidden lane into the visible lane before it", () => {
@@ -89,7 +89,7 @@ describe("hidden lanes", () => {
   });
   it("shows plan and doing cards in todo when both are hidden", () => {
     const board = buildBoard(items, lanes, { filter: EMPTY_FILTER, hidden: ["plan", "doing"], order: "UPDATED_DESC", groupBy: "none" });
-    expect(board.columns.map((c) => c.lane)).toEqual(["draft", "todo", "done", "archive"]);
+    expect(board.columns.map((c) => c.lane)).toEqual(["draft", "todo", "done", "archived"]);
     expect(board.columns[1]!.groups[0]!.items.map((i) => i.id)).toEqual(["b", "c", "a"]);
     expect(board.columns[1]!.count).toBe(3);
   });
@@ -231,21 +231,39 @@ describe("the project select", () => {
   });
 });
 
+describe("archived requests", () => {
+  const defs: LaneDef[] = [...lanes.slice(0, 5), { name: "archived", label: "archive" }];
+  it("sit in the configured archived column, whose label is the display name", () => {
+    const board = buildBoard([card("old", { lane: "archived" }), card("new", { lane: "done" })], defs, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    const column = board.columns.find((c) => c.lane === "archived")!;
+    expect(column.groups[0]!.items.map((i) => i.id)).toEqual(["old"]);
+    expect(column.label).toBe("archive");
+    expect(board.orphans).toEqual([]);
+  });
+  it("are orphans when the config still has the old archive lane", () => {
+    const old = [...lanes.slice(0, 5), { name: "archive", label: null }];
+    const board = buildBoard([card("old", { lane: "archived" })], old, { filter: EMPTY_FILTER, hidden: [], order: "UPDATED_DESC", groupBy: "none" });
+    expect(board.orphans.map((i) => i.id)).toEqual(["old"]);
+  });
+});
+
 describe("laneLabelOf", () => {
   const labelled: LaneDef[] = [
     { name: "draft", label: "下書き" },
     { name: "doing", label: "作業中" },
     { name: "done", label: "完了" },
-    { name: "archive", label: null },
+    { name: "archived", label: "archive" },
+    { name: "plain", label: null },
     { name: "empty", label: "" },
   ];
 
   it("gives the lane's label, not its internal name", () => {
     expect(laneLabelOf(labelled, "done")).toBe("完了");
+    expect(laneLabelOf(labelled, "archived")).toBe("archive");
   });
 
   it("falls back to the name without a label, or for a lane that is not configured", () => {
-    expect(laneLabelOf(labelled, "archive")).toBe("archive");
+    expect(laneLabelOf(labelled, "plain")).toBe("plain");
     expect(laneLabelOf(labelled, "empty")).toBe("empty");
     expect(laneLabelOf(labelled, "gone")).toBe("gone");
   });
